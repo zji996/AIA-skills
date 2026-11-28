@@ -104,6 +104,7 @@ pub struct ChainRoundInfo {
     pub kind: String,
     pub state: String,
     pub question: bool,
+    pub interrupted_by_now: bool,
     pub elapsed_seconds: Option<u64>,
     pub path: Option<String>,
     pub total_lines: Option<usize>,
@@ -822,6 +823,8 @@ pub struct RunItem {
     pub chain_rounds: Vec<ChainRoundInfo>,
     pub agy_account_switch: Option<AgyAccountSwitchInfo>,
     pub review_agy_account_switch: Option<AgyAccountSwitchInfo>,
+    pub interrupted_by_now: bool,
+    pub reply_now: bool,
 }
 
 impl RunItem {
@@ -984,6 +987,7 @@ impl RunItem {
             "launch_failed" => "启动失败",
             "crashed" => "崩溃",
             "killed" => "强停",
+            "stopped" if self.interrupted_by_now => "--now停",
             "stopped" => "已停止",
             "needs-redispatch" => "待重派",
             "cleaned" => "待办",

@@ -1391,7 +1391,7 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
 const FLAG_SYNONYM_GROUPS: &[&[&str]] = &[
     &["reason", "evidence", "why"],
     &["message", "msg", "prompt"],
-    &["file", "prompt-file"],
+    &["file", "brief", "brief-file", "prompt-file"],
     &["dir", "cwd", "workdir", "repo"],
     &["ro", "readonly", "read-only"],
     &["wt", "worktree"],
@@ -1412,14 +1412,25 @@ fn normalize_flag_key(raw: &str) -> String {
     before_eq.trim_start_matches('-').to_ascii_lowercase()
 }
 
-pub fn suggest_flag<'a>(arg: &str, valid_flags: &[&'a str]) -> Option<&'a str> {
+/// Return up to 2 closest valid flags for an unrecognized CLI argument using:
+/// 1. Exact synonym group mapping (e.g. `--brief-file` / `--brief` / `--file` -> `--prompt-file`)
+/// 2. Prefix match / edit distance (Levenshtein) / shared hyphen-segment prefix for long flags.
+pub fn suggest_flags<'a>(arg: &str, valid_flags: &[&'a str]) -> Vec<&'a str> {
     let arg_is_flag = arg.starts_with('-');
+    let arg_is_long = arg.starts_with("--");
     let arg_key = normalize_flag_key(arg);
     if arg_key.is_empty() {
-        return None;
+        return Vec::new();
     }
 
+    let push_unique = |out: &mut Vec<&'a str>, cand: &'a str| {
+        if out.len() < 2 && !out.contains(&cand) {
+            out.push(cand);
+        }
+    };
+
     // 1. Exact synonym match among valid flags.
+    let mut syn_matches: Vec<&'a str> = Vec::new();
     for group in FLAG_SYNONYM_GROUPS {
         if group.contains(&arg_key.as_str()) {
             for &cand in valid_flags {
@@ -1428,15 +1439,17 @@ pub fn suggest_flag<'a>(arg: &str, valid_flags: &[&'a str]) -> Option<&'a str> {
                 }
                 let cand_key = normalize_flag_key(cand);
                 if cand_key != arg_key && group.contains(&cand_key.as_str()) {
-                    return Some(cand);
+                    push_unique(&mut syn_matches, cand);
                 }
             }
         }
     }
+    if !syn_matches.is_empty() {
+        return syn_matches;
+    }
 
-    // 2. Levenshtein distance <= 2 (<= 1 for very short keys; skip 1-char candidates).
-    let max_dist = if arg_key.len() <= 2 { 1 } else { 2 };
-    let mut best: Option<(usize, &'a str)> = None;
+    // Collect distinct candidate keys matching flag polarity.
+    let mut candidates: Vec<(String, &'a str)> = Vec::new();
     for &cand in valid_flags {
         if cand.starts_with('-') != arg_is_flag {
             continue;
@@ -1445,20 +1458,103 @@ pub fn suggest_flag<'a>(arg: &str, valid_flags: &[&'a str]) -> Option<&'a str> {
         if cand_key.len() < 2 || cand_key == arg_key {
             continue;
         }
-        let d = levenshtein(&arg_key, &cand_key);
-        if d <= max_dist && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, cand));
+        if !candidates.iter().any(|(_, existing)| *existing == cand) {
+            candidates.push((cand_key, cand));
         }
     }
-    best.map(|(_, cand)| cand)
+
+    // 2a. Prefix matches for long flags (e.g. `--prom` -> `--prompt`, `--prompt-file`).
+    let mut prefix_cands: Vec<(usize, &'a str)> = Vec::new();
+    if arg_is_long && arg_key.len() >= 3 {
+        for (cand_key, cand) in &candidates {
+            if cand_key.starts_with(&arg_key) {
+                prefix_cands.push((cand_key.len() - arg_key.len(), *cand));
+            }
+        }
+        prefix_cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    }
+    if arg_key.ends_with('-') && !prefix_cands.is_empty() {
+        return prefix_cands.into_iter().take(2).map(|(_, c)| c).collect();
+    }
+
+    // 2b. Single-edit typos (Levenshtein == 1) beat broader prefixes so `--accep` -> `--accept`.
+    let mut dist1: Vec<(usize, &'a str)> = Vec::new();
+    for (cand_key, cand) in &candidates {
+        if levenshtein(&arg_key, cand_key) == 1 {
+            dist1.push((cand_key.len().abs_diff(arg_key.len()), *cand));
+        }
+    }
+    if !dist1.is_empty() {
+        dist1.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        return dist1.into_iter().take(2).map(|(_, c)| c).collect();
+    }
+
+    // 2c. Long-flag prefix matches when no 1-edit typo matched.
+    if !prefix_cands.is_empty() {
+        return prefix_cands.into_iter().take(2).map(|(_, c)| c).collect();
+    }
+
+    // 2d. Edit distance <= 2 (<= 1 for short keys, <= 3 for long keys with ratio guard).
+    let max_dist = if arg_key.len() <= 2 {
+        1
+    } else if arg_key.len() >= 8 {
+        3
+    } else {
+        2
+    };
+    let mut edit_cands: Vec<(usize, usize, &'a str)> = Vec::new();
+    for (cand_key, cand) in &candidates {
+        let d = levenshtein(&arg_key, cand_key);
+        if d <= max_dist
+            && (d < 3 || (cand_key.len() >= 6 && d * 3 <= arg_key.len().max(cand_key.len())))
+        {
+            edit_cands.push((d, cand_key.len().abs_diff(arg_key.len()), *cand));
+        }
+    }
+    if !edit_cands.is_empty() {
+        edit_cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+        let min_d = edit_cands[0].0;
+        return edit_cands
+            .into_iter()
+            .filter(|(d, _, _)| *d == min_d)
+            .take(2)
+            .map(|(_, _, c)| c)
+            .collect();
+    }
+
+    // 2e. Shared hyphen-segment prefix for compound long flags (e.g. `--prompt-path` -> `--prompt`, `--prompt-file`).
+    if arg_is_long && arg_key.contains('-') {
+        let first_seg = arg_key.split('-').next().unwrap_or("");
+        let mut seg_cands: Vec<(usize, usize, &'a str)> = Vec::new();
+        for (cand_key, cand) in &candidates {
+            let super_prefix =
+                cand_key.len() >= 3 && arg_key.starts_with(&format!("{cand_key}-"));
+            let shared_first = first_seg.len() >= 4
+                && (cand_key == first_seg || cand_key.starts_with(&format!("{first_seg}-")));
+            if super_prefix || shared_first {
+                let d = levenshtein(&arg_key, cand_key);
+                seg_cands.push((d, cand_key.len().abs_diff(arg_key.len()), *cand));
+            }
+        }
+        if !seg_cands.is_empty() {
+            seg_cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+            return seg_cands.into_iter().take(2).map(|(_, _, c)| c).collect();
+        }
+    }
+
+    Vec::new()
 }
 
 /// Format an unrecognized CLI argument error with nearest-flag / synonym suggestion and 1-line usage.
 /// `usage` may be a top-level command name (resolved via `help::usage_line`) or a full usage line.
 pub fn unrecognized_arg(arg: &str, valid_flags: &[&str], usage: &str) -> String {
-    let head = match suggest_flag(arg, valid_flags) {
-        Some(suggestion) => format!("unrecognized argument '{arg}'; did you mean '{suggestion}'?"),
-        None => format!("unrecognized argument '{arg}'"),
+    let suggestions = suggest_flags(arg, valid_flags);
+    let head = match suggestions.as_slice() {
+        [] => format!("unrecognized argument '{arg}'"),
+        [one] => format!("unrecognized argument '{arg}'; did you mean '{one}'?"),
+        [first, second, ..] => {
+            format!("unrecognized argument '{arg}'; did you mean '{first}' or '{second}'?")
+        }
     };
     let resolved_usage = if usage.is_empty() {
         String::new()
@@ -1619,6 +1715,33 @@ mod git_lock_tests {
 
         let err4 = unrecognized_arg("--wait-manual", &["--repo", "--json"], "delegate work add <title>");
         assert!(err4.starts_with("unrecognized argument '--wait-manual'\nusage: delegate work add <title>"), "{err4}");
+
+        let reply_flags = &[
+            "--prompt",
+            "--prompt-file",
+            "--accept",
+            "--accept-also",
+            "--accept-timeout",
+            "--now",
+            "--wait",
+        ];
+        for alias in ["--brief-file", "--brief", "--file"] {
+            let err = unrecognized_arg(alias, reply_flags, "reply");
+            assert!(
+                err.contains(&format!("unrecognized argument '{alias}'; did you mean '--prompt-file'?")),
+                "{err}"
+            );
+        }
+        let err_prefix = unrecognized_arg("--prom", reply_flags, "reply");
+        assert!(
+            err_prefix.contains("unrecognized argument '--prom'; did you mean '--prompt' or '--prompt-file'?"),
+            "{err_prefix}"
+        );
+        let err_dash = unrecognized_arg("--accept-", reply_flags, "reply");
+        assert!(
+            err_dash.contains("unrecognized argument '--accept-'; did you mean '--accept-also' or '--accept-timeout'?"),
+            "{err_dash}"
+        );
     }
 
     #[test]

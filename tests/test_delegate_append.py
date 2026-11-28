@@ -887,6 +887,232 @@ for raw in sys.stdin:
         self.assertIn("已追加 1 条，待投递 0 条", self.cli("status", run_id, human=True).stdout)
         self.assertIn("已追加 1 条，待投递 0 条", self.cli("card", run_id, human=True).stdout)
 
+    def test_agy_reply_now_interrupts_merges_appends_in_order_and_continues_same_session(self):
+        repo = self.repo({"a.txt": "v0\n"})
+        turn1_ready = self.work / "now-turn1-ready"
+        turn1_go = self.work / "now-turn1-go"
+        child_record = self.work / "now-child-record.json"
+        conv_id = "conv-now-same-session"
+
+        self._install_fake_agy(
+            f"""
+import json, sys, time
+from pathlib import Path
+
+if "--version" in sys.argv[1:]:
+    print("1.6.0")
+    sys.exit(0)
+
+turn1_ready = Path({str(turn1_ready)!r})
+turn1_go = Path({str(turn1_go)!r})
+child_record = Path({str(child_record)!r})
+conv_id = {conv_id!r}
+is_continued = "--conversation" in sys.argv[1:]
+
+print(json.dumps({{"event": "init", "conversation_id": conv_id}}), flush=True)
+
+received = []
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    received.append(json.loads(line))
+    if not is_continued:
+        Path("a.txt").write_text("partial-round1\\n", encoding="utf-8")
+        turn1_ready.touch()
+        while not turn1_go.exists():
+            time.sleep(0.05)
+    else:
+        prior_text = Path("a.txt").read_text(encoding="utf-8") if Path("a.txt").exists() else ""
+        Path("a.txt").write_text(prior_text + "round2-now\\n", encoding="utf-8")
+        child_record.write_text(
+            json.dumps({{
+                "argv": sys.argv[1:],
+                "cwd": str(Path.cwd()),
+                "prior_a": prior_text,
+                "messages": received,
+            }}),
+            encoding="utf-8",
+        )
+        print(json.dumps({{
+            "event": "result",
+            "result": {{
+                "conversation_id": conv_id,
+                "status": "SUCCESS",
+                "response": "已按 --now 合并指令收尾",
+                "usage": {{"input_tokens": 120, "output_tokens": 30, "cache_read_tokens": 20}},
+            }},
+        }}), flush=True)
+        break
+"""
+        )
+
+        # Help documents --now usage and cost.
+        help_res = self.cli("reply", "--help", human=True)
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--now", help_res.stdout)
+        self.assertIn("discarded", help_res.stdout)
+
+        started = self.outcome(
+            self.cli(
+                "start",
+                "--worktree",
+                "--workdir",
+                repo,
+                "--model",
+                "agyappend",
+                "--name",
+                "urgent-task",
+                "原始任务",
+            )
+        )
+        run_id = started["run"]
+        wt_path = started["worktree"]
+        self.addCleanup(lambda: (turn1_go.touch(), self.cli("stop", run_id)))
+
+        self.until(turn1_ready.exists, "agy turn 1 active with partial edit")
+
+        # --now and --when-done are mutually exclusive.
+        conflict = self.cli("reply", run_id, "--now", "--when-done", "冲突测试", human=True)
+        self.assertEqual(conflict.returncode, 2, conflict.stdout + conflict.stderr)
+        self.assertIn("--now", conflict.stderr)
+        self.assertIn("--when-done", conflict.stderr)
+
+        # Queue two undelivered appends in order while turn 1 is still running.
+        self.assertEqual(self.cli("reply", run_id, "待合并追加一", human=True).returncode, 0)
+        self.assertEqual(self.cli("reply", run_id, "待合并追加二", human=True).returncode, 0)
+
+        # Interrupt active run with --now --wait.
+        now_res = self.cli("reply", run_id, "--now", "--wait", "不用测了，直接收尾")
+        self.assertEqual(now_res.returncode, 0, now_res.stdout + now_res.stderr)
+        child_st = self.outcome(now_res)
+        child_id = child_st["run"]
+        self.assertEqual(child_st["state"], "answered")
+        self.assertEqual(child_st["worktree"], wt_path)
+        self.assertTrue(child_st.get("replyNow"), child_st)
+
+        # Interrupted round records interruptedByNow across status, card, and show.
+        parent_json = self.outcome(self.cli("status", run_id))
+        self.assertEqual(parent_json["state"], "stopped")
+        self.assertTrue(parent_json.get("interruptedByNow"), parent_json)
+        self.assertEqual(parent_json.get("stoppedReason"), "reply_now")
+
+        parent_status_human = self.cli("status", run_id, human=True)
+        self.assertEqual(parent_status_human.returncode, 0, parent_status_human.stderr)
+        self.assertIn("已停止（被 --now 打断）", parent_status_human.stdout)
+
+        parent_card = self.cli("card", run_id, human=True)
+        self.assertEqual(parent_card.returncode, 0, parent_card.stderr)
+        self.assertIn("已停止（被 --now 打断）", parent_card.stdout)
+
+        child_card = self.cli("card", child_id, human=True)
+        self.assertEqual(child_card.returncode, 0, child_card.stderr)
+        self.assertIn("由 delegate reply --now 打断上一轮", child_card.stdout)
+
+        # Child continued in the SAME agy session, SAME worktree, keeping round 1's edit,
+        # and received undelivered appends + current message merged in order.
+        rec = json.loads(child_record.read_text(encoding="utf-8"))
+        self.assertIn("--conversation", rec["argv"])
+        self.assertIn(conv_id, rec["argv"])
+        self.assertEqual(Path(rec["cwd"]).resolve(), Path(wt_path).resolve())
+        self.assertEqual(rec["prior_a"], "partial-round1\n")
+        self.assertEqual((Path(wt_path) / "a.txt").read_text(encoding="utf-8"), "partial-round1\nround2-now\n")
+
+        merged_msg = rec["messages"][0]["message"]["content"]
+        self.assertIn("1. 待合并追加一", merged_msg)
+        self.assertIn("2. 待合并追加二", merged_msg)
+        self.assertIn("3. 不用测了，直接收尾", merged_msg)
+        self.assertLess(merged_msg.index("1. 待合并追加一"), merged_msg.index("2. 待合并追加二"))
+        self.assertLess(merged_msg.index("2. 待合并追加二"), merged_msg.index("3. 不用测了，直接收尾"))
+
+        # Using --now on an already-finished run behaves like normal reply and prints a notice.
+        finished_now = self.cli("reply", child_id, "--now", "--wait", "已结束后再补充")
+        self.assertEqual(finished_now.returncode, 0, finished_now.stdout + finished_now.stderr)
+        self.assertIn("已结束，--now 按普通 reply 处理", finished_now.stderr)
+
+    def test_stop_reports_discarded_appends_count_and_path(self):
+        repo = self.repo({"a.txt": "v0\n"})
+        turn1_ready = self.work / "stop-report-ready"
+        turn1_go = self.work / "stop-report-go"
+
+        self._install_fake_agy(
+            f"""
+import json, sys, time
+from pathlib import Path
+
+if "--version" in sys.argv[1:]:
+    print("1.6.0")
+    sys.exit(0)
+
+turn1_ready = Path({str(turn1_ready)!r})
+turn1_go = Path({str(turn1_go)!r})
+print(json.dumps({{"event": "init", "conversation_id": "conv-stop-report"}}), flush=True)
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    turn1_ready.touch()
+    while not turn1_go.exists():
+        time.sleep(0.02)
+"""
+        )
+
+        started = self.outcome(
+            self.cli("start", "--read-only", "--workdir", repo, "--model", "agyappend", "--name", "stop-idx", "任务")
+        )
+        run_id = started["run"]
+        run_dir = Path(started["dir"])
+        self.addCleanup(lambda: (turn1_go.touch(), self.cli("stop", run_id)))
+
+        self.until(turn1_ready.exists, "agy running for stop report")
+        self.assertEqual(self.cli("reply", run_id, "丢弃原文一").returncode, 0)
+        self.assertEqual(self.cli("reply", run_id, "丢弃原文二").returncode, 0)
+
+        stopped_human = self.cli("stop", run_id, human=True)
+        self.assertEqual(stopped_human.returncode, 0, stopped_human.stderr)
+        appends_path = run_dir / "appends.json"
+        self.assertIn("已丢弃 2 条未投递的追加", stopped_human.stdout)
+        self.assertIn(str(appends_path), stopped_human.stdout)
+        self.assertTrue(appends_path.is_file())
+        saved = appends_path.read_text(encoding="utf-8")
+        self.assertIn("丢弃原文一", saved)
+        self.assertIn("丢弃原文二", saved)
+
+        # JSON mode reports discardedAppends and discardedAppendsPath.
+        turn2_ready = self.work / "stop-report-ready-2"
+        turn2_go = self.work / "stop-report-go-2"
+        self._install_fake_agy(
+            f"""
+import json, sys, time
+from pathlib import Path
+
+if "--version" in sys.argv[1:]:
+    print("1.6.0")
+    sys.exit(0)
+
+turn2_ready = Path({str(turn2_ready)!r})
+turn2_go = Path({str(turn2_go)!r})
+print(json.dumps({{"event": "init", "conversation_id": "conv-stop-report-2"}}), flush=True)
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    turn2_ready.touch()
+    while not turn2_go.exists():
+        time.sleep(0.02)
+"""
+        )
+        started2 = self.outcome(
+            self.cli("start", "--read-only", "--workdir", repo, "--model", "agyappend", "--name", "stop-json", "任务2")
+        )
+        run2_id = started2["run"]
+        run2_dir = Path(started2["dir"])
+        self.addCleanup(lambda: (turn2_go.touch(), self.cli("stop", run2_id)))
+        self.until(turn2_ready.exists, "agy running for json stop report")
+        self.assertEqual(self.cli("reply", run2_id, "JSON丢弃原文").returncode, 0)
+
+        stopped_json = self.outcome(self.cli("stop", run2_id))
+        self.assertEqual(stopped_json.get("discardedAppends"), 1)
+        self.assertEqual(stopped_json.get("discardedAppendsPath"), str(run2_dir / "appends.json"))
+
 
 if __name__ == "__main__":
     unittest.main()

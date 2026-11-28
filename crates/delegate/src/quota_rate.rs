@@ -668,8 +668,10 @@ fn cmd_ack(args: &[String]) -> Res<i32> {
             "--all" => all = true,
             "--json" => json_out = true,
             other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown option {other:?} for `delegate agy quota-rate ack` (expected: [<account>|--all] [--json])"
+                return Err(unrecognized_arg(
+                    other,
+                    &["--all", "--json"],
+                    "delegate agy quota-rate ack [<account>|--all] [--json]",
                 ));
             }
             other => {

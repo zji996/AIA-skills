@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `delegate`：新增 `delegate reply <run> --now` 紧急打断运行中任务并在同会话、同工作树续下一轮（按原顺序合并未投递追加与本条，保留工作树改动；可与 `--wait` 组合、与 `--when-done` 互斥；`status`/`card`/TUI 标明 `--now` 打断），`stop` 丢弃未投递追加时输出条数与 `appends.json` 路径；`show`/`status <run>`/`card` 显示实际工作树路径（含 pool 槽位或已清理归档位置）与本机试跑命令；未知长参数按同义词（`--brief-file`/`--brief`/`--file`→`--prompt-file`）、前缀与编辑距离给出 1–2 个最接近提示。
 - `delegate`：`delegate lane`（含 `lane --measure`）启动子进程时默认将 stdin 接 `/dev/null`，避免在伪终端（如 agy）下运行测试或工具时误触交互提示而永久挂起；新增 `--stdin-inherit` 显式开关（默认关闭）供交互命令继承调用方 stdin，同步更新帮助与文档。
 - `repo-governance`：`audit-context.py` 新增 `--fail-on none` 仅打印 `WARN` 不返回非零退出码；`scripts/check.sh` 与 `scripts/verify.sh` 默认将 token 预算检查改为提醒不阻断，保留 `--strict` 与 `AIA_SKILLS_STRICT_BUDGET=1` 供手动严格校验。
 

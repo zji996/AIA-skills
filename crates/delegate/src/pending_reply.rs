@@ -19,6 +19,21 @@ use std::time::Duration;
 pub const APPEND_HEADER: &str =
     "追加问题（主控在你作答期间补充）：把它并进你的完整答复，最终答复要覆盖原任务和全部追加";
 
+pub const NOW_MERGED_HEADER: &str =
+    "主控打断了上一轮并合并以下指令（按原顺序，请一起处理）：";
+
+#[derive(Clone, Debug, Default)]
+pub struct CancelOutcome {
+    pub cancelled: usize,
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub enum TakeForNow {
+    Active(Vec<AppendItem>),
+    AlreadyFinished,
+}
+
 const APPENDS_FILE: &str = "appends.json";
 const PENDING_FILE: &str = "pending-reply.json";
 const LOCK_FILE: &str = "reply.lock";
@@ -179,6 +194,26 @@ pub fn format_merged_followup(items: &[AppendItem]) -> String {
         text.push_str("\n\n");
         text.push_str(&note);
     }
+    text
+}
+
+/// Merge undelivered appends (in their original sequence order) with the urgent `--now` message
+/// into a single follow-up prompt. When no undelivered appends exist, returns `current` as-is.
+pub fn format_now_merged_prompt(undelivered: &[AppendItem], current: &str) -> String {
+    if undelivered.is_empty() {
+        return current.to_string();
+    }
+    let mut text = String::from(NOW_MERGED_HEADER);
+    text.push_str("\n\n");
+    for (idx, item) in undelivered.iter().enumerate() {
+        if idx > 0 {
+            text.push_str("\n\n");
+        }
+        let n = idx + 1;
+        text.push_str(&format!("{n}. {}", item.message.trim_end()));
+    }
+    let last_n = undelivered.len() + 1;
+    text.push_str(&format!("\n\n{last_n}. {}", current.trim_end()));
     text
 }
 
@@ -693,7 +728,7 @@ pub fn delivered_in_run_items(run: &Path) -> Vec<AppendItem> {
         .into_iter()
         .flatten()
         .filter(|item| {
-            s(item, "delivery") != "fallback"
+            !matches!(s(item, "delivery"), "fallback" | "now")
                 && !item["deliveredAt"].is_null()
                 && item["cancelledAt"].is_null()
         })
@@ -797,9 +832,132 @@ pub fn revert_to_fallback(run: &Path, items: &[AppendItem]) -> Res<()> {
     Ok(())
 }
 
+/// Extract legacy `pending-reply.json` items into `mailbox["items"]` when `appends.json`
+/// does not exist yet so cancelled or `--now`-taken messages always retain their original text
+/// at `<run>/appends.json`.
+fn import_legacy_pending_items(pending: &Value, mailbox: &mut Value) -> usize {
+    let mut imported = 0usize;
+    let mut next_seq = mailbox["nextSeq"].as_u64().unwrap_or(1).max(1);
+    let cwd = s(pending, "cwd").to_string();
+    let images = pending["images"].as_array().cloned().unwrap_or_default();
+    let args = pending["args"].clone();
+    if let Some(msgs) = pending["messages"].as_array().filter(|a| !a.is_empty()) {
+        for m in msgs {
+            let msg = s(m, "message");
+            if msg.is_empty() {
+                continue;
+            }
+            let seq = m["seq"].as_u64().unwrap_or(next_seq);
+            next_seq = next_seq.max(seq + 1);
+            let queued_at = {
+                let q = s(m, "queuedAt");
+                if q.is_empty() { s(pending, "queuedAt") } else { q }
+            };
+            if let Some(arr) = mailbox["items"].as_array_mut() {
+                arr.push(json!({
+                    "seq": seq,
+                    "message": msg,
+                    "gitIgnoredNote": Value::Null,
+                    "images": if imported == 0 { images.clone() } else { Vec::new() },
+                    "args": args,
+                    "cwd": cwd,
+                    "queuedAt": queued_at,
+                    "deliveredAt": Value::Null,
+                    "deliveredRound": Value::Null,
+                    "delivery": "fallback",
+                    "cancelledAt": Value::Null,
+                }));
+            }
+            imported += 1;
+        }
+    } else if !s(pending, "message").is_empty() {
+        let seq = next_seq;
+        next_seq += 1;
+        if let Some(arr) = mailbox["items"].as_array_mut() {
+            arr.push(json!({
+                "seq": seq,
+                "message": s(pending, "message"),
+                "gitIgnoredNote": Value::Null,
+                "images": images,
+                "args": args,
+                "cwd": cwd,
+                "queuedAt": s(pending, "queuedAt"),
+                "deliveredAt": Value::Null,
+                "deliveredRound": Value::Null,
+                "delivery": "fallback",
+                "cancelledAt": Value::Null,
+            }));
+        }
+        imported += 1;
+    }
+    mailbox["nextSeq"] = json!(next_seq);
+    imported
+}
+
+/// Atomically drain all undelivered appended messages for `delegate reply --now`, close the
+/// mailbox, mark `.stopped`, and remove `pending-reply.json` so neither the stopping supervisor
+/// nor `_reply-pending` can deliver them concurrently.
+pub fn take_undelivered_for_now(run: &Path) -> Res<TakeForNow> {
+    let taken = {
+        let _guard = crate::locks::acquire(
+            crate::locks::LockKind::ReplyMailbox,
+            &run.join(LOCK_FILE),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        if !runs::active(&runs::state(run)) {
+            return Ok(TakeForNow::AlreadyFinished);
+        }
+        touch(run.join(".stopped"));
+        let appends_path = run.join(APPENDS_FILE);
+        let pending_path = run.join(PENDING_FILE);
+        let has_appends = appends_path.is_file();
+        let legacy_pending = if !has_appends && pending_path.is_file() {
+            let v = json(&pending_path);
+            v.is_object().then_some(v)
+        } else {
+            None
+        };
+        let _ = fs::remove_file(&pending_path);
+
+        let mut taken = Vec::new();
+        if has_appends || legacy_pending.is_some() {
+            let mut mailbox = load_mailbox(run);
+            if let Some(ref lp) = legacy_pending {
+                import_legacy_pending_items(lp, &mut mailbox);
+            }
+            let now = iso();
+            if let Some(arr) = mailbox["items"].as_array_mut() {
+                for item in arr.iter_mut() {
+                    if item["deliveredAt"].is_null() && item["cancelledAt"].is_null() {
+                        taken.push(item_from_value(item));
+                        item["delivery"] = json!("now");
+                        item["deliveredAt"] = json!(&now);
+                    }
+                }
+            }
+            taken.sort_by_key(|it| it.seq);
+            mailbox["closed"] = json!(true);
+            if mailbox["closedAt"].is_null() {
+                mailbox["closedAt"] = json!(&now);
+            }
+            if let Some(obj) = mailbox.as_object_mut() {
+                obj.remove("fallbackError");
+            }
+            write_json(&appends_path, &mailbox)?;
+        }
+        taken
+    };
+    crate::index::upsert_run(run);
+    crate::board::refresh_for_run(run);
+    Ok(TakeForNow::Active(taken))
+}
+
 /// Cancel all undelivered appended messages (both in-run and post-settle fallback).
-pub fn cancel(run: &Path) -> Res<()> {
-    {
+/// Returns how many undelivered appends were discarded and the path to `<run>/appends.json`
+/// retaining their original text.
+pub fn cancel(run: &Path) -> Res<CancelOutcome> {
+    let outcome = {
         let _guard = crate::locks::acquire(
             crate::locks::LockKind::ReplyMailbox,
             &run.join(LOCK_FILE),
@@ -807,14 +965,29 @@ pub fn cancel(run: &Path) -> Res<()> {
         )
         .map_err(|e| e.to_string())?;
         touch(run.join(".stopped"));
-        let _ = fs::remove_file(run.join(PENDING_FILE));
-        if run.join(APPENDS_FILE).is_file() {
+        let appends_path = run.join(APPENDS_FILE);
+        let pending_path = run.join(PENDING_FILE);
+        let has_appends = appends_path.is_file();
+        let legacy_pending = if !has_appends && pending_path.is_file() {
+            let v = json(&pending_path);
+            v.is_object().then_some(v)
+        } else {
+            None
+        };
+        let _ = fs::remove_file(&pending_path);
+
+        let mut cancelled = 0usize;
+        if has_appends || legacy_pending.is_some() {
             let mut mailbox = load_mailbox(run);
+            if let Some(ref lp) = legacy_pending {
+                import_legacy_pending_items(lp, &mut mailbox);
+            }
             let now = iso();
             if let Some(arr) = mailbox["items"].as_array_mut() {
                 for item in arr.iter_mut() {
                     if item["deliveredAt"].is_null() && item["cancelledAt"].is_null() {
                         item["cancelledAt"] = json!(&now);
+                        cancelled += 1;
                     }
                 }
             }
@@ -825,12 +998,16 @@ pub fn cancel(run: &Path) -> Res<()> {
             if let Some(obj) = mailbox.as_object_mut() {
                 obj.remove("fallbackError");
             }
-            write_json(run.join(APPENDS_FILE), &mailbox)?;
+            write_json(&appends_path, &mailbox)?;
         }
-    }
+        CancelOutcome {
+            cancelled,
+            path: (cancelled > 0).then_some(appends_path),
+        }
+    };
     crate::index::upsert_run(run);
     crate::board::refresh_for_run(run);
-    Ok(())
+    Ok(outcome)
 }
 
 /// Lock-free summary for `status`, `card`, `snapshot`, and TUI.
@@ -1469,6 +1646,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parent_failed_with_agy_quota(&run), None);
+
+        let _ = fs::remove_dir_all(&run);
+    }
+
+    #[test]
+    fn format_now_merged_prompt_preserves_order_and_cancel_reports_count_and_path() {
+        let items = vec![
+            AppendItem {
+                seq: 1,
+                message: "先改 A".into(),
+                git_ignored_note: None,
+                images: vec![],
+                args: vec![],
+                cwd: String::new(),
+                queued_at: String::new(),
+            },
+            AppendItem {
+                seq: 2,
+                message: "再改 B".into(),
+                git_ignored_note: None,
+                images: vec![],
+                args: vec![],
+                cwd: String::new(),
+                queued_at: String::new(),
+            },
+        ];
+        assert_eq!(format_now_merged_prompt(&[], "直接收尾"), "直接收尾");
+        let merged = format_now_merged_prompt(&items, "直接收尾");
+        assert!(merged.contains("1. 先改 A"), "{merged}");
+        assert!(merged.contains("2. 再改 B"), "{merged}");
+        assert!(merged.contains("3. 直接收尾"), "{merged}");
+        assert!(merged.find("1. 先改 A").unwrap() < merged.find("2. 再改 B").unwrap());
+        assert!(merged.find("2. 再改 B").unwrap() < merged.find("3. 直接收尾").unwrap());
+
+        // Legacy pending-reply.json without appends.json is preserved into appends.json on cancel.
+        let run = temp_run("legacy-cancel");
+        write_json(
+            run.join(PENDING_FILE),
+            &json!({
+                "message": "旧版待投递消息",
+                "queuedAt": "2026-11-29T00:00:00Z",
+                "cwd": "/tmp",
+            }),
+        )
+        .unwrap();
+        let outcome = cancel(&run).unwrap();
+        assert_eq!(outcome.cancelled, 1);
+        let saved_path = outcome.path.expect("cancel must return saved path");
+        assert_eq!(saved_path, run.join(APPENDS_FILE));
+        assert!(saved_path.is_file());
+        assert!(read(&saved_path).contains("旧版待投递消息"));
+        // Calling cancel a second time is idempotent and reports 0 newly discarded.
+        let second = cancel(&run).unwrap();
+        assert_eq!(second.cancelled, 0);
+        assert!(second.path.is_none());
 
         let _ = fs::remove_dir_all(&run);
     }

@@ -1124,6 +1124,10 @@ fn build_chain_rounds(
                             .and_then(|x| x.get("question"))
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
+                        interrupted_by_now: rv
+                            .and_then(|x| x.get("interruptedByNow"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                         elapsed_seconds: rv
                             .and_then(|x| x.get("elapsedSeconds"))
                             .and_then(Value::as_u64),
@@ -1160,6 +1164,10 @@ fn build_chain_rounds(
                     kind: "reply".to_string(),
                     state: cur_state.to_string(),
                     question: false,
+                    interrupted_by_now: v
+                        .get("interruptedByNow")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     elapsed_seconds: v.get("elapsedSeconds").and_then(Value::as_u64),
                     path: None,
                     total_lines: None,
@@ -1200,6 +1208,10 @@ fn build_chain_rounds(
                         .get("question")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    interrupted_by_now: rv
+                        .get("interruptedByNow")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     elapsed_seconds: rv.get("elapsedSeconds").and_then(Value::as_u64),
                     path: rv
                         .get("result")
@@ -1220,6 +1232,7 @@ fn build_chain_rounds(
                     kind: kind.to_string(),
                     state: "archived".to_string(),
                     question: false,
+                    interrupted_by_now: false,
                     elapsed_seconds: None,
                     path: None,
                     total_lines: None,
@@ -1529,6 +1542,14 @@ fn parse_run_item(
         chain_rounds,
         agy_account_switch: parse_agy_account_switch(v.get("agyAccountSwitch")),
         review_agy_account_switch: parse_agy_account_switch(v.get("reviewAgyAccountSwitch")),
+        interrupted_by_now: v
+            .get("interruptedByNow")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        reply_now: v
+            .get("replyNow")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -4769,5 +4790,75 @@ mod snapshot_tests {
             .expect("unreplied scout run");
         assert_eq!(unreplied.group, GroupKind::Pending);
         assert!(unreplied.question);
+    }
+
+    #[test]
+    fn interrupted_by_now_and_reply_now_surface_in_tui_model_and_rounds() {
+        let raw = r#"{
+            "schemaVersion": 1,
+            "seq": 1,
+            "repos": [{
+                "path": "/tmp/demo",
+                "runs": [
+                    {
+                        "run": "20261129-030000-r1",
+                        "name": "urgent-work",
+                        "state": "stopped",
+                        "mode": "write",
+                        "interruptedByNow": true,
+                        "stoppedReason": "reply_now"
+                    },
+                    {
+                        "run": "20261129-030010-r2",
+                        "name": "reply to urgent-work",
+                        "parent": "20261129-030000-r1",
+                        "state": "running",
+                        "mode": "write",
+                        "replyNow": true
+                    }
+                ]
+            }],
+            "events": [],
+            "lane": {"maxHeavy": 2, "heavyJobs": 4, "active": [], "queued": []},
+            "dagQueue": [],
+            "merges": [],
+            "candidates": []
+        }"#;
+        let snap = parse_snapshot_json(raw, None, None).expect("snapshot parses");
+        let runs = &snap.repos[0].runs;
+        let r2 = runs
+            .iter()
+            .find(|r| r.run == "20261129-030010-r2")
+            .expect("collapsed head run");
+        assert!(r2.reply_now);
+        assert!(!r2.interrupted_by_now);
+        assert_eq!(r2.chain_rounds.len(), 2);
+        assert!(r2.chain_rounds[0].interrupted_by_now);
+        assert_eq!(r2.chain_rounds[0].state, "stopped");
+
+        // Standalone interrupted run (when no child exists or inspected directly) carries badge & flag.
+        let raw_single = r#"{
+            "schemaVersion": 1,
+            "seq": 1,
+            "repos": [{
+                "path": "/tmp/demo",
+                "runs": [{
+                    "run": "20261129-030000-r1",
+                    "name": "urgent-work",
+                    "state": "stopped",
+                    "mode": "write",
+                    "interruptedByNow": true
+                }]
+            }],
+            "events": [],
+            "lane": {"maxHeavy": 2, "heavyJobs": 4, "active": [], "queued": []},
+            "dagQueue": [],
+            "merges": [],
+            "candidates": []
+        }"#;
+        let snap_single = parse_snapshot_json(raw_single, None, None).expect("single snapshot parses");
+        let r1 = &snap_single.repos[0].runs[0];
+        assert!(r1.interrupted_by_now);
+        assert_eq!(r1.state_badge(), "--now停");
     }
 }

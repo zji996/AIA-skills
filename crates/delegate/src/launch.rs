@@ -38,6 +38,7 @@ pub struct Options {
     pub protect: Vec<String>,
     pub allow: Vec<String>,
     pub when_done: bool,
+    pub now: bool,
     pub protect_reasons: std::collections::BTreeMap<String, String>,
     pub read_only: bool,
     pub shell: bool,
@@ -136,6 +137,7 @@ fn launch_valid_flags(reply: bool, collect: bool) -> Vec<&'static str> {
             "--no-sync",
             "--wait",
             "--when-done",
+            "--now",
             "--minor",
             "--over-limit",
         ]);
@@ -188,6 +190,8 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--read-only",
                 "--in-place",
                 "--worktree",
+                "--in",
+                "--share",
                 "--protect",
                 "--protect-reason",
                 "--retries",
@@ -196,6 +200,9 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
             ]
             .contains(&key)
         {
+            return Err(unrecognized_arg(a, &launch_valid_flags(reply, collect), cmd_name));
+        }
+        if !reply && key == "--over-limit" {
             return Err(unrecognized_arg(a, &launch_valid_flags(reply, collect), cmd_name));
         }
         if key == "--protect-reason" {
@@ -350,6 +357,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--no-sync" if reply => o.no_sync = true,
                 "--wait" if reply => o.wait = true,
                 "--when-done" if reply => o.when_done = true,
+                "--now" if reply => o.now = true,
                 "--json" => crate::output::enable_json(),
                 "--minor" if reply => o.minor = true,
                 "--progress" => o.progress = true,
@@ -388,6 +396,9 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
     }
     if o.sync && o.no_sync {
         return Err("--sync and --no-sync are exclusive".into());
+    }
+    if o.now && o.when_done {
+        return Err("--now and --when-done are mutually exclusive".into());
     }
     if reply {
         if o.run.is_none() {
@@ -2934,6 +2945,9 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     if extra["worktree"].is_null() {
         extra.as_object_mut().unwrap().remove("worktree");
     }
+    if o.now {
+        extra["replyNow"] = json!(true);
+    }
     let child = launch(
         o,
         &prompt,
@@ -3826,6 +3840,9 @@ pub fn launch(
     }
     if b(extra, "newAfterApply") {
         meta["newAfterApply"] = json!(true);
+    }
+    if b(extra, "replyNow") {
+        meta["replyNow"] = json!(true);
     }
     // A forked session continues on the executable that wrote it: Pi and rpi
     // keep different session formats.

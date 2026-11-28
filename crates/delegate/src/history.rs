@@ -1942,6 +1942,17 @@ pub fn show_command(args: &[String]) -> Res<i32> {
     }
 
     let original_expired = disk_dir.is_none();
+    let (wt_info, interrupted_by_now, reply_now) = if let Some(ref dir) = disk_dir {
+        let meta = json(dir.join("meta.json"));
+        let sum = json(dir.join("summary.json"));
+        (
+            crate::worktree::display_info(dir, &meta),
+            b(&sum, "interruptedByNow"),
+            b(&meta, "replyNow"),
+        )
+    } else {
+        (None, false, false)
+    };
 
     // Gather unified fields from disk_dir (authoritative when present) + history fallback.
     let (
@@ -2123,6 +2134,19 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         Vec::new()
     };
     let chain = build_chain(&run_id, &entries);
+    let try_local_cmd = wt_info
+        .as_ref()
+        .and_then(|wt| wt.local_trial_command(&run_id, has_patch))
+        .or_else(|| {
+            (mode == "write" && has_patch).then(|| {
+                let dir_arg = if !source_root.is_empty() {
+                    shell_quote(&source_root)
+                } else {
+                    "<dir>".to_string()
+                };
+                format!("delegate patch {run_id} | git -C {dir_arg} apply")
+            })
+        });
 
     if json_mode {
         let mut next = serde_json::Map::new();
@@ -2131,6 +2155,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         }
         if has_patch {
             next.insert("patch".into(), json!(format!("delegate patch {run_id}")));
+        }
+        if let Some(ref cmd) = try_local_cmd {
+            next.insert("tryLocal".into(), json!(cmd));
         }
         if archive_alive {
             next.insert("archive".into(), json!(archive_path));
@@ -2167,6 +2194,19 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             "originalExpired": original_expired,
             "next": Value::Object(next),
         });
+        if let Some(ref wt) = wt_info {
+            out["worktree"] = json!(wt.path);
+            out["worktreeCleaned"] = json!(wt.cleaned);
+            if wt.pooled {
+                out["worktreePooled"] = json!(true);
+            }
+        }
+        if interrupted_by_now {
+            out["interruptedByNow"] = json!(true);
+        }
+        if reply_now {
+            out["replyNow"] = json!(true);
+        }
         if tokens_delta.as_object().is_some_and(|o| !o.is_empty()) {
             out["tokensDelta"] = tokens_delta;
         }
@@ -2174,7 +2214,11 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         return Ok(0);
     }
 
-    let st_label = state_label_full(&state, question, policy_refused, !applied_at.is_empty());
+    let st_label = if state == "stopped" && interrupted_by_now {
+        "已停止（被 --now 打断）".to_string()
+    } else {
+        state_label_full(&state, question, policy_refused, !applied_at.is_empty())
+    };
     let model_label = compact_model_label(&agent, &model, &model_name, &tier);
     let mut header = vec![
         run_id.clone(),
@@ -2200,6 +2244,12 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         header.push(format!("返工 {rework_count}"));
     }
     println!("{}", header.join(" · "));
+
+    if interrupted_by_now {
+        println!("中断：本轮被 delegate reply --now 打断");
+    } else if reply_now {
+        println!("续做来源：由 delegate reply --now 打断上一轮后在同会话发起");
+    }
 
     if !started_at.is_empty() || !finished_at.is_empty() {
         let s_str = iso_epoch(&started_at)
@@ -2295,6 +2345,13 @@ pub fn show_command(args: &[String]) -> Res<i32> {
     }
 
     if original_expired {
+        if mode == "write" {
+            if !archive_path.is_empty() {
+                println!("工作树：已清理（归档：{archive_path}）");
+            } else {
+                println!("工作树：已清理（原文已过期）");
+            }
+        }
         if !archive_path.is_empty() {
             println!("归档：原文已过期，仅剩索引（原路径：{archive_path}）");
         } else {
@@ -2303,6 +2360,10 @@ pub fn show_command(args: &[String]) -> Res<i32> {
     } else {
         if let Some(ref live) = live_dir {
             println!("目录：{}", live.display());
+        }
+        if let Some(ref wt) = wt_info {
+            let fallback_arch = (!archive_path.is_empty()).then_some(archive_path.as_str());
+            println!("工作树：{}", wt.format_value(fallback_arch));
         }
         if archive_alive {
             println!("归档：{archive_path}");
@@ -2313,6 +2374,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         }
         if has_patch {
             next_parts.push(format!("delegate patch {run_id}"));
+        }
+        if let Some(ref cmd) = try_local_cmd {
+            next_parts.push(format!("本机试跑 {cmd}"));
         }
         if archive_alive {
             next_parts.push(format!("原文归档 {archive_path}"));

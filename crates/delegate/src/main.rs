@@ -1794,6 +1794,164 @@ fn clean(args: &[String]) -> Res<i32> {
     }
     Ok(0)
 }
+fn recover_session_id(run: &Path, meta: &Value) -> Option<String> {
+    let evs = runs::events(run);
+    if let Some(id) = evs
+        .iter()
+        .rev()
+        .find(|x| s(x, "e") == "session" && !s(x, "id").is_empty())
+        .map(|x| s(x, "id").to_string())
+    {
+        if agents::continuation_target(meta, &id).is_some() {
+            return Some(id);
+        }
+    }
+    if !crate::agy::is_agy(s(meta, "model")) {
+        let sdir = s(meta, "sessionDir");
+        if !sdir.is_empty() {
+            for f in agents::session_files(Path::new(sdir)).into_iter().rev() {
+                if let Some(stem) = f.file_stem().and_then(|x| x.to_str()) {
+                    if let Some((_, id)) = stem.rsplit_once('_') {
+                        if !id.is_empty() && agents::continuation_target(meta, id).is_some() {
+                            return Some(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let fork = s(meta, "fork");
+    if !fork.is_empty() {
+        if crate::agy::is_agy(s(meta, "model")) {
+            return Some(fork.to_string());
+        } else if Path::new(fork).is_file() {
+            let sdir = Path::new(s(meta, "sessionDir"));
+            if !sdir.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(sdir);
+                if let Some(fname) = Path::new(fork).file_name() {
+                    let dst = sdir.join(fname);
+                    if !dst.is_file() {
+                        let _ = fs::copy(fork, &dst);
+                    }
+                    if let Some(stem) = Path::new(fname).file_stem().and_then(|x| x.to_str()) {
+                        if let Some((_, id)) = stem.rsplit_once('_') {
+                            if !id.is_empty() && agents::continuation_target(meta, id).is_some() {
+                                return Some(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn stop_run_process(run: &Path, interrupted_by_now: bool) -> Res<()> {
+    let old = runs::state(run);
+    if !runs::active(&old) && runs::agent_alive(run) {
+        let pid = read(run.join("agent.pid"))
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(0);
+        cleanup::record(run, pid);
+        kill_group(pid, 1.0);
+        agy_accounts::cleanup_run_agy_home(run);
+    }
+    if runs::active(&old) || runs::supervisor_alive(run) {
+        let pid = read(run.join("pid")).trim().parse::<i32>().unwrap_or(0);
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        for tick in 0..60 {
+            if run.join("exit_code").is_file() {
+                break;
+            }
+            if tick >= 1 && !runs::supervisor_alive(run) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let run_meta = json(run.join("meta.json"));
+        if !run.join("exit_code").is_file() {
+            for file in ["agent.pid", "pi.pid", "pid"] {
+                let pid = read(run.join(file)).trim().parse::<i32>().unwrap_or(0);
+                if pid > 0 {
+                    cleanup::record(run, pid);
+                    kill_group(pid, 1.0);
+                }
+            }
+            cleanup::record(run, 0);
+            agy_accounts::cleanup_run_agy_home(run);
+            let mut sum = json!({"state":"stopped"});
+            if interrupted_by_now {
+                sum["interruptedByNow"] = json!(true);
+                sum["stoppedReason"] = json!("reply_now");
+            }
+            if let Some(sid) = recover_session_id(run, &run_meta) {
+                sum["session"] = json!(sid);
+            }
+            if let Some(cleanup) = cleanup::summary(run) {
+                sum["cleanup"] = cleanup;
+            }
+            finish_run(run, sum, 1)?;
+        } else {
+            let mut sum = json(run.join("summary.json"));
+            let mut changed = false;
+            let state_changed = s(&sum, "state") != "stopped";
+            if state_changed {
+                sum["state"] = json!("stopped");
+                changed = true;
+            }
+            if interrupted_by_now && !b(&sum, "interruptedByNow") {
+                sum["interruptedByNow"] = json!(true);
+                sum["stoppedReason"] = json!("reply_now");
+                changed = true;
+            }
+            if s(&sum, "session").is_empty() {
+                if let Some(sid) = recover_session_id(run, &run_meta) {
+                    sum["session"] = json!(sid);
+                    changed = true;
+                }
+            }
+            if changed {
+                write_json(run.join("summary.json"), &sum)?;
+                history::record_finish(run);
+                if state_changed || interrupted_by_now {
+                    let mut payload = json!({"name": s(&run_meta, "name"), "state": "stopped"});
+                    if interrupted_by_now {
+                        payload["interruptedByNow"] = json!(true);
+                        payload["stoppedReason"] = json!("reply_now");
+                    }
+                    events::emit(
+                        &events::run_id_for(run, &run_meta),
+                        &events::repo_for_meta(&run_meta),
+                        "stopped",
+                        payload,
+                    );
+                }
+            }
+        }
+    }
+    if runs::agent_alive(run) {
+        let pid = read(run.join("agent.pid"))
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(0);
+        cleanup::record(run, pid);
+        kill_group(pid, 1.0);
+        agy_accounts::cleanup_run_agy_home(run);
+    }
+    if !run.join("result.md").exists() {
+        touch(run.join(".delivered"));
+    }
+    index::upsert_run(run);
+    board::refresh_for_run(run);
+    Ok(())
+}
+
 fn stop(args: &[String]) -> Res<i32> {
     let (args, flags, _) = parse_simple("stop", args, &["--json"], &[])?;
     if has(&flags, "--json") {
@@ -1803,73 +1961,48 @@ fn stop(args: &[String]) -> Res<i32> {
         return Err("stop requires at least one run".into());
     }
     for reference in args {
+        let run1 = runs::resolve_head(&reference)?;
+        let c1 = crate::pending_reply::cancel(&run1)?;
         let run = runs::resolve_head(&reference)?;
-        crate::pending_reply::cancel(&run)?;
-        let run = runs::resolve_head(&reference)?;
-        crate::pending_reply::cancel(&run)?;
-        let old = runs::state(&run);
-        if !runs::active(&old) && runs::agent_alive(&run) {
-            let pid = read(run.join("agent.pid"))
-                .trim()
-                .parse::<i32>()
-                .unwrap_or(0);
-            cleanup::record(&run, pid);
-            kill_group(pid, 1.0);
-            agy_accounts::cleanup_run_agy_home(&run);
-        }
-        if runs::active(&old) || runs::supervisor_alive(&run) {
-            let pid = read(run.join("pid")).trim().parse::<i32>().unwrap_or(0);
-            if pid > 0 {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-            for tick in 0..60 {
-                if run.join("exit_code").is_file() {
-                    break;
-                }
-                if tick >= 1 && !runs::supervisor_alive(&run) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if !run.join("exit_code").is_file() {
-                for file in ["agent.pid", "pi.pid", "pid"] {
-                    let pid = read(run.join(file)).trim().parse::<i32>().unwrap_or(0);
-                    if pid > 0 {
-                        cleanup::record(&run, pid);
-                        kill_group(pid, 1.0);
+        let c2 = crate::pending_reply::cancel(&run)?;
+        let mut discarded: Vec<(usize, PathBuf)> = Vec::new();
+        for c in [c1, c2] {
+            if c.cancelled > 0 {
+                if let Some(p) = c.path {
+                    if let Some(entry) = discarded.iter_mut().find(|(_, ep)| ep == &p) {
+                        entry.0 += c.cancelled;
+                    } else {
+                        discarded.push((c.cancelled, p));
                     }
                 }
-                cleanup::record(&run, 0);
-                agy_accounts::cleanup_run_agy_home(&run);
-                let mut sum = json!({"state":"stopped"});
-                if let Some(cleanup) = cleanup::summary(&run) {
-                    sum["cleanup"] = cleanup;
-                }
-                finish_run(&run, sum, 1)?;
-            } else {
-                let mut sum = json(run.join("summary.json"));
-                if s(&sum, "state") != "stopped" {
-                    sum["state"] = json!("stopped");
-                    write_json(run.join("summary.json"), &sum)?;
-                    history::record_finish(&run);
-                    let run_meta = json(run.join("meta.json"));
-                    events::emit(
-                        &events::run_id_for(&run, &run_meta),
-                        &events::repo_for_meta(&run_meta),
-                        "stopped",
-                        json!({"name": s(&run_meta, "name"), "state": "stopped"}),
-                    );
-                }
             }
         }
-        if !run.join("result.md").exists() {
-            touch(run.join(".delivered"));
+        stop_run_process(&run, false)?;
+        let total_discarded: usize = discarded.iter().map(|(n, _)| *n).sum();
+        if output::json_enabled() {
+            let mut st = runs::status(&run);
+            if total_discarded > 0 {
+                st["discardedAppends"] = json!(total_discarded);
+                if let Some((_, p)) = discarded.first() {
+                    st["discardedAppendsPath"] = json!(p.to_string_lossy());
+                }
+                if discarded.len() > 1 {
+                    st["discardedAppendsPaths"] = json!(discarded
+                        .iter()
+                        .map(|(n, p)| json!({"count": n, "path": p.to_string_lossy()}))
+                        .collect::<Vec<_>>());
+                }
+            }
+            println!("{}", format_status(st));
+        } else {
+            println!("{}", status_line(&run));
+            for (count, path) in &discarded {
+                println!(
+                    "已丢弃 {count} 条未投递的追加（原文：{}）",
+                    path.display()
+                );
+            }
         }
-        index::upsert_run(&run);
-        board::refresh_for_run(&run);
-        println!("{}", status_line(&run));
     }
     Ok(0)
 }
@@ -3506,7 +3639,65 @@ fn main_inner(args: &[String]) -> Res<i32> {
         }
         "reply" => {
             let mut o = launch::parse_launch(rest, true, true)?;
-            if let Some(enqueued) = pending_reply::enqueue(rest, &mut o)? {
+            if o.now {
+                let target = runs::resolve_head(o.run.as_deref().unwrap_or("last"))?;
+                let target_id = target
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if !runs::active(&runs::state(&target)) {
+                    eprintln!("delegate: {target_id} 已结束，--now 按普通 reply 处理");
+                    o.now = false;
+                } else {
+                    let current_prompt = launch::read_prompt(&mut o)?;
+                    match pending_reply::take_undelivered_for_now(&target)? {
+                        pending_reply::TakeForNow::AlreadyFinished => {
+                            eprintln!("delegate: {target_id} 已结束，--now 按普通 reply 处理");
+                            o.now = false;
+                            o.prompt = Some(current_prompt);
+                            o.prompt_file = None;
+                            o.words.clear();
+                        }
+                        pending_reply::TakeForNow::Active(undelivered) => {
+                            let merged = pending_reply::format_now_merged_prompt(
+                                &undelivered,
+                                &current_prompt,
+                            );
+                            if !undelivered.is_empty() {
+                                let mut imgs: Vec<String> =
+                                    pending_reply::merged_images(&undelivered)
+                                        .into_iter()
+                                        .filter_map(|v| v.as_str().map(str::to_string))
+                                        .collect();
+                                for img in &o.images {
+                                    if !imgs.contains(img) {
+                                        imgs.push(img.clone());
+                                    }
+                                }
+                                o.images = imgs;
+                            }
+                            o.prompt = Some(merged);
+                            o.prompt_file = None;
+                            o.words.clear();
+                            stop_run_process(&target, true)?;
+                            let tmeta = json(target.join("meta.json"));
+                            let tsum = json(target.join("summary.json"));
+                            if !o.fresh
+                                && (s(&tsum, "session").is_empty()
+                                    || agents::continuation_target(&tmeta, s(&tsum, "session"))
+                                        .is_none())
+                            {
+                                eprintln!(
+                                    "delegate: {target_id} 尚未建立会话，已保留工作树并带原任务说明开新会话续做"
+                                );
+                                o.fresh = true;
+                            }
+                            o.run = Some(target.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            } else if let Some(enqueued) = pending_reply::enqueue(rest, &mut o)? {
                 if output::json_enabled() {
                     let mut st = runs::status(&enqueued.run);
                     st["appendDelivery"] = json!(enqueued.mode_str());

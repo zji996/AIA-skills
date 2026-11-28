@@ -357,6 +357,7 @@ pub fn human_line_with_repo(
         "rejected" => "未通过",
         "timeout" => "超时",
         "stalled" => "卡住",
+        "stopped" if b(status, "interruptedByNow") => "已停止（被 --now 打断）",
         "stopped" => "已停止",
         "needs-redispatch" => "需要重派",
         "malformed" => "答复畸形",
@@ -926,6 +927,52 @@ pub fn format_source_drift(drift: &Value) -> Option<String> {
 /// Concise summary line followed by indented path details for `delegate status <run>`.
 pub fn human_detail(run: &Path, status: &Value) -> String {
     let mut lines = vec![human_line(run, status, true)];
+    if b(status, "interruptedByNow") {
+        lines.push("  中断：本轮被 delegate reply --now 打断".to_string());
+    } else if b(status, "replyNow") {
+        lines.push("  续做来源：由 delegate reply --now 打断上一轮后在同会话发起".to_string());
+    }
+    let wt_path = s(status, "worktree");
+    if !wt_path.is_empty() {
+        if b(status, "worktreeCleaned") {
+            let arch = s(status, "archive");
+            if !arch.is_empty() {
+                lines.push(format!("  工作树：已清理（归档：{arch}）"));
+            } else {
+                lines.push(format!("  工作树：已清理（原路径：{wt_path}）"));
+            }
+        } else {
+            lines.push(format!("  工作树：{wt_path}"));
+        }
+        let cur_id = s(status, "run");
+        let st_str = s(status, "state");
+        if s(status, "mode") == "write"
+            && !cur_id.is_empty()
+            && !runs::active(st_str)
+            && !b(status, "applied")
+        {
+            let has_patch =
+                run.join("applied.patch").is_file() || run.join("changes.patch").is_file();
+            let src = {
+                let ws = s(status, "worktreeSource");
+                if !ws.is_empty() { ws } else { s(status, "top") }
+            };
+            let dir_arg = if !src.is_empty() {
+                shell_quote(src)
+            } else {
+                "<dir>".to_string()
+            };
+            if has_patch {
+                lines.push(format!(
+                    "  本机试跑：delegate patch {cur_id} | git -C {dir_arg} apply"
+                ));
+            } else if !b(status, "worktreeCleaned") {
+                lines.push(format!(
+                    "  本机试跑：delegate diff {cur_id} --total | git -C {dir_arg} apply"
+                ));
+            }
+        }
+    }
     if status["remoteExec"].is_object() {
         let re = &status["remoteExec"];
         let host = s(re, "host");

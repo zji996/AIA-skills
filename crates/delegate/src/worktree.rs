@@ -10,6 +10,96 @@ use std::path::{Path, PathBuf};
 pub fn has_node_modules(path: &Path) -> bool {
     path.components().any(|c| c.as_os_str() == "node_modules")
 }
+
+#[derive(Clone, Debug)]
+pub struct WorktreeDisplayInfo {
+    pub path: String,
+    pub cleaned: bool,
+    pub pooled: bool,
+    pub source: String,
+    pub archive: Option<String>,
+}
+
+impl WorktreeDisplayInfo {
+    pub fn format_value(&self, fallback_archive: Option<&str>) -> String {
+        if !self.cleaned {
+            return self.path.clone();
+        }
+        let arch = self
+            .archive
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .or_else(|| fallback_archive.filter(|a| !a.is_empty()));
+        if let Some(a) = arch {
+            format!("已清理（归档：{a}）")
+        } else {
+            format!("已清理（原路径：{}）", self.path)
+        }
+    }
+
+    pub fn local_trial_command(&self, run_id: &str, has_patch: bool) -> Option<String> {
+        let dir_arg = if !self.source.is_empty() {
+            shell_quote(&self.source)
+        } else {
+            "<dir>".to_string()
+        };
+        if has_patch {
+            Some(format!("delegate patch {run_id} | git -C {dir_arg} apply"))
+        } else if !self.cleaned {
+            Some(format!(
+                "delegate diff {run_id} --total | git -C {dir_arg} apply"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Inspect the actual worktree path of `run` (including pool slots like
+/// `~/.cache/delegate/pool/<repo>-N`) and determine whether it has been cleaned or reassigned.
+pub fn display_info(run: &Path, meta: &Value) -> Option<WorktreeDisplayInfo> {
+    if !meta["worktree"].is_object() {
+        return None;
+    }
+    let raw_path = s(&meta["worktree"], "path").trim();
+    if raw_path.is_empty() {
+        return None;
+    }
+    let was_released = raw_path.ends_with("#released");
+    let clean_path = raw_path.trim_end_matches("#released").to_string();
+    if clean_path.is_empty() {
+        return None;
+    }
+    let wt = Path::new(&clean_path);
+    let pooled = b(&meta["worktree"], "pooled") || crate::pool::is_slot(wt);
+    let cleaned = was_released
+        || run.join(".applied-cleaned").exists()
+        || crate::archive::is_record(run)
+        || !wt.is_dir()
+        || (crate::pool::is_slot(wt) && !crate::pool::slot_belongs_to_run(wt, run, meta));
+    let source = {
+        let src = s(&meta["worktree"], "source");
+        if !src.is_empty() {
+            src.to_string()
+        } else {
+            s(meta, "top").to_string()
+        }
+    };
+    let archive = if crate::archive::is_record(run) {
+        run.parent().map(|p| p.to_string_lossy().into_owned())
+    } else {
+        crate::archive::status(run)
+            .map(|m| s(&m, "path").to_string())
+            .filter(|p| !p.is_empty())
+    };
+    Some(WorktreeDisplayInfo {
+        path: clean_path,
+        cleaned,
+        pooled,
+        source,
+        archive,
+    })
+}
 pub fn work_config(val: &Value, path: &Path) -> Res<Value> {
     let work = val
         .get("worktree")

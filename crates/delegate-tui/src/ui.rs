@@ -1663,6 +1663,21 @@ fn build_detail_lines(
     if !timing_parts.is_empty() {
         push_wrapped(&mut out, &timing_parts.join(" · "), width, muted());
     }
+    if run.interrupted_by_now {
+        push_wrapped(
+            &mut out,
+            "中断: 本轮被 delegate reply --now 打断",
+            width,
+            Style::default().fg(STATUS_PENDING),
+        );
+    } else if run.reply_now {
+        push_wrapped(
+            &mut out,
+            "续做来源: 由 delegate reply --now 打断上一轮后在同会话发起",
+            width,
+            Style::default().fg(STATUS_PENDING),
+        );
+    }
 
     // Three-gate horizontal bar (验收 │ 审查 │ 预合并)
     let accept_part = match &run.accept {
@@ -1948,6 +1963,7 @@ fn build_detail_lines(
                     "delivered" => "已交付",
                     "answered" => "已答复",
                     "rejected" => "未通过",
+                    "stopped" if r.interrupted_by_now => "已停止（被 --now 打断）",
                     "stopped" => "已停止",
                     "failed" => "失败",
                     "archived" => "已归档",

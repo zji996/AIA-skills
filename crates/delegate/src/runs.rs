@@ -1236,8 +1236,20 @@ fn status_with_opts_and_work(
     {
         out["promptProtectedPaths"] = meta["promptProtectedPaths"].clone();
     }
-    if meta["worktree"].is_object() {
+    if let Some(wt) = crate::worktree::display_info(run, &meta) {
+        out["worktree"] = json!(wt.path);
+        out["worktreeCleaned"] = json!(wt.cleaned);
+        if wt.pooled {
+            out["worktreePooled"] = json!(true);
+        }
+        if !wt.source.is_empty() {
+            out["worktreeSource"] = json!(wt.source);
+        }
+    } else if meta["worktree"].is_object() {
         out["worktree"] = json!(s(&meta["worktree"], "path"));
+    }
+    if b(&meta, "replyNow") {
+        out["replyNow"] = json!(true);
     }
     if !s(&meta, "top").is_empty() {
         out["top"] = meta["top"].clone();
@@ -1356,6 +1368,8 @@ fn status_with_opts_and_work(
             "escalatedFrom",
             "question",
             "scoutQuestion",
+            "interruptedByNow",
+            "stoppedReason",
             "policyRefused",
             "policyRewriteAttempted",
             "queuedSeconds",

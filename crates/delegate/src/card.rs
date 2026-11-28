@@ -3976,6 +3976,14 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
         };
         next_cmds.push(json!({"label": "重试审查（审查环境错误）", "command": retry_cmd}));
     }
+    let wt_info = crate::worktree::display_info(run, meta);
+    let has_patch = run.join("applied.patch").is_file() || run.join("changes.patch").is_file();
+    if let Some(cmd) = wt_info
+        .as_ref()
+        .and_then(|wt| wt.local_trial_command(&run_id, has_patch))
+    {
+        next_cmds.push(json!({"label": "本机试跑交付", "command": cmd}));
+    }
     if needs_sign {
         next_cmds.push(json!({"label": "受控路径签字", "command": format!("delegate sign {run_id}")}));
     }
@@ -4134,6 +4142,25 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
     if let Some(appends) = crate::pending_reply::summary_json(run) {
         card_doc["appends"] = appends;
     }
+    if b(sum, "interruptedByNow") {
+        card_doc["interruptedByNow"] = json!(true);
+        if !s(sum, "stoppedReason").is_empty() {
+            card_doc["stoppedReason"] = sum["stoppedReason"].clone();
+        }
+    }
+    if b(meta, "replyNow") {
+        card_doc["replyNow"] = json!(true);
+    }
+    if let Some(ref wt) = wt_info {
+        card_doc["worktree"] = json!(wt.path);
+        card_doc["worktreeCleaned"] = json!(wt.cleaned);
+        if wt.pooled {
+            card_doc["worktreePooled"] = json!(true);
+        }
+        if let Some(ref arch) = wt.archive {
+            card_doc["archive"] = json!(arch);
+        }
+    }
     if b(sum, "answerHasQuestion") && !b(sum, "question") {
         card_doc["answerHasQuestion"] = json!(true);
     }
@@ -4193,6 +4220,7 @@ pub fn render_card_human(card: &Value) -> String {
             "rejected" => "未通过",
             "running" => "运行中",
             "scouting" => "探路中",
+            "stopped" if b(card, "interruptedByNow") => "已停止（被 --now 打断）",
             "stopped" => "已停止",
             "failed" => "失败",
             _ => state,
@@ -4317,6 +4345,23 @@ pub fn render_card_human(card: &Value) -> String {
         out.push(format!(
             "验收：{accept_line} · 审查：{review_head} · 用量 {tok_str}"
         ));
+    }
+    if b(card, "interruptedByNow") {
+        out.push("中断：本轮被 delegate reply --now 打断".to_string());
+    } else if b(card, "replyNow") {
+        out.push("续做来源：由 delegate reply --now 打断上一轮后在同会话发起".to_string());
+    }
+    if !s(card, "worktree").is_empty() {
+        if b(card, "worktreeCleaned") {
+            let arch = s(card, "archive");
+            if !arch.is_empty() {
+                out.push(format!("工作树：已清理（归档：{arch}）"));
+            } else {
+                out.push(format!("工作树：已清理（原路径：{}）", s(card, "worktree")));
+            }
+        } else {
+            out.push(format!("工作树：{}", s(card, "worktree")));
+        }
     }
     if rev["fallback"].is_object() {
         let fb = &rev["fallback"];

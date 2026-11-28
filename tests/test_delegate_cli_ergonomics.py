@@ -62,6 +62,36 @@ class DelegateCliErgonomicsTests(unittest.TestCase):
                 "unrecognized argument '--jso'; did you mean '--json'?",
                 "usage: delegate card ",
             ),
+            (
+                ("reply", "--brief-file", "brief.md"),
+                "unrecognized argument '--brief-file'; did you mean '--prompt-file'?",
+                "usage: delegate reply ",
+            ),
+            (
+                ("reply", "--brief", "brief.md"),
+                "unrecognized argument '--brief'; did you mean '--prompt-file'?",
+                "usage: delegate reply ",
+            ),
+            (
+                ("reply", "--file", "brief.md"),
+                "unrecognized argument '--file'; did you mean '--prompt-file'?",
+                "usage: delegate reply ",
+            ),
+            (
+                ("start", "--brief-file", "brief.md"),
+                "unrecognized argument '--brief-file'; did you mean '--prompt-file'?",
+                "usage: delegate start ",
+            ),
+            (
+                ("reply", "--prom", "hello"),
+                "unrecognized argument '--prom'; did you mean '--prompt' or '--prompt-file'?",
+                "usage: delegate reply ",
+            ),
+            (
+                ("reply", "--accept-", "echo ok"),
+                "unrecognized argument '--accept-'; did you mean '--accept-also' or '--accept-timeout'?",
+                "usage: delegate reply ",
+            ),
         ]
         for argv, expected_msg, expected_usage in cases:
             with self.subTest(argv=argv):

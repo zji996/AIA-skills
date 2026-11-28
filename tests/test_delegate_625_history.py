@@ -690,6 +690,71 @@ class Delegate625HistoryTests(unittest.TestCase):
         run_in(repo_a, "wait", r_a["run"])
         run_in(repo_b, "wait", r_b["run"])
 
+    def test_show_status_and_card_print_pool_worktree_path_and_local_trial_command(self):
+        repo = self.repo({"a.txt": "v0\n"})
+        (repo / ".delegate.json").write_text(
+            json.dumps({"worktree": {"pool": 2}, "scoutFirst": False}),
+            encoding="utf-8",
+        )
+        self.fake_pi(
+            [fixtures.answer("## 结论\n已在池槽修改 a.txt。"), fixtures.SETTLED],
+            pre="echo pool-v1 > a.txt",
+        )
+        run1 = self.outcome(
+            self.cli("run", "--worktree", "--workdir", repo, "--name", "pool-wt", "修改 a.txt", cwd=repo)
+        )
+        run_id = run1["run"]
+        pool_path = run1["worktree"]
+        self.assertIn("/pool/", pool_path, run1)
+
+        # 1) `show` prints actual pool worktree path and local trial command (human + JSON).
+        show_h = self.cli("show", run_id, human=True, cwd=repo)
+        self.assertEqual(show_h.returncode, 0, show_h.stderr)
+        self.assertIn(f"工作树：{pool_path}", show_h.stdout)
+        self.assertIn(f"delegate patch {run_id} | git -C ", show_h.stdout)
+        self.assertIn(" apply", show_h.stdout)
+
+        show_j = json.loads(self.cli("show", run_id, "--json", cwd=repo).stdout)
+        self.assertEqual(show_j["worktree"], pool_path)
+        self.assertFalse(show_j["worktreeCleaned"])
+        self.assertTrue(show_j["worktreePooled"])
+        self.assertIn(f"delegate patch {run_id} | git -C ", show_j["next"]["tryLocal"])
+
+        # 2) `status <run>` prints actual pool worktree path and local trial command.
+        st_h = self.cli("status", run_id, human=True, cwd=repo)
+        self.assertEqual(st_h.returncode, 0, st_h.stderr)
+        self.assertIn(f"工作树：{pool_path}", st_h.stdout)
+        self.assertIn(f"本机试跑：delegate patch {run_id} | git -C ", st_h.stdout)
+
+        st_j = self.outcome(self.cli("status", run_id, cwd=repo))
+        self.assertEqual(st_j["worktree"], pool_path)
+        self.assertFalse(st_j["worktreeCleaned"])
+
+        # 3) `card <run>` prints actual pool worktree path and local trial command.
+        card_h = self.cli("card", run_id, human=True, cwd=repo)
+        self.assertEqual(card_h.returncode, 0, card_h.stderr)
+        self.assertIn(f"工作树：{pool_path}", card_h.stdout)
+        self.assertIn(f"delegate patch {run_id} | git -C ", card_h.stdout)
+
+        card_j = json.loads(self.cli("card", run_id, "--json", cwd=repo).stdout)
+        self.assertEqual(card_j["worktree"], pool_path)
+        self.assertFalse(card_j["worktreeCleaned"])
+
+        # 4) After clean (with archive), show and card report 「已清理」 + archive path.
+        cleaned = self.cli("clean", "--force", run_id, cwd=repo)
+        self.assertEqual(cleaned.returncode, 0, cleaned.stdout + cleaned.stderr)
+
+        show_after = self.cli("show", run_id, human=True, cwd=repo)
+        self.assertEqual(show_after.returncode, 0, show_after.stderr)
+        self.assertIn("工作树：已清理（归档：", show_after.stdout)
+        show_after_j = json.loads(self.cli("show", run_id, "--json", cwd=repo).stdout)
+        self.assertTrue(show_after_j["worktreeCleaned"])
+        self.assertTrue(show_after_j["archive"])
+
+        card_after = self.cli("card", run_id, human=True, cwd=repo)
+        self.assertEqual(card_after.returncode, 0, card_after.stderr)
+        self.assertIn("工作树：已清理（归档：", card_after.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
