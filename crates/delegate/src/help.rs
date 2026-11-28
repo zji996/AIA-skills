@@ -502,10 +502,11 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
         ]),
         "config" => ("", "Show merged effective configuration (including the remote host).", &[]),
         "remote" => ("check", "Test SSH, rsync and remote program versions; never falls back locally.", &[]),
-        "lane" => ("[--label TEXT] [--measure] [--json] [command ...]", "Queue a heavy command with acceptance, evidence, worktree setup, and other machine checks. --measure uses the FIFO measurement reservation and reserved CPUs. Local builds share a machine jobserver FIFO (<state>/jobserver.fifo, tokens = budget - maxHeavy where budget = max(1, available_threads - 2) and default maxHeavy = max(2, budget / 12)) via an in-process per-command proxy FIFO (MAKEFLAGS/CARGO_MAKEFLAGS/CARGO_BUILD_JOBS) with dynamic seniority-weighted fair sharing (weights 1, 1/2, 1/4…, floor 2; override with DELEGATE_MAX_HEAVY / maxHeavy and DELEGATE_HEAVY_JOBS / heavyJobs). One argument is a shell command; no command shows pool status, shares, and lists the lane.", &[
+        "lane" => ("[--label TEXT] [--measure] [--json] [--stdin-inherit] [command ...]", "Queue a heavy command with acceptance, evidence, worktree setup, and other machine checks. --measure uses the FIFO measurement reservation and reserved CPUs. Child stdin defaults to /dev/null so interactive prompts cannot hang under a PTY; pass --stdin-inherit for interactive commands. Local builds share a machine jobserver FIFO (<state>/jobserver.fifo, tokens = budget - maxHeavy where budget = max(1, available_threads - 2) and default maxHeavy = max(2, budget / 12)) via an in-process per-command proxy FIFO (MAKEFLAGS/CARGO_MAKEFLAGS/CARGO_BUILD_JOBS) with dynamic seniority-weighted fair sharing (weights 1, 1/2, 1/4…, floor 2; override with DELEGATE_MAX_HEAVY / maxHeavy and DELEGATE_HEAVY_JOBS / heavyJobs). One argument is a shell command; no command shows pool status, shares, and lists the lane.", &[
             ("--label TEXT", "Label shown in the lane listing."),
             ("--measure", "Run through the machine measurement reservation."),
             ("--json", "With no command, print lane occupancy and limits as JSON."),
+            ("--stdin-inherit", "Inherit caller stdin instead of redirecting child stdin to /dev/null (for interactive commands)."),
             ("command", "Command and arguments to run; omit to list the lane."),
         ]),
         "stop" => ("runs ...", "Terminate one or more runs.", &[

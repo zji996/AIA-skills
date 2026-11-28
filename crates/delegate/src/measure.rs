@@ -619,7 +619,13 @@ pub fn execute_argv(run: &Path, real: &str, args: &[String]) -> Res<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-pub fn run_lane(command: &str, cwd: &Path, run: Option<&Path>, meta: &Value) -> Res<i32> {
+pub fn run_lane(
+    command: &str,
+    cwd: &Path,
+    run: Option<&Path>,
+    meta: &Value,
+    stdin_inherit: bool,
+) -> Res<i32> {
     let slot = acquire(command, run, meta, |ahead, labels| {
         eprintln!(
             "delegate lane --measure: 等待测量预约，前面 {ahead} 个{}",
@@ -630,6 +636,13 @@ pub fn run_lane(command: &str, cwd: &Path, run: Option<&Path>, meta: &Value) -> 
             }
         );
     })?;
+    let stdin_stdio = || {
+        if stdin_inherit {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        }
+    };
     let mut c = Command::new("taskset");
     c.args(["-c", &slot.cpus, "sh", "-c", command])
         .current_dir(cwd)
@@ -639,7 +652,7 @@ pub fn run_lane(command: &str, cwd: &Path, run: Option<&Path>, meta: &Value) -> 
             parse_cpus(&slot.cpus)?.len().to_string(),
         )
         .env("DELEGATE_MEASURE_HELD", "1")
-        .stdin(Stdio::inherit())
+        .stdin(stdin_stdio())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     let mode = systemd_mode();
@@ -666,7 +679,7 @@ pub fn run_lane(command: &str, cwd: &Path, run: Option<&Path>, meta: &Value) -> 
                 parse_cpus(&slot.cpus)?.len().to_string(),
             )
             .env("DELEGATE_MEASURE_HELD", "1")
-            .stdin(Stdio::inherit())
+            .stdin(stdin_stdio())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()

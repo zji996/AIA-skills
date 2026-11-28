@@ -1308,6 +1308,7 @@ pub fn lane_command(args: &[String]) -> Res<i32> {
     let mut label = None;
     let mut measure = false;
     let mut json_mode = false;
+    let mut stdin_inherit = false;
     while i < args.len() {
         if args[i] == "--label" {
             i += 1;
@@ -1321,6 +1322,9 @@ pub fn lane_command(args: &[String]) -> Res<i32> {
             i += 1;
         } else if args[i] == "--json" {
             json_mode = true;
+            i += 1;
+        } else if args[i] == "--stdin-inherit" {
+            stdin_inherit = true;
             i += 1;
         } else {
             break;
@@ -1497,7 +1501,7 @@ pub fn lane_command(args: &[String]) -> Res<i32> {
     if measure {
         let config = crate::config::load(git_top(&cwd).as_deref())?;
         let meta = json!({"measure":config.value["measure"],"measureCpus":config.value["measureCpus"],"workdir":cwd});
-        return crate::measure::run_lane(&command, &cwd, account.as_deref(), &meta);
+        return crate::measure::run_lane(&command, &cwd, account.as_deref(), &meta, stdin_inherit);
     }
     let mut slot = acquire(
         &label,
@@ -1545,10 +1549,14 @@ pub fn lane_command(args: &[String]) -> Res<i32> {
         }
     }
     let plan = local_plan(account.as_deref())?;
-    c.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .env("DELEGATE_LANE_HELD", "1");
+    c.stdin(if stdin_inherit {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::inherit())
+    .stderr(Stdio::inherit())
+    .env("DELEGATE_LANE_HELD", "1");
     if let Some(vars) = slot.env_vars() {
         c.env_remove("CARGO_BUILD_JOBS")
             .env_remove("MAKEFLAGS")

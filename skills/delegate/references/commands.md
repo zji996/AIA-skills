@@ -40,7 +40,7 @@
 | `tui` | 终端看板（`0`/`O` 总览图表、`6`/`A` 账号与真实额度、`Q` 刷新、`Enter`/`u` 切换） |
 | `eta [<run>\|<Wxx>\|--work\|--queue]` | 查进度预估与停表归责（`status`/`work`/`queue`/`wait` 已直显），见 [容量与工期](capacity.md) |
 | `disk [status\|prune] [--dry-run] [--json]` | 查看主盘/溢出盘水位、溢出槽数与超 24h 占槽提醒（`status`），或按三信号在用判活执行零代价清理、整盘水位全局 LRU 与冷槽溢出/回迁并写 `<state>/disk-health.json`（`prune`，见 [磁盘健康](disk-health.md)） |
-| `lane [--label <文字>] [--measure] [--] <命令>` | 整机重任务队列执行命令，结束时在 `lane_released` 记录子进程树 `cpuUserSecs`/`cpuSysSecs`/`maxRssKb`（`events` 与 `--measure` 摘要显示 CPU user/sys、墙钟与 CPU/墙钟 比）；`--measure` 预约核串行排队，退出码原样返回；无参列占用 |
+| `lane [--label <文字>] [--measure] [--stdin-inherit] [--] <命令>` | 整机重任务队列执行命令，子进程 stdin 默认接 `/dev/null`（避免伪终端下触发交互卡住；交互命令可加 `--stdin-inherit` 继承调用方 stdin），结束时在 `lane_released` 记录子进程树 `cpuUserSecs`/`cpuSysSecs`/`maxRssKb`（`events` 与 `--measure` 摘要显示 CPU user/sys、墙钟与 CPU/墙钟 比）；`--measure` 预约核串行排队，退出码原样返回；无参列占用 |
 | `agy account <list\|status\|add\|use\|note\|remove\|import-agy-swap\|restore-entry>` / `agy login [<id>]` | 手工管理本地 `agy` 账号槽位与余量快照（`agy login` 为 `account add` 别名，不自动轮换、不调额度接口），见 [agy 账号](agy-accounts.md) |
 | `usage [--since 24h\|7d] [--by account\|day\|run\|repo] [--account ID] [--repo PATH] [--all] [--json]` | 按账号/日/run/仓库汇总本地 `agy` 用量（作者与审查员分列，运行中未计单列） |
 | `lines [--since <时长>] [--by repo] [--json]` | 统计各已登记仓库默认分支当前总行数与近 24h/7d 增减行数（代码/测试/文档、各仓明细与缓存日走势、委派占比与每百万 token 产出，按 HEAD 缓存，支持 `.delegate.json` `lineStats.exclude`） |

@@ -1,6 +1,7 @@
 import json
 import importlib.util
 import os
+import pty
 import re
 import shlex
 import shutil
@@ -876,7 +877,7 @@ print(str(json.loads(os.environ["TEST_DU_SIZES"]).get(path.name, 20) * 1024**3) 
             self.assertIn(command, top.stdout)
         for command, options in (("start", ("--tier", "--model", "--read-only", "--accept", "--worktree", "--in-place")),
                                  ("reply", ("--fresh", "--accept", "--wait")), ("wait", ("--max", "--no-result")),
-                                 ("lane", ("--label",)), ("apply", ("--merge", "--dry-run"))):
+                                 ("lane", ("--label", "--stdin-inherit")), ("apply", ("--merge", "--dry-run"))):
             result = self.cli(command, "--help")
             self.assertEqual(result.returncode, 0, (command, result.stderr))
             for option in options:
@@ -1202,6 +1203,69 @@ print(str(json.loads(os.environ["TEST_DU_SIZES"]).get(path.name, 20) * 1024**3) 
         self.assertEqual(lane.wait(timeout=10), 128 + signal.SIGTERM)
         self.assertFalse(Path(f"/proc/{pid}").exists() and "Z" not in Path(f"/proc/{pid}/stat").read_text().split()[2])
         self.assertEqual([ln for ln in self.cli("lane").stdout.splitlines() if ln.startswith(("running", "queued"))], [])
+
+    def _run_lane_with_pty(self, *lane_args, timeout=15):
+        master, slave = pty.openpty()
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [str(DELEGATE), "lane", *lane_args],
+                cwd=self.work,
+                env=self.env,
+                stdin=slave,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            os.close(slave)
+            slave = -1
+            rc = proc.wait(timeout=timeout)
+            out = proc.stdout.read().decode("utf-8", "replace")
+            err = proc.stderr.read().decode("utf-8", "replace")
+            return rc, out, err
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+            if slave >= 0:
+                os.close(slave)
+            os.close(master)
+
+    def test_lane_stdin_defaults_to_devnull_even_under_pty(self):
+        probe = "test -t 0 && echo tty || echo notty"
+
+        # Default: child stdin is /dev/null even when caller's stdin is a PTY.
+        rc, out, err = self._run_lane_with_pty(probe)
+        self.assertEqual(rc, 0, f"stdout={out!r} stderr={err!r}")
+        self.assertEqual(out.strip(), "notty", f"stdout={out!r} stderr={err!r}")
+
+        # Reading from stdin gets immediate EOF instead of hanging on the open PTY master.
+        rc, out, err = self._run_lane_with_pty("cat")
+        self.assertEqual(rc, 0, f"stdout={out!r} stderr={err!r}")
+        self.assertEqual(out, "", f"stdout={out!r} stderr={err!r}")
+
+        # Explicit opt-in inherits caller's PTY stdin.
+        rc, out, err = self._run_lane_with_pty("--stdin-inherit", probe)
+        self.assertEqual(rc, 0, f"stdout={out!r} stderr={err!r}")
+        self.assertEqual(out.strip(), "tty", f"stdout={out!r} stderr={err!r}")
+
+        # `lane --measure` also redirects stdin to /dev/null by default and honors --stdin-inherit.
+        rc, out, err = self._run_lane_with_pty("--measure", probe)
+        self.assertEqual(rc, 0, f"stdout={out!r} stderr={err!r}")
+        self.assertEqual(out.strip(), "notty", f"stdout={out!r} stderr={err!r}")
+
+        rc, out, err = self._run_lane_with_pty("--measure", "--stdin-inherit", probe)
+        self.assertEqual(rc, 0, f"stdout={out!r} stderr={err!r}")
+        self.assertEqual(out.strip(), "tty", f"stdout={out!r} stderr={err!r}")
+
+        # Help detection skips `--stdin-inherit` before `--help`.
+        help_res = self.cli("lane", "--stdin-inherit", "--help")
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--stdin-inherit", help_res.stdout)
 
     def test_timeout_grace_while_at_work_and_queue_time_is_free(self):
         start = {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "make check"}}

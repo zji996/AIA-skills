@@ -3402,8 +3402,14 @@ fn main_inner(args: &[String]) -> Res<i32> {
     }
     let help_requested = if command == "lane" {
         let mut i = 0;
-        while rest.get(i).is_some_and(|arg| arg == "--label") {
-            i += 2;
+        while let Some(arg) = rest.get(i) {
+            if arg == "--label" {
+                i += 2;
+            } else if matches!(arg.as_str(), "--measure" | "--json" | "--stdin-inherit") {
+                i += 1;
+            } else {
+                break;
+            }
         }
         rest.get(i)
             .is_some_and(|arg| arg == "--help" || arg == "-h")

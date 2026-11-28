@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `delegate`：`delegate lane`（含 `lane --measure`）启动子进程时默认将 stdin 接 `/dev/null`，避免在伪终端（如 agy）下运行测试或工具时误触交互提示而永久挂起；新增 `--stdin-inherit` 显式开关（默认关闭）供交互命令继承调用方 stdin，同步更新帮助与文档。
 - `repo-governance`：`audit-context.py` 新增 `--fail-on none` 仅打印 `WARN` 不返回非零退出码；`scripts/check.sh` 与 `scripts/verify.sh` 默认将 token 预算检查改为提醒不阻断，保留 `--strict` 与 `AIA_SKILLS_STRICT_BUDGET=1` 供手动严格校验。
 
 ## delegate 6.65.0 - 2026-11-28

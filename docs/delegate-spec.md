@@ -47,7 +47,7 @@
 | `patch <run> [-- <path>…]` | | 打印保留的 applied.patch，可按精确路径或目录前缀过滤，独立于 worktree 和 Git 对象 |
 | `diff [<run>] [--stat] [--total] [路径...]` | | `git diff` 该 run 前后快照；`--total` 自对话起点；终端下带颜色；对象被清理时回退输出 `changes.patch` |
 | `apply [<run>] [--dry-run] [--merge] [--keep] [--json]` | | §6.4 |
-| `lane [--label 文字] [--] [命令...]` | | §8；无命令时列出队列，每行 `running\|queued  <since>  <label>` |
+| `lane [--label 文字] [--measure] [--json] [--stdin-inherit] [--] [命令...]` | | §8；默认子进程 stdin 接 `/dev/null`（`--stdin-inherit` 继承调用方 stdin）；无命令时列出队列，每行 `running\|queued  <since>  <label>` |
 | `stop <run>...` | | §9.4 |
 | `clean <run>...\|--finished [--force]` | | §10 |
 | `tiers [--alias name=provider/id] [--scout M] [--review M] [--write M] [--thinking LEVEL]` | | 显示或写入用户配置的档位模型，§4.1 |
@@ -329,7 +329,7 @@ pi (--session-id <uuid> | --fork <上一轮会话副本>) --session-dir <run>/se
 - 取消：等待中的 supervisor 收到 stop 信号时放弃排队；信号先于阻塞到达也不得漏掉（先置等待标记，再检查停止标志，再阻塞）。取得名额后若已被 stop，不得执行验收。
 - 重入：名额内的命令带 `DELEGATE_LANE_HELD=1`，其中再调用 lane 直接执行。该变量不得传给 supervisor、同事或新的 run。
 - 排队不计时：验收与 setup 的超时从取得名额起算；同事经 `lane` 排队时，在 `<run>/lane-waiting-<pid>`（持锁标记）与 `<run>/lane-wait`（每行一次秒数）中记账，从其 `--timeout` 中扣除。
-- `lane` 子命令：命令在独立进程组中运行；收到 SIGTERM/SIGINT/SIGHUP 时先结束整个命令组（3 秒后 SIGKILL），再以 128+信号退出；不得在信号处理函数中执行不可重入的等待。
+- `lane` 子命令：命令在独立进程组中运行，子进程 stdin 默认接 `/dev/null`（避免伪终端下误触交互提示挂起），传入 `--stdin-inherit` 时继承调用方 stdin；收到 SIGTERM/SIGINT/SIGHUP 时先结束整个命令组（3 秒后 SIGKILL），再以 128+信号退出；不得在信号处理函数中执行不可重入的等待。
 
 ## 9. 进程、超时与停止
 
