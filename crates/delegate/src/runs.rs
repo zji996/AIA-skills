@@ -1077,6 +1077,12 @@ fn status_with_opts_and_work(
         out["tier"] = meta["tier"].clone();
     }
     out["tierInferred"] = json!(b(&meta, "tierInferred"));
+    if !s(&meta, "class").is_empty() {
+        out["class"] = meta["class"].clone();
+    }
+    if b(&meta, "classInferred") {
+        out["classInferred"] = json!(true);
+    }
     if agent_pinned(&meta) || meta.get("agentPinned").is_some() {
         out["agentPinned"] = json!(agent_pinned(&meta));
     }

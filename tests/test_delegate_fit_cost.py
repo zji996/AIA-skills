@@ -345,6 +345,11 @@ class DelegateFitCostTests(unittest.TestCase):
             "更新 apps/ui-sandbox/Login.tsx 的视觉稿",
         )
         self.assertEqual(inferred.returncode, 0, inferred.stderr)
+        inferred_lines = [line for line in inferred.stderr.splitlines() if line.strip()]
+        self.assertEqual(
+            inferred_lines[0],
+            "delegate: 推断为设计类 → carbon〔high〕（p/gpt-m）（依据：1/1 个路径在 designPaths；不对就加 --class build 重派）",
+        )
         self.assertIn("类别 design（推断）（classModels），模型 carbon〔high〕（p/gpt-m）", inferred.stderr)
         self.assertIn("thinking high〔类别 design（推断）〕", inferred.stderr)
         meta2 = json.loads((Path(self.outcome(inferred)["dir"]) / "meta.json").read_text())
@@ -431,6 +436,110 @@ class DelegateFitCostTests(unittest.TestCase):
         self.assertEqual(fit_tbl.returncode, 0, fit_tbl.stderr)
         self.assertIn("design |", fit_tbl.stdout)
         self.assertIn("first · 视觉层次稳", fit_tbl.stdout)
+
+    def test_design_paths_majority_inference_and_status_marker(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.work, check=True)
+        self.fake_pi([fixtures.answer("ok"), fixtures.SETTLED])
+
+        cfg = self.matrix_config()
+        cfg["models"]["carbon"] = {"model": "p/gpt-m", "cost": "high"}
+        cfg["classModels"] = {"design": "carbon"}
+        self.write_user_config(cfg)
+
+        repo_cfg_path = self.work / ".delegate.json"
+        repo_cfg_path.write_text(json.dumps({"designPaths": ["apps/ui-sandbox/", "docs/design/"]}))
+
+        # 1. Single sandbox reference mentioned 3 times among 2 product paths ->
+        #    3/5 if not deduplicated (would misclassify), 1/3 after dedup -> NOT inferred
+        ref_only = self.cli(
+            "run",
+            "--tier",
+            "review",
+            "参考 apps/ui-sandbox/MockBanner.tsx（再看 apps/ui-sandbox/MockBanner.tsx，"
+            "确认 apps/ui-sandbox/MockBanner.tsx），实施 apps/web/src/App.tsx 与 apps/web/src/Nav.tsx",
+        )
+        self.assertEqual(ref_only.returncode, 0, ref_only.stderr)
+        self.assertNotIn("推断为设计类", ref_only.stderr)
+        self.assertNotIn("p/gpt-m", ref_only.stderr)
+        ref_out = self.outcome(ref_only)
+        meta_ref = json.loads((Path(ref_out["dir"]) / "meta.json").read_text())
+        self.assertNotIn("class", meta_ref)
+        self.assertNotIn("classInferred", meta_ref)
+        self.assertEqual(meta_ref["model"], "p/review-m")
+
+        # 2. Exactly half (1/2) -> NOT inferred (strict majority required)
+        half = self.cli(
+            "run",
+            "--tier",
+            "review",
+            "对照 apps/ui-sandbox/MockBanner.tsx 调整 apps/web/src/App.tsx",
+        )
+        self.assertEqual(half.returncode, 0, half.stderr)
+        self.assertNotIn("推断为设计类", half.stderr)
+        half_out = self.outcome(half)
+        meta_half = json.loads((Path(half_out["dir"]) / "meta.json").read_text())
+        self.assertNotIn("class", meta_half)
+        self.assertEqual(meta_half["model"], "p/review-m")
+
+        # 3. Strict majority (2/3) -> inferred as design, prominent first line + status marker
+        majority = self.cli(
+            "run",
+            "--tier",
+            "review",
+            "修改 apps/ui-sandbox/MockBanner.tsx 与 docs/design/tokens.md，顺带核对 apps/web/src/App.tsx",
+        )
+        self.assertEqual(majority.returncode, 0, majority.stderr)
+        majority_lines = [line for line in majority.stderr.splitlines() if line.strip()]
+        self.assertEqual(
+            majority_lines[0],
+            "delegate: 推断为设计类 → carbon〔high〕（p/gpt-m）（依据：2/3 个路径在 designPaths；不对就加 --class build 重派）",
+        )
+        majority_out = self.outcome(majority)
+        meta_maj = json.loads((Path(majority_out["dir"]) / "meta.json").read_text())
+        self.assertEqual(meta_maj["class"], "design")
+        self.assertTrue(meta_maj.get("classInferred"))
+        self.assertEqual(meta_maj["model"], "p/gpt-m")
+
+        run_id = Path(majority_out["dir"]).name
+        st = self.cli("status", run_id, human=True)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("design（推断）", st.stdout)
+        st_all = self.cli("status", "--all", human=True)
+        self.assertEqual(st_all.returncode, 0, st_all.stderr)
+        st_all_lines = st_all.stdout.splitlines()
+        maj_status_lines = [
+            line for line in st_all_lines if line.startswith(f"{majority_out['name']} · ")
+        ]
+        self.assertEqual(len(maj_status_lines), 1, st_all.stdout)
+        self.assertIn("pi/carbon · review · design（推断）", maj_status_lines[0])
+        for non_inferred_out in (ref_out, half_out):
+            matched_lines = [
+                line for line in st_all_lines if line.startswith(f"{non_inferred_out['name']} · ")
+            ]
+            self.assertEqual(len(matched_lines), 1, st_all.stdout)
+            self.assertNotIn("推断", matched_lines[0])
+        st_json = self.cli("status", run_id, "--json")
+        self.assertEqual(st_json.returncode, 0, st_json.stderr)
+        st_data = json.loads(st_json.stdout)
+        self.assertEqual(st_data.get("class"), "design")
+        self.assertTrue(st_data.get("classInferred"))
+
+        # 4. Explicit --class build ALWAYS wins even when all paths are under designPaths
+        explicit_build = self.cli(
+            "run",
+            "--tier",
+            "review",
+            "--class",
+            "build",
+            "更新 apps/ui-sandbox/MockBanner.tsx 与 docs/design/tokens.md",
+        )
+        self.assertEqual(explicit_build.returncode, 0, explicit_build.stderr)
+        self.assertNotIn("推断为设计类", explicit_build.stderr)
+        self.assertNotIn("p/gpt-m", explicit_build.stderr)
+        meta_build = json.loads((Path(self.outcome(explicit_build)["dir"]) / "meta.json").read_text())
+        self.assertEqual(meta_build["class"], "build")
+        self.assertNotIn("classInferred", meta_build)
+        self.assertEqual(meta_build["model"], "p/review-m")
 
     def test_class_models_and_design_paths_validation(self):
         subprocess.run(["git", "init", "-q"], cwd=self.work, check=True)

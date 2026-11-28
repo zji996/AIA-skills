@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `delegate`：`designPaths` 自动推断改为严格过半（说明中去重后超过一半仓库路径命中才推断为 `design`，避免实施任务仅引用设计稿参考时误判）；推断并按 `classModels.design` 切换模型时在启动回显首行提示命中比例与 `--class build` 重派方法，`status` 行与 JSON 同步展示 `classInferred` 推断标记。
 - `repo-governance`：`audit-context.py` 新增 `--fail-on none` 仅打印 `WARN` 不返回非零退出码；`scripts/check.sh` 与 `scripts/verify.sh` 默认将 token 预算检查改为提醒不阻断，保留 `--strict` 与 `AIA_SKILLS_STRICT_BUDGET=1` 供手动严格校验。
 
 ## delegate 6.64.0 - 2026-11-28

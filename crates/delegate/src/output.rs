@@ -1435,17 +1435,28 @@ fn agent_label(status: &Value) -> String {
     let agent = s(status, "agent");
     let tier = s(status, "tier");
     let pinned = status["agentPinned"].as_bool() == Some(true);
-    match (name.is_empty(), pinned || tier.is_empty()) {
+    let class = s(status, "class");
+    let class_inferred = b(status, "classInferred");
+    let base = match (name.is_empty(), pinned || tier.is_empty()) {
         (true, _) => format!("{agent}/{tier}"),
         (false, true) => format!("{agent}/{name}"),
         (false, false) => format!(
             "{agent}/{name} · {tier}{}",
-            if b(status, "tierInferred") {
+            if b(status, "tierInferred") && !class_inferred {
                 "（推断）"
             } else {
                 ""
             }
         ),
+    };
+    if class_inferred {
+        if class.is_empty() {
+            format!("{base}（推断）")
+        } else {
+            format!("{base} · {class}（推断）")
+        }
+    } else {
+        base
     }
 }
 
@@ -1465,6 +1476,18 @@ mod tests {
         let pinned = json!({"agent":"pi","tier":"review","agentPinned":true,
             "model":"provider/deepseek-flash"});
         assert_eq!(agent_label(&pinned), "pi/deepseek-flash");
+        let inferred_design = json!({"agent":"pi","tier":"write","tierInferred":false,
+            "class":"design","classInferred":true,
+            "model":"provider/gpt-m","modelName":"carbon"});
+        assert_eq!(agent_label(&inferred_design), "pi/carbon · write · design（推断）");
+        let both_inferred = json!({"agent":"pi","tier":"review","tierInferred":true,
+            "class":"design","classInferred":true,
+            "model":"provider/gpt-m","modelName":"carbon"});
+        assert_eq!(agent_label(&both_inferred), "pi/carbon · review · design（推断）");
+        let pinned_inferred_design = json!({"agent":"pi","tier":"review","agentPinned":true,
+            "class":"design","classInferred":true,
+            "model":"provider/m"});
+        assert_eq!(agent_label(&pinned_inferred_design), "pi/m · design（推断）");
     }
 
     #[test]

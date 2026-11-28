@@ -24,6 +24,7 @@ pub struct Options {
     pub thinking_cli: Option<String>,
     pub class: Option<String>,
     pub class_inferred: bool,
+    pub class_inferred_paths: Option<(usize, usize)>,
     pub class_model_picked: bool,
     pub class_model_fallback: Option<String>,
     pub agent_pinned: bool,
@@ -492,12 +493,11 @@ fn effective_thinking_override(o: &Options) -> Option<&str> {
         .or_else(|| o.class.as_deref().and_then(crate::fit::default_thinking))
 }
 
-/// Infer `--class design` when no `--class` was passed and a repository path in the brief
-/// falls under `.delegate.json` `designPaths`. Only matches paths, never keywords.
-fn infer_design_class(prompt: &str, repo: &Path, config: &Value) -> bool {
-    let Some(prefixes) = config.get("designPaths").and_then(Value::as_array) else {
-        return false;
-    };
+/// Infer `--class design` when no `--class` was passed and strictly more than half
+/// of deduplicated repository paths in the brief fall under `.delegate.json` `designPaths`.
+/// Only matches paths, never keywords. Returns `Some((matched, total))` on match.
+fn infer_design_class(prompt: &str, repo: &Path, config: &Value) -> Option<(usize, usize)> {
+    let prefixes = config.get("designPaths").and_then(Value::as_array)?;
     let prefixes: Vec<&str> = prefixes
         .iter()
         .filter_map(Value::as_str)
@@ -505,12 +505,34 @@ fn infer_design_class(prompt: &str, repo: &Path, config: &Value) -> bool {
         .filter(|s| !s.is_empty())
         .collect();
     if prefixes.is_empty() {
-        return false;
+        return None;
     }
     let tokens = crate::brief_check::extract_repo_path_tokens(prompt, repo);
-    tokens
+    let total = tokens.len();
+    if total == 0 {
+        return None;
+    }
+    let matched = tokens
         .iter()
-        .any(|cand| prefixes.iter().any(|pref| area_prefix_matches(cand, pref)))
+        .filter(|cand| prefixes.iter().any(|pref| area_prefix_matches(cand, pref)))
+        .count();
+    if matched > 0 && matched * 2 > total {
+        Some((matched, total))
+    } else {
+        None
+    }
+}
+
+fn format_model_display(o: &Options, tier_config: &Value) -> String {
+    let model = o.model.as_deref().unwrap_or("（Pi 默认）");
+    let alias_input = o.model_name.as_deref().unwrap_or(model);
+    let resolved_alias = models::selected_alias(alias_input, tier_config);
+    let model_cost = models::model_cost(alias_input, tier_config);
+    match model_cost {
+        Some(cost) if resolved_alias != model => format!("{resolved_alias}〔{cost}〕（{model}）"),
+        Some(cost) => format!("{model}〔{cost}〕"),
+        None => model.to_string(),
+    }
 }
 
 /// Resolve explicit identity independently of purpose, then choose thinking.
@@ -1814,14 +1836,12 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     o.share.sort();
     o.share.dedup();
     let config = crate::config::load(repo.as_deref())?;
-    if let Some(warn) = crate::agy::agent_cost_warning(&config.value["agy"]) {
-        eprintln!("{warn}");
-    }
     if o.class.is_none() {
         if let Some(repo_root) = repo.as_deref() {
-            if infer_design_class(&prompt, repo_root, &config.value) {
+            if let Some((matched, total)) = infer_design_class(&prompt, repo_root, &config.value) {
                 o.class = Some("design".into());
                 o.class_inferred = true;
+                o.class_inferred_paths = Some((matched, total));
             }
         }
     }
@@ -1836,6 +1856,22 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     }
     normalize_protect(&mut o.protect)?;
     validate_allow(&mut o.allow, repo.as_deref(), &o.protect)?;
+    if o.class_inferred && o.class_model_picked {
+        if let Some((matched, total)) = o.class_inferred_paths {
+            let tier_config = json!({
+                "tiers": config.value["tiers"],
+                "models": config.value["models"],
+                "thinking": config.value["thinking"],
+            });
+            let model_display = format_model_display(&o, &tier_config);
+            eprintln!(
+                "delegate: 推断为设计类 → {model_display}（依据：{matched}/{total} 个路径在 designPaths；不对就加 --class build 重派）"
+            );
+        }
+    }
+    if let Some(warn) = crate::agy::agent_cost_warning(&config.value["agy"]) {
+        eprintln!("{warn}");
+    }
     if !o.allow.is_empty() {
         eprintln!("delegate: open for this task / 本次开放：{}", o.allow.join(", "));
     }
@@ -3475,11 +3511,7 @@ pub fn launch(
     let alias_input = o.model_name.as_deref().unwrap_or(model);
     let resolved_alias = models::selected_alias(alias_input, &extra["tierConfig"]);
     let model_cost = models::model_cost(alias_input, &extra["tierConfig"]);
-    let model_display = match model_cost {
-        Some(cost) if resolved_alias != model => format!("{resolved_alias}〔{cost}〕（{model}）"),
-        Some(cost) => format!("{model}〔{cost}〕"),
-        None => model.to_string(),
-    };
+    let model_display = format_model_display(&o, &extra["tierConfig"]);
     let inferred_name = match model_cost {
         Some(cost) => format!("{resolved_alias}〔{cost}〕"),
         None => o.model_name.as_deref().unwrap_or(model).to_string(),
