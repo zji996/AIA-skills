@@ -2819,8 +2819,8 @@ pub(crate) fn run_glyph_color(run: &RunItem) -> (&'static str, Option<Color>) {
                 return ("!", Some(STATUS_FAILED));
             }
             match run.state.as_str() {
-                "rejected" | "failed" | "timeout" | "stalled" | "malformed" | "crashed"
-                | "killed" => ("✕", Some(STATUS_FAILED)),
+                "rejected" | "failed" | "launch_failed" | "timeout" | "stalled" | "malformed"
+                | "crashed" | "killed" => ("✕", Some(STATUS_FAILED)),
                 _ => ("◆", Some(STATUS_PENDING)),
             }
         }

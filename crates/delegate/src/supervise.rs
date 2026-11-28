@@ -2641,20 +2641,31 @@ fn admit_waiting(run: &Path, meta: &mut Value) -> Res<bool> {
     }
 }
 pub fn supervise(run: &Path) -> Res<()> {
-    if cfg!(debug_assertions) {
-        if let Ok(delay) = std::env::var("DELEGATE_TEST_SUPERVISOR_DELAY") {
-            let delay = seconds(&delay)?;
-            write(run.join("startup.pid"), std::process::id().to_string())?;
-            std::thread::sleep(Duration::from_secs_f64(delay));
+    let setup = (|| -> Res<(File, File)> {
+        if cfg!(debug_assertions) {
+            if let Ok(delay) = std::env::var("DELEGATE_TEST_SUPERVISOR_DELAY") {
+                let delay = seconds(&delay)?;
+                write(run.join("startup.pid"), std::process::id().to_string())?;
+                std::thread::sleep(Duration::from_secs_f64(delay));
+            }
         }
-    }
-    crate::cleanup::probe_systemd();
-    let _life = locked_file(
-        &run.join("supervisor.lock"),
-        &std::process::id().to_string(),
-    )?;
-    write(run.join("pid"), std::process::id().to_string())?;
-    let mut signals = lane::supervisor_signal_pipe().map_err(|e| e.to_string())?;
+        crate::cleanup::probe_systemd();
+        let life = locked_file(
+            &run.join("supervisor.lock"),
+            &std::process::id().to_string(),
+        )?;
+        write(run.join("pid"), std::process::id().to_string())?;
+        let signals = lane::supervisor_signal_pipe().map_err(|e| e.to_string())?;
+        Ok((life, signals))
+    })();
+    let (_life, mut signals) = match setup {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = append(run.join("stderr.log"), &format!("supervisor launch error: {e}\n"));
+            let _ = crate::launch::fail_launch(run, &e);
+            return Err(e);
+        }
+    };
     let holder = Arc::new(AtomicI32::new(0));
     let grace = Arc::new(Mutex::new(None));
     let h = holder.clone();

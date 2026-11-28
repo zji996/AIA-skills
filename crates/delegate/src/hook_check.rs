@@ -727,10 +727,6 @@ fn read_run_snapshot(rdir: &Path, now: i64) -> Option<Value> {
                 "failed".to_string()
             }
         }
-    } else if rdir.join(".scouting").exists() {
-        "scouting".to_string()
-    } else if rdir.join(".waiting").exists() {
-        "waiting".to_string()
     } else {
         let mut alive = false;
         for pf in [rdir.join("pid"), rdir.join("agent.pid")] {
@@ -744,13 +740,50 @@ fn read_run_snapshot(rdir: &Path, now: i64) -> Option<Value> {
             }
         }
         if alive {
-            "running".to_string()
-        } else {
-            let started_ep = meta["startedEpoch"].as_f64().unwrap_or(0.0);
-            if started_ep > 0.0 && (now as f64 - started_ep) < 10.0 {
-                "starting".to_string()
+            if rdir.join(".scouting").exists() {
+                "scouting".to_string()
+            } else if rdir.join(".waiting").exists() {
+                "waiting".to_string()
             } else {
-                "crashed".to_string()
+                "running".to_string()
+            }
+        } else {
+            let mut launch_alive = false;
+            let mut launch_dead = false;
+            if !rdir.join("pid").is_file() {
+                for pf in [rdir.join("launch.pid"), rdir.join("supervisor.pid")] {
+                    if pf.is_file() {
+                        if let Ok(pid) = read(&pf).trim().parse::<i32>() {
+                            if pid_alive(pid) {
+                                launch_alive = true;
+                                break;
+                            }
+                            launch_dead = true;
+                        }
+                    }
+                }
+            }
+            if launch_alive {
+                if rdir.join(".scouting").exists() {
+                    "scouting".to_string()
+                } else if rdir.join(".waiting").exists() {
+                    "waiting".to_string()
+                } else {
+                    "starting".to_string()
+                }
+            } else if launch_dead {
+                "launch_failed".to_string()
+            } else if rdir.join(".scouting").exists() {
+                "scouting".to_string()
+            } else if rdir.join(".waiting").exists() {
+                "waiting".to_string()
+            } else {
+                let started_ep = meta["startedEpoch"].as_f64().unwrap_or(0.0);
+                if started_ep > 0.0 && (now as f64 - started_ep) < 10.0 {
+                    "starting".to_string()
+                } else {
+                    "crashed".to_string()
+                }
             }
         }
     };
@@ -878,6 +911,22 @@ fn fetch_status(runs_dir: &Path, index_runs: &HashMap<String, Value>, now: i64) 
                             match read(&pf).trim().parse::<i32>() {
                                 Ok(pid) if pid_alive(pid) => {}
                                 _ => stale = true,
+                            }
+                        } else {
+                            let mut any_launch_alive = false;
+                            for lpf in [rdir.join("launch.pid"), rdir.join("supervisor.pid")] {
+                                if lpf.is_file() {
+                                    if let Ok(pid) = read(&lpf).trim().parse::<i32>() {
+                                        if pid_alive(pid) {
+                                            any_launch_alive = true;
+                                            break;
+                                        }
+                                    }
+                                    stale = true;
+                                }
+                            }
+                            if any_launch_alive {
+                                stale = false;
                             }
                         }
                     }
@@ -1116,15 +1165,9 @@ fn get_run_caller_readonly(obj: &Value) -> String {
     String::new()
 }
 
-fn run_belongs_to_scope(obj: &Value, is_current: bool, caller_id: &str) -> bool {
-    if is_current {
-        return true;
-    }
+fn run_belongs_to_scope(obj: &Value, caller_id: &str) -> bool {
     let run_caller = get_run_caller_readonly(obj);
-    if !caller_id.is_empty() {
-        return run_caller == caller_id;
-    }
-    run_caller.is_empty()
+    crate::runs::run_belongs_to_session(&run_caller, caller_id)
 }
 
 fn touch_caller_session_for(
@@ -3380,7 +3423,7 @@ fn evaluate_core(
             let is_expired_def_chain = chain_ids.iter().any(|cid| work_expired_def.contains(cid));
 
             let is_adoptable = liveness.is_adoptable(&run_caller);
-            let in_normal_scope = run_belongs_to_scope(&obj, repo.is_current, &caller_id);
+            let in_normal_scope = run_belongs_to_scope(&obj, &caller_id);
 
             // Check stall-chain cross-repo / cross-session penetration (追加 1)
             let zero_change = is_zero_change_delivery(&obj, &all_by_id);
@@ -3400,33 +3443,31 @@ fn evaluate_core(
                 && !blocked_downstream.is_empty()
                 && !is_deferred_chain
                 && (caller_dead || wait_secs >= stall_penetrate_secs);
+            let can_takeover = allow_cross_session
+                && repo.is_current
+                && !run_caller.is_empty()
+                && liveness.can_takeover(&run_caller, unclaimed_ts);
+            let adopt_in_scope = allow_cross_session
+                && is_adoptable
+                && (repo.is_current || liveness.same_terminal(&run_caller));
 
-            if !in_normal_scope
-                && !(allow_cross_session && is_adoptable && liveness.same_terminal(&run_caller))
-                && !stall_penetrates
-            {
+            if !in_normal_scope && !can_takeover && !adopt_in_scope && !stall_penetrates {
                 continue;
             }
 
             let mut adopt_only = false;
             let mut is_orphan = false;
             let mut disp = base_disp.clone();
-            if run_caller.is_empty() && !allow_cross_session {
-                continue;
-            }
-            if !run_caller.is_empty() && run_caller != caller_id {
-                if !allow_cross_session {
-                    continue;
-                }
+            if !in_normal_scope {
                 if stall_penetrates {
                     // Cross-session stall-chain penetration: directly blocks active controller!
                     if caller_dead {
                         is_orphan = true;
                     }
-                } else if repo.is_current && liveness.can_takeover(&run_caller, unclaimed_ts) {
+                } else if can_takeover {
                     is_orphan = true;
                     disp = format!("[接盘]{base_disp}");
-                } else if is_adoptable {
+                } else if adopt_in_scope {
                     adopt_only = true;
                 } else {
                     continue;
@@ -3570,10 +3611,27 @@ fn evaluate_core(
                 continue;
             }
 
-            // 4) Other actionable runs (unread answered / unread failed / unread rejected / unread zero-change)
-            //    Tracked for `hook pending` fallback when no unread event exists.
+            // 4) Other actionable runs (unread answered / unread failed / unread launch_failed /
+            //    unread rejected / unread zero-change).
+            //    - `launch_failed` is always tracked in both `hook check` (Stop hook) and `hook pending`
+            //      so an orphaned dead launcher is never silently missed.
+            //    - Other unread actionable states are tracked for `hook pending` fallback.
             let result_read = !s(&obj, "resultReadAt").trim().is_empty();
-            if mode == EvalMode::Pending
+            let rdir_str = s(&obj, "dir");
+            let rdir_path = (!rdir_str.is_empty()).then(|| Path::new(rdir_str));
+            if st == "launch_failed" && !adopt_only && mode == EvalMode::Check {
+                if let Some(rdir) = rdir_path {
+                    let _ = crate::launch::reap_dead_launch(rdir);
+                }
+            }
+            // In `EvalMode::Check` (Stop hook), once `exit_code` exists (from `fail_launch` or
+            // `reap_dead_launch`), a `"failed"` event has already been emitted and `collect_unread_events`
+            // governs blocking via the caller's read cursor (`wait` / `events --ack` clears it).
+            // Only fall back here when `exit_code` is still absent (e.g. unwritable run dir).
+            let check_launch_failed_fallback = mode == EvalMode::Check
+                && st == "launch_failed"
+                && rdir_path.is_none_or(|p| !p.join("exit_code").exists());
+            if (mode == EvalMode::Pending || check_launch_failed_fallback)
                 && !adopt_only
                 && is_run_pending_actionable(
                     &st,
@@ -3587,6 +3645,7 @@ fn evaluate_core(
                 )
             {
                 let status_text = match st.as_str() {
+                    "launch_failed" => "启动失败未读",
                     "failed" => "失败未读",
                     "rejected" => "被拒未读",
                     "answered" => "已答复未读",
@@ -3601,7 +3660,11 @@ fn evaluate_core(
                     is_orphan,
                     hook_kind: "events",
                     category: "unread_delivery",
-                    category_label: "未读交付",
+                    category_label: if st == "launch_failed" {
+                        "启动失败"
+                    } else {
+                        "未读交付"
+                    },
                     target_id: rid.clone(),
                     display_name: disp.clone(),
                     repo_root: repo.repo_root.clone(),
@@ -3648,13 +3711,15 @@ fn evaluate_core(
         }
     }
 
-    // In `hook pending` mode, include unread actionable runs not already covered by unread events
-    if mode == EvalMode::Pending {
-        for item in pending_unread_fallback_runs {
-            if !covered_run_ids.contains(&item.target_id) {
-                covered_run_ids.insert(item.target_id.clone());
-                out_items.push(item);
-            }
+    // Include unread fallback runs not already covered by unread events:
+    // - In `hook pending` mode: all unread actionable runs.
+    // - In `hook check` (Stop hook) mode: `launch_failed` runs (even if launcher died before emitting an event).
+    for item in pending_unread_fallback_runs {
+        if (mode == EvalMode::Pending || item.category_label == "启动失败")
+            && !covered_run_ids.contains(&item.target_id)
+        {
+            covered_run_ids.insert(item.target_id.clone());
+            out_items.push(item);
         }
     }
 
@@ -4258,7 +4323,7 @@ fn collect_unread_events(
         }
         if !run_id.is_empty() && !ev_is_current {
             if let Some(run_obj) = all_runs_by_id.get(run_id) {
-                if !run_belongs_to_scope(run_obj, false, caller_id) {
+                if !run_belongs_to_scope(run_obj, caller_id) {
                     let rc = get_run_caller_readonly(run_obj);
                     if !(liveness.is_adoptable(&rc) && liveness.same_terminal(&rc)) {
                         continue;

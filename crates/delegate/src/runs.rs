@@ -120,6 +120,27 @@ fn all_runs_roots() -> Vec<PathBuf> {
     }
     roots
 }
+fn strip_trailing_ellipsis(s: &str) -> &str {
+    s.trim_end_matches(['.', '…'])
+}
+
+/// Canonical "belongs to this session" predicate shared by `wait --machine`,
+/// `hook check`, and `hook pending`.
+///
+/// Ownership is determined strictly by `caller` (trimmed), independent of which
+/// repository / cwd the run was started in:
+/// - When `caller_id` is non-empty: matches iff `run_caller == caller_id`.
+/// - When `caller_id` is empty (no caller session env): matches iff `run_caller` is empty.
+pub fn run_belongs_to_session(run_caller: &str, caller_id: &str) -> bool {
+    let rc = run_caller.trim();
+    let cid = caller_id.trim();
+    if !cid.is_empty() {
+        rc == cid
+    } else {
+        rc.is_empty()
+    }
+}
+
 pub fn resolve(reference: &str) -> Res<PathBuf> {
     let path = Path::new(reference);
     if path.join("meta.json").is_file() {
@@ -177,6 +198,85 @@ pub fn resolve(reference: &str) -> Res<PathBuf> {
         .collect::<Vec<_>>();
     if matches.len() == 1 {
         return Ok(matches[0].clone());
+    }
+    let ref_trimmed = strip_trailing_ellipsis(reference);
+    if named.is_empty() && matches.is_empty() && !ref_trimmed.is_empty() {
+        if ref_trimmed != reference {
+            let norm_named = runs
+                .iter()
+                .filter(|p| {
+                    strip_trailing_ellipsis(s(&json(p.join("meta.json")), "name")) == ref_trimmed
+                })
+                .collect::<Vec<_>>();
+            if norm_named.len() == 1 {
+                return Ok(norm_named[0].clone());
+            }
+            let norm_matches = runs
+                .iter()
+                .filter(|p| {
+                    let fname = p.file_name().unwrap_or_default().to_string_lossy();
+                    strip_trailing_ellipsis(&fname).contains(ref_trimmed)
+                })
+                .collect::<Vec<_>>();
+            if norm_matches.len() == 1 {
+                return Ok(norm_matches[0].clone());
+            }
+        }
+        // Cross-repo fallback: match by name, substring, or ellipsis-trimmed legacy id across
+        // live `.slot` runs and all registered repositories.
+        let mut remote_runs = Vec::new();
+        let mut seen = std::collections::HashSet::<PathBuf>::new();
+        for p in &runs {
+            seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+        }
+        let mut push_remote = |p: PathBuf| {
+            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                remote_runs.push(p);
+            }
+        };
+        let state = crate::common::state_dir();
+        for p in crate::launch::machine_runs(&state) {
+            push_remote(p);
+        }
+        for (_, runs_dir) in crate::work::registered_repo_runs(&state) {
+            if runs_dir.is_dir() {
+                for p in all_runs_in(&runs_dir) {
+                    push_remote(p);
+                }
+            }
+        }
+        let remote_exact = remote_runs
+            .iter()
+            .filter(|p| {
+                let fname = p.file_name().unwrap_or_default().to_string_lossy();
+                strip_trailing_ellipsis(&fname) == ref_trimmed
+            })
+            .collect::<Vec<_>>();
+        if remote_exact.len() == 1 {
+            return Ok(remote_exact[0].clone());
+        }
+        let remote_named = remote_runs
+            .iter()
+            .filter(|p| {
+                let meta = json(p.join("meta.json"));
+                let name = s(&meta, "name");
+                name == reference || strip_trailing_ellipsis(name) == ref_trimmed
+            })
+            .collect::<Vec<_>>();
+        if remote_named.len() == 1 {
+            return Ok(remote_named[0].clone());
+        }
+        let remote_matches = remote_runs
+            .iter()
+            .filter(|p| {
+                let fname = p.file_name().unwrap_or_default().to_string_lossy();
+                fname.contains(reference) || strip_trailing_ellipsis(&fname).contains(ref_trimmed)
+            })
+            .collect::<Vec<_>>();
+        if remote_matches.len() == 1 {
+            return Ok(remote_matches[0].clone());
+        }
     }
     let archive = runs_root().join(".applied").join(reference);
     if archive.join("meta.json").is_file() {
@@ -637,6 +737,7 @@ pub fn state(run: &Path) -> String {
     if run.join("pid").is_file() {
         return "crashed".into();
     }
+    let mut dead_launcher = false;
     for pid_file in ["launch.pid", "supervisor.pid"] {
         if run.join(pid_file).is_file() {
             if let Ok(pid) = read(run.join(pid_file)).trim().parse::<i32>() {
@@ -649,8 +750,30 @@ pub fn state(run: &Path) -> String {
                         "starting".into()
                     };
                 }
+                dead_launcher = true;
             }
         }
+    }
+    if dead_launcher {
+        // Re-check in case the launcher just finished writing `pid` or `exit_code`.
+        if run.join("exit_code").exists() {
+            let sum = json(run.join("summary.json"));
+            return sum
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("crashed")
+                .into();
+        }
+        if supervisor_alive(run) {
+            return if run.join(".scouting").exists() {
+                "scouting".into()
+            } else if run.join(".waiting").exists() {
+                "waiting".into()
+            } else {
+                "running".into()
+            };
+        }
+        return "launch_failed".into();
     }
     if epoch()
         - json(run.join("meta.json"))["startedEpoch"]
@@ -893,7 +1016,7 @@ pub fn next_step(
             },
             shell_quote("continue from your diff, then finish"),
         )),
-        "killed" | "crashed" => Some("take it over or start it again".into()),
+        "killed" | "crashed" | "launch_failed" => Some("take it over or start it again".into()),
         _ => None,
     }
 }
@@ -1267,6 +1390,15 @@ fn status_with_opts_and_work(
             }
         }
     } else {
+        if st == "launch_failed" {
+            let tail = crate::launch::launch_stderr_tail(run);
+            let msg = if tail.is_empty() {
+                "launcher exited before supervisor started".to_string()
+            } else {
+                format!("launcher exited before supervisor started\n{tail}")
+            };
+            out["error"] = json!(clip(&msg, 800));
+        }
         let evs = events(run);
         let turns = evs.iter().filter(|x| s(x, "e") == "turn").count();
         out["elapsedSeconds"] =
@@ -1979,7 +2111,7 @@ pub fn superseded_by_reply(
     for e in hist_entries {
         if !e.parent.is_empty()
             && !live_children.contains_key(&e.parent)
-            && !matches!(e.state.as_str(), "malformed" | "crashed")
+            && !matches!(e.state.as_str(), "malformed" | "crashed" | "launch_failed")
         {
             superseded.insert(e.parent.clone());
         }
@@ -2020,7 +2152,7 @@ pub fn superseded_by_reply_cached(
     for e in hist_entries {
         if !e.parent.is_empty()
             && !live_children.contains_key(e.parent.as_str())
-            && !matches!(e.state.as_str(), "malformed" | "crashed")
+            && !matches!(e.state.as_str(), "malformed" | "crashed" | "launch_failed")
         {
             superseded.insert(e.parent.clone());
         }
@@ -2728,5 +2860,27 @@ mod agy_conversation_tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_belongs_to_session_matches_caller_only() {
+        assert!(run_belongs_to_session("sess-a", "sess-a"));
+        assert!(run_belongs_to_session(" sess-a ", "sess-a"));
+        assert!(!run_belongs_to_session("sess-b", "sess-a"));
+        assert!(!run_belongs_to_session("", "sess-a"));
+        assert!(run_belongs_to_session("", ""));
+        assert!(!run_belongs_to_session("sess-a", ""));
+    }
+
+    #[test]
+    fn strip_trailing_ellipsis_normalizes_ascii_and_unicode() {
+        assert_eq!(
+            strip_trailing_ellipsis("20261128-200139-探路-design-infer-major..."),
+            "20261128-200139-探路-design-infer-major"
+        );
+        assert_eq!(
+            strip_trailing_ellipsis("探路-design-infer-major…"),
+            "探路-design-infer-major"
+        );
     }
 }

@@ -1663,6 +1663,107 @@ pub(crate) fn reconstruct_in_snapshot(
     ))
 }
 
+/// Build a filesystem-safe slug for a run directory name: only alphanumerics (including Unicode
+/// letters/digits such as Chinese), `_`, and `-` are allowed — never `.` or `...`. Consecutive
+/// `-` are collapsed and the result is truncated by character count (at most 40 chars).
+pub(crate) fn sanitize_run_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for c in name.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let clipped: String = trimmed.chars().take(40).collect();
+    clipped.trim_end_matches('-').to_string()
+}
+
+/// Read the tail of `supervisor.log` / `stderr.log` for a run that failed during launch.
+pub(crate) fn launch_stderr_tail(run: &Path) -> String {
+    let mut chunks = Vec::new();
+    for file in ["supervisor.log", "stderr.log"] {
+        let p = run.join(file);
+        if p.is_file() {
+            let text = read(&p);
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if !lines.is_empty() {
+                let start = lines.len().saturating_sub(8);
+                chunks.push(lines[start..].join("\n"));
+            }
+        }
+    }
+    let combined = chunks.join("\n");
+    if combined.is_empty() {
+        String::new()
+    } else {
+        let chars: Vec<char> = combined.chars().collect();
+        if chars.len() > 600 {
+            chars[chars.len() - 600..].iter().collect()
+        } else {
+            combined
+        }
+    }
+}
+
+/// Fail-closed transition for a run whose launcher or supervisor exited before writing `pid`.
+/// Writes `summary.json` (`state: "launch_failed"`, stderr tail), `exit_code`, and emits a
+/// `"failed"` event via `finish_run`.
+pub(crate) fn fail_launch(run: &Path, reason: &str) -> Res<()> {
+    if run.join("exit_code").exists() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(run.join(".scouting"));
+    let _ = fs::remove_file(run.join(".waiting"));
+    let tail = launch_stderr_tail(run);
+    let error = if tail.is_empty() {
+        reason.to_string()
+    } else {
+        format!("{reason}\n{tail}")
+    };
+    finish_run(
+        run,
+        json!({"state": "launch_failed", "error": clip(&error, 800)}),
+        1,
+    )
+}
+
+/// Reap an orphaned run whose `launch.pid` process died before writing `pid` or `exit_code`.
+/// Returns `true` if the run was transitioned to `launch_failed`.
+pub(crate) fn reap_dead_launch(run: &Path) -> bool {
+    if run.join("exit_code").exists() || run.join("pid").is_file() {
+        return false;
+    }
+    let mut dead_launcher = false;
+    for pid_file in ["launch.pid", "supervisor.pid"] {
+        let p = run.join(pid_file);
+        if p.is_file() {
+            if let Ok(pid) = read(&p).trim().parse::<i32>() {
+                if pid_alive(pid) {
+                    return false;
+                }
+                dead_launcher = true;
+            }
+        }
+    }
+    if !dead_launcher {
+        return false;
+    }
+    // Re-check to avoid racing with a launcher that just wrote `pid` and exited.
+    if run.join("exit_code").exists() || run.join("pid").is_file() {
+        return false;
+    }
+    fail_launch(run, "launcher exited before supervisor started").is_ok()
+}
+
 fn launch_scout_for_write(
     write_o: &Options,
     raw_brief: &str,
@@ -1682,7 +1783,14 @@ fn launch_scout_for_write(
         .name
         .clone()
         .unwrap_or_else(|| prompt_name(raw_brief));
-    scout_o.name = Some(format!("探路-{}", clip(&base_name, 18)));
+    let clipped_base: String = base_name.chars().take(18).collect();
+    let trimmed_base = clipped_base.trim_end_matches(['-', '.']);
+    let scout_base = if trimmed_base.is_empty() {
+        clipped_base.as_str()
+    } else {
+        trimmed_base
+    };
+    scout_o.name = Some(format!("探路-{scout_base}"));
     choose_tier(&mut scout_o)?;
     missing_tools(&scout_o.agent)?;
     let tier_models = apply_tier_model(&mut scout_o, &config.value)?;
@@ -3126,23 +3234,7 @@ pub fn launch(
             fallback_name.clone()
         }
     });
-    let slug = o
-        .name
-        .as_deref()
-        .unwrap_or("")
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || "._-".contains(c) {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .chars()
-        .take(40)
-        .collect::<String>();
+    let slug = sanitize_run_slug(o.name.as_deref().unwrap_or(""));
     let slug = if slug.is_empty() {
         format!("{:04x}", now_ns() as u16)
     } else {
@@ -3261,6 +3353,8 @@ pub fn launch(
             "agent": crate::agy::colleague(o.model.as_deref().unwrap_or("")),
             "tier": o.tier,
             "name": display_name,
+            "caller": caller(),
+            "callerSource": caller_source().map(|(_, source)| source),
             "model": o.model,
             "modelCap": model_cap,
             "repoKey": repo,
@@ -4009,11 +4103,7 @@ pub fn launch(
         Ok(child) => child,
         Err(error) => {
             rollback.armed = false;
-            finish_run(
-                &run,
-                json!({"state":"crashed","error":error.to_string()}),
-                1,
-            )?;
+            fail_launch(&run, &error.to_string())?;
             return Err(error.to_string());
         }
     };
@@ -4030,11 +4120,7 @@ pub fn launch(
         rollback.armed = false;
         end_group(child.id() as i32, 2.0);
         child.wait().map_err(|e| e.to_string())?;
-        finish_run(
-            &run,
-            json!({"state":"crashed","error":"supervisor did not start"}),
-            1,
-        )?;
+        fail_launch(&run, "supervisor did not start")?;
         return Err(format!(
             "supervisor did not start; see {}",
             run.join("supervisor.log").display()
@@ -4269,6 +4355,79 @@ mod purpose_tests {
         assert!(!composed.contains("DROPPED-MAP"));
         assert!(!composed.contains("探路交接笔记"));
         assert!(composed.ends_with("请按原说明继续"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_run_slug_strips_dots_and_truncates_chinese_by_chars() {
+        assert_eq!(
+            sanitize_run_slug("探路-design-infer-major..."),
+            "探路-design-infer-major"
+        );
+        assert_eq!(sanitize_run_slug("foo..bar/baz"), "foo-bar-baz");
+        assert_eq!(sanitize_run_slug("..."), "");
+        let long_zh = "测试中文超长任务名称一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥";
+        let slug = sanitize_run_slug(long_zh);
+        assert_eq!(slug.chars().count(), 40);
+        assert!(!slug.contains('.'));
+    }
+
+    #[test]
+    fn fail_launch_writes_launch_failed_summary_and_dead_launch_pid_reaps() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-launch-fail-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let run1 = dir.join("20261128-030000-fail-direct");
+        fs::create_dir_all(&run1).unwrap();
+        write_json(
+            run1.join("meta.json"),
+            &json!({
+                "run": "20261128-030000-fail-direct",
+                "name": "fail-direct",
+                "mode": "read-only",
+                "caller": "sess-launch-unit",
+                "startedEpoch": epoch() as i64,
+            }),
+        )
+        .unwrap();
+        write(run1.join("supervisor.log"), "line1\nfatal: cannot bind\n").unwrap();
+        fail_launch(&run1, "spawn failed").unwrap();
+        assert_eq!(crate::runs::state(&run1), "launch_failed");
+        let sum = json(run1.join("summary.json"));
+        assert_eq!(s(&sum, "state"), "launch_failed");
+        assert!(s(&sum, "error").contains("spawn failed"));
+        assert!(s(&sum, "error").contains("fatal: cannot bind"));
+        assert_eq!(read(run1.join("exit_code")).trim(), "1");
+
+        // Dead launch.pid with recent startedEpoch immediately reports `launch_failed` (no 15s wait).
+        let run2 = dir.join("20261128-030001-dead-launcher");
+        fs::create_dir_all(&run2).unwrap();
+        write_json(
+            run2.join("meta.json"),
+            &json!({
+                "run": "20261128-030001-dead-launcher",
+                "name": "dead-launcher",
+                "mode": "read-only",
+                "caller": "sess-launch-unit",
+                "startedEpoch": epoch() as i64,
+            }),
+        )
+        .unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        write(run2.join("launch.pid"), format!("{dead_pid}\n")).unwrap();
+        write(run2.join("stderr.log"), "boom before pid\n").unwrap();
+
+        assert_eq!(crate::runs::state(&run2), "launch_failed");
+        assert!(reap_dead_launch(&run2));
+        let sum2 = json(run2.join("summary.json"));
+        assert_eq!(s(&sum2, "state"), "launch_failed");
+        assert!(s(&sum2, "error").contains("boom before pid"));
+        assert!(!reap_dead_launch(&run2));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -2770,7 +2770,7 @@ fn reconcile_all_locked_full(
                         || review_verdict == "NEEDS_CONTROLLER"
                         || matches!(
                             st.as_str(),
-                            "rejected" | "failed" | "malformed" | "timeout" | "stalled" | "killed" | "crashed"
+                            "rejected" | "failed" | "launch_failed" | "malformed" | "timeout" | "stalled" | "killed" | "crashed"
                         )
                     {
                         if !is_applied {
@@ -3566,7 +3566,7 @@ pub fn on_run_finished(run: &Path, meta: &Value, summary: &Value) {
                 || b(summary, "policyRefused")
                 || matches!(
                     st,
-                    "rejected" | "failed" | "malformed" | "timeout" | "stalled" | "killed" | "crashed"
+                    "rejected" | "failed" | "launch_failed" | "malformed" | "timeout" | "stalled" | "killed" | "crashed"
                 )
                 || (st == "delivered"
                     && s(meta, "mode") == "write"
@@ -4036,7 +4036,7 @@ fn run_rejected_or_failed_reason(
         || b(&sum, "policyRefused")
         || matches!(
             st.as_str(),
-            "failed" | "timeout" | "stalled" | "malformed" | "killed" | "crashed"
+            "failed" | "launch_failed" | "timeout" | "stalled" | "malformed" | "killed" | "crashed"
         )
     {
         let prefix = if forced { "--force 合入了" } else { "合入了" };
@@ -4585,7 +4585,7 @@ pub fn hints_for_events(evs: &[Value]) -> Vec<String> {
         let rid = s(ev, "run");
         if matches!(
             kind,
-            "delivered" | "answered" | "rejected" | "failed" | "stopped" | "crashed" | "timeout" | "stalled"
+            "delivered" | "answered" | "rejected" | "failed" | "launch_failed" | "stopped" | "crashed" | "timeout" | "stalled"
         ) && !rid.is_empty()
         {
             settled_ids.push(rid.to_string());
@@ -5646,7 +5646,7 @@ fn ephemeral_run_rows_with_info(
                 )
             } else if matches!(
                 st.as_str(),
-                "rejected" | "failed" | "malformed" | "timeout" | "stalled" | "crashed"
+                "rejected" | "failed" | "launch_failed" | "malformed" | "timeout" | "stalled" | "crashed"
             ) {
                 if !s(meta, "resultReadAt").is_empty() {
                     continue;

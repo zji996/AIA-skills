@@ -1223,6 +1223,7 @@ fn state_label_zh(state: &str) -> &'static str {
         "timeout" => "超时",
         "stalled" => "卡住",
         "killed" => "已中止",
+        "launch_failed" => "启动失败",
         "crashed" => "异常退出",
         "malformed" => "格式异常",
         "needs-redispatch" => "需重派",

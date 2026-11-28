@@ -926,7 +926,15 @@ class DelegateHookProgressiveTests(unittest.TestCase):
         self.assertEqual(doc_c["decision"], "block")
         self.assertIn("后台跑 `delegate wait --any`", doc_c["reason"])
 
-        # Register agy-c1 as a delegate-using session in this repo so it receives the ownerless live-run block
+        # Create a live run owned by agy-c1 to test agy block output & waiter wording
+        # (unified session scope matches by caller, so agy-c1 only sees runs owned by agy-c1).
+        self.materialize_run(runs_dir, repo, {
+            "run": "20261124-160002-live-agy-c1",
+            "name": "live-agy-c1",
+            "mode": "write",
+            "state": "running",
+            "caller": "agy-c1",
+        })
         sdir = self.state_dir()
         sdir.mkdir(parents=True, exist_ok=True)
         (sdir / "sessions.json").write_text(

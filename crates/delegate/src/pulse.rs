@@ -231,7 +231,7 @@ fn is_run_urgent_failure_or_conflict(st: &Value, applied: bool, cleaned: bool, r
     if !result_read
         && matches!(
             state,
-            "failed" | "crashed" | "timeout" | "stalled" | "malformed" | "rejected"
+            "failed" | "launch_failed" | "crashed" | "timeout" | "stalled" | "malformed" | "rejected"
         )
     {
         return true;

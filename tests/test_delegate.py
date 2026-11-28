@@ -1008,7 +1008,7 @@ print(str(json.loads(os.environ["TEST_DU_SIZES"]).get(path.name, 20) * 1024**3) 
         self.assertNotEqual(result.returncode, 0)
         run, = (self.work / "runs").glob("*/meta.json")
         run = run.parent
-        self.assertEqual(self.outcome(self.cli("status", str(run)))["state"], "crashed")
+        self.assertEqual(self.outcome(self.cli("status", str(run)))["state"], "launch_failed")
         self.assertIn("finishedAt", self.outcome(self.cli("status", str(run))))
         self.assertTrue(process_gone(run / "startup.pid"))
         before = {p.name: p.stat().st_mtime_ns for p in run.iterdir()}

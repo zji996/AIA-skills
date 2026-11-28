@@ -899,7 +899,7 @@ impl RunItem {
             .is_some_and(|p| matches!(p.status.as_str(), "conflict" | "failed"));
         let state_bad = matches!(
             self.state.as_str(),
-            "failed" | "crashed" | "timeout" | "stalled" | "malformed" | "rejected"
+            "failed" | "launch_failed" | "crashed" | "timeout" | "stalled" | "malformed" | "rejected"
         ) && self.result_read_at.is_none();
         let needs_ctrl = !self.applied
             && self.review.as_ref().is_some_and(|r| {
@@ -981,6 +981,7 @@ impl RunItem {
             "timeout" => "超时",
             "stalled" => "卡住",
             "malformed" => "异常",
+            "launch_failed" => "启动失败",
             "crashed" => "崩溃",
             "killed" => "强停",
             "stopped" => "已停止",
@@ -2218,7 +2219,7 @@ impl AppSnapshot {
                     .is_some_and(|p| matches!(p.status.as_str(), "conflict" | "failed"));
                 let state_bad = matches!(
                     r.state.as_str(),
-                    "failed" | "crashed" | "timeout" | "stalled" | "malformed" | "rejected"
+                    "failed" | "launch_failed" | "crashed" | "timeout" | "stalled" | "malformed" | "rejected"
                 ) && r.result_read_at.is_none();
                 if pm_bad || r.has_protect_violation() || !r.conflict_markers.is_empty() || state_bad
                 {

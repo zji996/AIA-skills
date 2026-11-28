@@ -849,6 +849,53 @@ fn collect_timed(
     }
     code
 }
+/// Collect runs across all registered repositories (plus current repo and live `.slot`
+/// machine runs), deduplicated by canonical path.
+fn machine_wait_runs(include_undelivered: bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::<PathBuf>::new();
+    let mut push_unique = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    };
+    let is_candidate = |r: &Path| {
+        let st = runs::state(r);
+        let live = runs::active(&st);
+        if live {
+            return true;
+        }
+        include_undelivered
+            && !r.join(".delivered").exists()
+            && !r.join(".stopped").exists()
+            && st != "stopped"
+    };
+    let state = state_dir();
+    for r in launch::machine_runs(&state) {
+        if is_candidate(&r) {
+            push_unique(r);
+        }
+    }
+    for r in runs::all_runs() {
+        if is_candidate(&r) {
+            push_unique(r);
+        }
+    }
+    for (_, runs_dir) in work::registered_repo_runs(&state) {
+        if !runs_dir.is_dir() {
+            continue;
+        }
+        for r in runs::all_runs_in(&runs_dir) {
+            if is_candidate(&r) {
+                push_unique(r);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Collect active or undelivered runs across all registered repositories (plus live `.slot`
 /// machine runs), deduplicated by canonical path.
 fn cross_repo_wait_runs(session: Option<&str>) -> Vec<PathBuf> {
@@ -882,7 +929,7 @@ fn cross_repo_wait_runs(session: Option<&str>) -> Vec<PathBuf> {
                     && !r.join(".stopped").exists()
                     && st != "stopped";
                 if (live || undelivered)
-                    && json(r.join("meta.json"))["caller"].as_str() == Some(caller_id)
+                    && runs::run_belongs_to_session(s(&json(r.join("meta.json")), "caller"), caller_id)
                 {
                     push_unique(r);
                 }
@@ -896,15 +943,13 @@ fn cross_repo_wait_runs(session: Option<&str>) -> Vec<PathBuf> {
 /// The runs a `wait` collects; the flag is set when a hint about other sessions' runs was printed.
 fn wait_list(pos: &[String], flags: &[String], quiet: bool) -> Res<(Vec<PathBuf>, bool)> {
     if has(flags, "--machine") {
-        let mut v = launch::machine_runs(&state_dir());
-        v.sort();
-        v.dedup();
+        let mut v = machine_wait_runs(false);
         let mut hinted = false;
         if !has(flags, "--all") {
             if let Some(caller) = caller() {
-                let (own, other): (Vec<_>, Vec<_>) = v
-                    .into_iter()
-                    .partition(|run| json(run.join("meta.json"))["caller"].as_str() == Some(&caller));
+                let (own, other): (Vec<_>, Vec<_>) = v.into_iter().partition(|run| {
+                    runs::run_belongs_to_session(s(&json(run.join("meta.json")), "caller"), &caller)
+                });
                 if !quiet {
                     runs::other_runs_hint_with(&other, true);
                 }
@@ -934,9 +979,9 @@ fn wait_list(pos: &[String], flags: &[String], quiet: bool) -> Res<(Vec<PathBuf>
     let mut hinted = false;
     if !has(flags, "--all") {
         if let Some(caller) = session {
-            let (own, other): (Vec<_>, Vec<_>) = v
-                .into_iter()
-                .partition(|run| json(run.join("meta.json"))["caller"].as_str() == Some(&caller));
+            let (own, other): (Vec<_>, Vec<_>) = v.into_iter().partition(|run| {
+                runs::run_belongs_to_session(s(&json(run.join("meta.json")), "caller"), &caller)
+            });
             if !quiet {
                 runs::other_runs_hint(&other);
             }
@@ -953,7 +998,7 @@ fn wait_remaining_hint(args: &[String]) {
     }
     let session = caller();
     let list = if has(args, "--machine") {
-        launch::machine_runs(&state_dir())
+        machine_wait_runs(true)
     } else if has(args, "--current-repo") {
         runs::all_runs()
     } else {
@@ -964,7 +1009,7 @@ fn wait_remaining_hint(args: &[String]) {
         .filter(|run| runs::active(&runs::state(run)))
         .filter(|run| {
             session.as_ref().is_none_or(|id| {
-                json(run.join("meta.json"))["caller"].as_str() == Some(id.as_str())
+                runs::run_belongs_to_session(s(&json(run.join("meta.json")), "caller"), id)
             })
         })
         .count();
@@ -979,7 +1024,7 @@ fn wait_remaining_hint(args: &[String]) {
         })
         .filter(|run| {
             session.as_ref().is_none_or(|id| {
-                json(run.join("meta.json"))["caller"].as_str() == Some(id.as_str())
+                runs::run_belongs_to_session(s(&json(run.join("meta.json")), "caller"), id)
             })
         })
         .count();

@@ -2523,7 +2523,7 @@ fn compute_daily_7d_and_deliveries(
         // 2. First-round pass rate (finished write chains bucketed by finishedAt/appliedAt)
         let is_terminal = matches!(
             rec.state.as_str(),
-            "delivered" | "rejected" | "failed" | "timeout" | "stalled" | "crashed" | "malformed"
+            "delivered" | "rejected" | "failed" | "launch_failed" | "timeout" | "stalled" | "crashed" | "malformed"
         ) || rec.applied_epoch.is_some();
         if !is_terminal {
             continue;

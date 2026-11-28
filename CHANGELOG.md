@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `delegate`：收紧 run id 生成仅允许安全字符（探路截断按字符不加省略号，slug 不允许 `.`/`...`，`runs::resolve` 同步兼容已有带 `...` 旧目录与跨仓按名/子串解析）；启动器在写 `pid` 前退出或异常时按 fail-closed 落盘 `launch_failed`（「启动失败」）并附 `supervisor.log`/`stderr.log` 尾部与 `failed` 事件，provisional `meta.json` 立即写入 `caller`/`callerSource`，`status` 首行计入「异常」且 Stop hook 立即按待处理拦下；`wait --machine`、`hook check` 与 `hook pending` 共用 `runs::run_belongs_to_session` 按 `caller`（不按 cwd 仓库）统一判定本会话任务并扫描全部已登记仓库，覆盖 `work --auto` 自动派发与跨仓委派。
 - `delegate`：`designPaths` 自动推断改为严格过半（说明中去重后超过一半仓库路径命中才推断为 `design`，避免实施任务仅引用设计稿参考时误判）；推断并按 `classModels.design` 切换模型时在启动回显首行提示命中比例与 `--class build` 重派方法，`status` 行与 JSON 同步展示 `classInferred` 推断标记。
 - `repo-governance`：`audit-context.py` 新增 `--fail-on none` 仅打印 `WARN` 不返回非零退出码；`scripts/check.sh` 与 `scripts/verify.sh` 默认将 token 预算检查改为提醒不阻断，保留 `--strict` 与 `AIA_SKILLS_STRICT_BUDGET=1` 供手动严格校验。
 

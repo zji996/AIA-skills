@@ -361,6 +361,7 @@ pub fn human_line_with_repo(
         "needs-redispatch" => "需要重派",
         "malformed" => "答复畸形",
         "failed" => "失败",
+        "launch_failed" => "启动失败",
         "crashed" => "进程异常",
         "killed" => "已终止",
         _ => state,
