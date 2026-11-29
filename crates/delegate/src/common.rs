@@ -1361,6 +1361,7 @@ pub fn finish_run(run: &std::path::Path, mut summary: serde_json::Value, code: i
             }
         }
     }
+    crate::disk::maybe_spawn_auto_prune();
     Ok(())
 }
 

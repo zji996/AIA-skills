@@ -753,6 +753,8 @@ impl Drop for Slot {
         self.proxy.take();
         if let Some(p) = self.ticket.take() {
             let _ = fs::remove_file(p);
+            // Release ticket flock fd before emitting events or probing lane liveness for auto-prune.
+            self._file.take();
             if let Some(at) = self.acquired_at.take() {
                 let held = (at.elapsed().as_secs_f64() * 100.0).round() / 100.0;
                 let usage = self.recorded_rusage.or_else(|| {
@@ -783,6 +785,7 @@ impl Drop for Slot {
                     }),
                 );
             }
+            crate::disk::maybe_spawn_auto_prune();
         }
     }
 }

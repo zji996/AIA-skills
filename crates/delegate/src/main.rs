@@ -3586,6 +3586,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
     if command == "_gc-worker" {
         return gc::worker_command(rest);
     }
+    if command == "_disk-prune-worker" {
+        return disk::worker_command(rest);
+    }
     if command == "_merge-worker" {
         return premerge::worker_command(rest);
     }
@@ -4375,6 +4378,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 premerge::collect_stale_repo(run, st, &mut stale_repos);
             }
             premerge::wake_repos(&stale_repos);
+            disk::maybe_spawn_auto_prune();
             Ok(0)
         }
         "history" => history::history_command(rest),

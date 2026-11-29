@@ -226,7 +226,15 @@ pub fn release_with(
                 "slot:{}",
                 slot.file_name().unwrap_or_default().to_string_lossy()
             );
-            let _ = disk::zero_cost_cleanup(&real_target, Some(slot), true, &id, false);
+            let _ = disk::zero_cost_cleanup(
+                &real_target,
+                Some(slot),
+                true,
+                &id,
+                false,
+                cfg.idle_incremental_hours,
+                epoch() as i64,
+            );
         }
         let _ = disk::maybe_return_slot_to_primary(slot, cfg, probe, pool_root);
     }
@@ -332,7 +340,7 @@ fn reset_with_config(
                 &state_dir().join("lane"),
                 &is_slot_held,
             )?;
-            trim_target(slot);
+            trim_target_with(slot, cfg.idle_incremental_hours);
             Ok(true)
         }
         Err(error) => {
@@ -417,7 +425,12 @@ pub fn attach_target_with(
 /// Zero-cost maintenance on slot reuse: drop superseded incremental sessions, stale-hashed
 /// own-crate artifacts, and test executables from the previous task. No per-slot size cap
 /// is enforced; whole-disk watermarks are enforced by `delegate disk prune`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn trim_target(slot: &Path) {
+    trim_target_with(slot, disk::DEFAULT_IDLE_INCREMENTAL_HOURS);
+}
+
+fn trim_target_with(slot: &Path, idle_incremental_hours: u64) {
     let target = slot.join("target");
     let real_target = fs::canonicalize(&target).unwrap_or(target);
     if !real_target.is_dir() {
@@ -427,7 +440,15 @@ fn trim_target(slot: &Path) {
         "slot:{}",
         slot.file_name().unwrap_or_default().to_string_lossy()
     );
-    let stats = disk::zero_cost_cleanup(&real_target, Some(slot), true, &id, false);
+    let stats = disk::zero_cost_cleanup(
+        &real_target,
+        Some(slot),
+        true,
+        &id,
+        false,
+        idle_incremental_hours,
+        epoch() as i64,
+    );
     if stats.total_bytes() >= 1 << 30 {
         eprintln!(
             "delegate: pool slot {} dropped {} GiB of zero-cost stale build artifacts",

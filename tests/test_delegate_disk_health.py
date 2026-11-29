@@ -7,6 +7,7 @@
 4. `status`, `snapshot --json`, and `hook check` surface primary/overflow watermarks,
    overflow slot count, and >24h & >10 GiB stale-slot reminders without deleting runs.
 """
+import fcntl
 import json
 import os
 import time
@@ -242,6 +243,114 @@ class DelegateDiskHealthTests(unittest.TestCase):
         self.assertEqual(res.returncode, 2, (res.stdout, res.stderr))
         self.assertIn("disk", res.stderr)
         self.assertIn(".delegate.json", res.stderr)
+
+    def test_stop_hook_auto_prunes_idle_incremental_and_retries_released_busy_root(self):
+        primary_root = self.work / "primary-disk"
+        extra_target = self.work / "main-repo" / "target"
+        primary_root.mkdir(parents=True, exist_ok=True)
+        repo = self.repo({"a.txt": "x\n"})
+
+        pool_dir = Path(self.env["XDG_CACHE_HOME"]) / "delegate" / "pool"
+        slot = pool_dir / "demo-1"
+        slot.mkdir(parents=True, exist_ok=True)
+        slot_target = primary_root / "demo-1" / "target"
+        os.symlink(slot_target, slot / "target")
+
+        old_ts = time.time() - 30 * 3600
+        fresh_ts = time.time() - 3600
+
+        # Case 1: L0 deletes 256 KiB idle crate dir (>24h), keeps 64 KiB fresh crate dir (1h),
+        # and brings 1 MiB primary disk from 90% down below 85% (no LRU needed).
+        slot_idle = slot_target / "debug" / "incremental" / "old_slot-111" / "s-a1-x1-svh"
+        slot_idle.mkdir(parents=True, exist_ok=True)
+        f_slot_idle = slot_idle / "dep-graph.bin"
+        f_slot_idle.write_bytes(b"a" * (256 * 1024))
+        os.utime(f_slot_idle, (old_ts, old_ts))
+
+        slot_fresh = slot_target / "debug" / "incremental" / "new_slot-222" / "s-b1-y1-svh"
+        slot_fresh.mkdir(parents=True, exist_ok=True)
+        f_slot_fresh = slot_fresh / "dep-graph.bin"
+        f_slot_fresh.write_bytes(b"b" * (64 * 1024))
+        os.utime(f_slot_fresh, (fresh_ts, fresh_ts))
+
+        self.write_user_config({
+            "disk": {
+                "primaryRoot": str(primary_root),
+                "extraTargets": [str(extra_target)],
+                "highPct": 85,
+                "targetPct": 70,
+                "minFreeGib": 0,
+                "idleIncrementalHours": 24,
+            }
+        })
+        for k in list(fixtures.CALLER_ENV) + [
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_AGENT",
+            "PI_DELEGATE_ACTIVE",
+            "DELEGATE_AGENT",
+        ]:
+            self.env.pop(k, None)
+
+        self.env["DELEGATE_DISK_PRIMARY_FAKE_SPACE"] = f"{1024 * 1024}:{100 * 1024}"
+        hk_ok = self.cli("hook", "check", "--format", "json", "--cwd", str(repo))
+        self.assertEqual(hk_ok.returncode, 0, hk_ok.stderr)
+        doc_ok = json.loads(hk_ok.stdout)
+        rem_ok = doc_ok.get("diskReminder", "")
+        self.assertIn("已自动清理，释放", rem_ok)
+        self.assertNotIn("清理后仍超水位", rem_ok)
+        self.assertFalse(slot_idle.parent.exists(), "idle crate dir in slot must be deleted")
+        self.assertTrue(slot_fresh.parent.exists(), "fresh crate dir in slot must survive")
+
+        # Case 2: Main repo extra target is locked and disk stays >85% after prune -> Stop reports
+        # largest busy target; after lock release, `delegate lane` release catches up bypassing debounce.
+        slot_idle2 = slot_target / "debug" / "incremental" / "old_slot-222" / "s-a2-x2-svh"
+        slot_idle2.mkdir(parents=True, exist_ok=True)
+        f_slot_idle2 = slot_idle2 / "dep-graph.bin"
+        f_slot_idle2.write_bytes(b"a" * (256 * 1024))
+        os.utime(f_slot_idle2, (old_ts, old_ts))
+
+        extra_idle = extra_target / "debug" / "incremental" / "main_old-333" / "s-c1-z1-svh"
+        extra_idle.mkdir(parents=True, exist_ok=True)
+        f_extra_idle = extra_idle / "dep-graph.bin"
+        f_extra_idle.write_bytes(b"c" * (512 * 1024))
+        os.utime(f_extra_idle, (old_ts, old_ts))
+        cargo_lock_path = extra_target / "debug" / ".cargo-build-lock"
+        cargo_lock_path.write_text("")
+
+        # Reset debounce state by clearing auto-prune state & disk-health.json for Case 2.
+        state_dir = Path(self.env["XDG_STATE_HOME"]) / "delegate"
+        for fname in ("disk-health.json", ".disk-auto-prune.json"):
+            p = state_dir / fname
+            if p.exists():
+                p.unlink()
+
+        # 10 MiB total, 1 MiB avail (90% used -> still >85% even after freeing slot_idle2).
+        self.env["DELEGATE_DISK_PRIMARY_FAKE_SPACE"] = f"{10 * 1024 * 1024}:{1024 * 1024}"
+        lock_fd = open(cargo_lock_path, "r+")
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            hk1 = self.cli("hook", "check", "--format", "json", "--cwd", str(repo))
+            self.assertEqual(hk1.returncode, 0, hk1.stderr)
+            doc1 = json.loads(hk1.stdout)
+            reminder1 = doc1.get("diskReminder", "")
+            self.assertIn("已自动清理，释放", reminder1)
+            self.assertIn("清理后仍超水位：最大占用是", reminder1)
+            self.assertIn(str(extra_target), reminder1)
+            self.assertIn("在用跳过", reminder1)
+            self.assertFalse(slot_idle2.parent.exists(), "idle crate dir in slot must be deleted")
+            self.assertTrue(extra_idle.parent.exists(), "locked extra target must be skipped")
+        finally:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            lock_fd.close()
+
+        # After Cargo flock is released, lane release triggers catch-up auto-prune bypassing debounce!
+        lane_res = self.cli("lane", "true", cwd=repo)
+        self.assertEqual(lane_res.returncode, 0, lane_res.stderr)
+        fixtures.wait_until(
+            lambda: not extra_idle.parent.exists(),
+            "released busy extra target to be pruned after lane release",
+            timeout=10.0,
+        )
 
 
 if __name__ == "__main__":

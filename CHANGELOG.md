@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `delegate`：审查卡与 `status`/`events` 改动统计开启 `git diff -M -C -l0` 重命名/复制检测（整目录搬家按 rename 仅计内容差异行数并在有重命名时标 `含重命名 N`，合入/冲突/保护路径仍保留 `--no-renames`）；审查卡按代码 / 测试 / 快照与 fixtures（`*.golden.*`、`FIXTURES/`、`__snapshots__`）/ 生成物（`src/generated/`、lockfile 及 `generated.paths`）/ 文档拆开统计，首行仅报「代码 +a/-b（测试 +c/-d）」，其余折叠入「4. 其余改动」，支持仓库 `.delegate.json` 配置 `diffCategories`（含 `extra` 自定义标签如生成翻译）补充；风险规则（模型可见文字、大段删除、测试减弱等）跳过纯重命名/复制及仅版本号搬家的文件，只报实质内容变动行。
+- `delegate`：磁盘健康新增越过高水位自动清理（在 `lane` 释放、run 结束、`status` 与 Stop 钩子触发，5 分钟去抖、`.disk-prune.lock` 单实例防重入），Stop 提示直接输出「已自动清理，释放 X」或「清理后仍超水位：最大占用是 …」；L0 零代价清理新增整目录闲置超 `disk.idleIncrementalHours`（默认 24h）的 crate 增量配置目录淘汰（池槽与 `extraTargets` 通用），并在被跳过的忙碌根释放锁后立即补跑一次清理。
 
 - `delegate`：新增 `delegate work claim <run|Wxx> --note "<在做什么>" [--until <时长>]` 与 `work unclaim` 标记「主控处理中：`<note>`（已 N 分钟）」（默认 2h 到期仅重浮提醒；`status`/`work`/TUI/Stop hook 统一展示且不计入待合入/未通过/需处理计数、不触发 Stop 催促，`apply`/`reply`/`stop`/`clean`/`work close|drop|defer` 自动清除）；已暂缓（`defer`）的 run 在 `status` 状态行与头部显示「暂缓至 HH:MM：`<原因>`」、不计入待合入且 Stop hook（含提问项）不再催促；两步派发写手采用地图的探路 run 改标「地图已采用」并自动关闭，探路名改为基于完整写手名生成不再被首句截断；`reply`（含 `--now`）开出续作后上一轮提问与关联物化工作项自动转 `done`（证据记续作 run id）；`delegate work` 表输出完整可粘贴 `R:<引用>` 与可执行 `next` 命令，`work close/defer/claim/unclaim/show` 统一接受 run id 与唯一前缀；收紧提问判定避免只读侦察报告末尾无问号的陈述性清单/未核实项被误判为「提问」，并同步消除已回复异常终态与已清理物化项的假「卡主控」。
 

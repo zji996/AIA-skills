@@ -21,6 +21,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 pub const DEFAULT_WARN_PCT: u64 = 75;
 pub const DEFAULT_HIGH_PCT: u64 = 85;
@@ -34,6 +35,9 @@ pub const DEFAULT_OVERFLOW_TARGET_PCT: u64 = 80;
 pub const DEFAULT_OVERFLOW_TARGET_FREE_GIB: u64 = 150;
 pub const DEFAULT_STALE_RUN_HOURS: u64 = 24;
 pub const DEFAULT_STALE_RUN_GIB: u64 = 10;
+pub const DEFAULT_IDLE_INCREMENTAL_HOURS: u64 = 24;
+pub const AUTO_PRUNE_DEBOUNCE_SECS: i64 = 300;
+const BUSY_RETRY_COOLDOWN_SECS: i64 = 30;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_DIAG_ENTRIES: usize = 200;
@@ -56,6 +60,7 @@ pub struct DiskConfig {
     pub overflow_target_free_gib: u64,
     pub stale_run_hours: u64,
     pub stale_run_gib: u64,
+    pub idle_incremental_hours: u64,
     pub configured: bool,
 }
 
@@ -78,6 +83,7 @@ impl Default for DiskConfig {
             overflow_target_free_gib: DEFAULT_OVERFLOW_TARGET_FREE_GIB,
             stale_run_hours: DEFAULT_STALE_RUN_HOURS,
             stale_run_gib: DEFAULT_STALE_RUN_GIB,
+            idle_incremental_hours: DEFAULT_IDLE_INCREMENTAL_HOURS,
             configured: false,
         }
     }
@@ -305,6 +311,7 @@ pub fn validate_config(value: Option<&Value>, repo: bool) -> Res<()> {
         "overflowTargetFreeGib",
         "staleRunHours",
         "staleRunGib",
+        "idleIncrementalHours",
     ];
     for key in map.keys() {
         if !KNOWN.contains(&key.as_str()) {
@@ -372,6 +379,7 @@ pub fn validate_config(value: Option<&Value>, repo: bool) -> Res<()> {
         "overflowTargetFreeGib",
         "staleRunHours",
         "staleRunGib",
+        "idleIncrementalHours",
     ] {
         if let Some(val) = map.get(key) {
             if !val.is_null() && val.as_u64().is_none() {
@@ -456,6 +464,9 @@ pub fn load_config_from(disk_val: Option<&Value>) -> Res<DiskConfig> {
         }
         if let Some(n) = obj.get("staleRunGib").and_then(Value::as_u64) {
             cfg.stale_run_gib = n;
+        }
+        if let Some(n) = obj.get("idleIncrementalHours").and_then(Value::as_u64) {
+            cfg.idle_incremental_hours = n;
         }
     }
     let env_primary = setting("POOL_TARGET_ROOT", "");
@@ -717,6 +728,7 @@ impl DeletedEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ZeroCostStats {
     pub session_bytes: u64,
+    pub idle_incremental_bytes: u64,
     pub stale_hash_bytes: u64,
     pub released_exec_bytes: u64,
     pub entries: Vec<DeletedEntry>,
@@ -725,6 +737,7 @@ pub struct ZeroCostStats {
 impl ZeroCostStats {
     pub fn total_bytes(&self) -> u64 {
         self.session_bytes
+            .saturating_add(self.idle_incremental_bytes)
             .saturating_add(self.stale_hash_bytes)
             .saturating_add(self.released_exec_bytes)
     }
@@ -768,15 +781,82 @@ fn profile_dirs(target: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// L0a: Drop superseded finished `s-*` incremental sessions per crate, keeping the newest finished
-/// session, any `s-*-working` session, and any session whose `.lock` is actively flocked.
-pub fn prune_sessions_in(
+fn incremental_dir_last_touch(krate_dir: &Path) -> (u64, i64) {
+    fn walk(
+        path: &Path,
+        seen_inodes: &mut HashSet<(u64, u64)>,
+        bytes: &mut u64,
+        has_files: &mut bool,
+        max_file_touch: &mut i64,
+        max_dir_mtime: &mut i64,
+    ) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        let count_bytes = if meta.is_file() && meta.nlink() > 1 {
+            seen_inodes.insert((meta.dev(), meta.ino()))
+        } else {
+            true
+        };
+        if count_bytes {
+            *bytes = bytes.saturating_add(entry_disk_bytes(&meta));
+        }
+        if meta.is_dir() && !meta.is_symlink() {
+            *max_dir_mtime = (*max_dir_mtime).max(meta.mtime());
+            for ent in fs::read_dir(path).into_iter().flatten().flatten() {
+                walk(
+                    &ent.path(),
+                    seen_inodes,
+                    bytes,
+                    has_files,
+                    max_file_touch,
+                    max_dir_mtime,
+                );
+            }
+        } else {
+            *has_files = true;
+            *max_file_touch = (*max_file_touch).max(meta.atime().max(meta.mtime()));
+        }
+    }
+
+    let mut seen_inodes = HashSet::new();
+    let mut bytes = 0u64;
+    let mut has_files = false;
+    let mut max_file_touch = 0i64;
+    let mut max_dir_mtime = 0i64;
+    walk(
+        krate_dir,
+        &mut seen_inodes,
+        &mut bytes,
+        &mut has_files,
+        &mut max_file_touch,
+        &mut max_dir_mtime,
+    );
+    let last_touch = if has_files {
+        max_file_touch
+    } else {
+        max_dir_mtime
+    };
+    (bytes, last_touch)
+}
+
+/// L0a: Prune incremental compilation caches per crate config directory:
+/// - If `idle_incremental_hours > 0` and an entire crate config directory has no `-working`/locked
+///   session and all sessions have been idle for `>= idle_incremental_hours` (`max(atime, mtime)`),
+///   remove the entire crate config directory (`l0_idle_incremental`).
+/// - Otherwise drop superseded finished `s-*` sessions per crate (`l0_session`), keeping the newest
+///   finished session, any `s-*-working` session, and any session whose `.lock` is actively flocked.
+pub fn prune_incremental_in(
     target: &Path,
     target_id: &str,
+    idle_incremental_hours: u64,
+    now_epoch: i64,
     dry_run: bool,
     entries_out: &mut Vec<DeletedEntry>,
-) -> u64 {
-    let mut freed = 0u64;
+) -> (u64, u64) {
+    let mut session_freed = 0u64;
+    let mut idle_dir_freed = 0u64;
+    let idle_cutoff_secs = idle_incremental_hours.saturating_mul(3600) as i64;
     for pdir in profile_dirs(target) {
         let inc = pdir.join("incremental");
         if !inc.is_dir() {
@@ -786,15 +866,32 @@ pub fn prune_sessions_in(
             if !krate.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            freed = freed.saturating_add(prune_crate_sessions(
-                &krate.path(),
+            let krate_path = krate.path();
+            if idle_incremental_hours > 0 && !incremental_dir_has_working_or_locked(&krate_path) {
+                let (bytes, last_touch) = incremental_dir_last_touch(&krate_path);
+                if last_touch > 0 && now_epoch.saturating_sub(last_touch) >= idle_cutoff_secs {
+                    if !dry_run {
+                        let _ = fs::remove_dir_all(&krate_path);
+                    }
+                    idle_dir_freed = idle_dir_freed.saturating_add(bytes);
+                    entries_out.push(DeletedEntry {
+                        target: target_id.to_string(),
+                        phase: "l0_idle_incremental",
+                        path: krate_path,
+                        bytes,
+                    });
+                    continue;
+                }
+            }
+            session_freed = session_freed.saturating_add(prune_crate_sessions(
+                &krate_path,
                 target_id,
                 dry_run,
                 entries_out,
             ));
         }
     }
-    freed
+    (session_freed, idle_dir_freed)
 }
 
 fn prune_crate_sessions(
@@ -1070,12 +1167,23 @@ pub fn zero_cost_cleanup(
     is_released_slot: bool,
     target_id: &str,
     dry_run: bool,
+    idle_incremental_hours: u64,
+    now_epoch: i64,
 ) -> ZeroCostStats {
     let mut stats = ZeroCostStats::default();
     if !target.is_dir() {
         return stats;
     }
-    stats.session_bytes = prune_sessions_in(target, target_id, dry_run, &mut stats.entries);
+    let (session_bytes, idle_incremental_bytes) = prune_incremental_in(
+        target,
+        target_id,
+        idle_incremental_hours,
+        now_epoch,
+        dry_run,
+        &mut stats.entries,
+    );
+    stats.session_bytes = session_bytes;
+    stats.idle_incremental_bytes = idle_incremental_bytes;
     stats.stale_hash_bytes =
         prune_stale_hashed_artifacts(target, repo_dir, target_id, dry_run, &mut stats.entries);
     if is_released_slot {
@@ -2453,6 +2561,94 @@ pub fn find_stale_slot_runs(
 // Full prune report & diagnostic persistence
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetUsage {
+    pub id: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub busy: bool,
+    pub busy_reason: Option<String>,
+}
+
+impl TargetUsage {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "path": self.path.to_string_lossy(),
+            "bytes": self.bytes,
+            "busy": self.busy,
+            "busyReason": self.busy_reason,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let id = obj.get("id")?.as_str()?.to_string();
+        let path = PathBuf::from(obj.get("path")?.as_str()?);
+        let bytes = obj.get("bytes")?.as_u64()?;
+        let busy = obj.get("busy").and_then(Value::as_bool).unwrap_or(false);
+        let busy_reason = obj
+            .get("busyReason")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Some(Self {
+            id,
+            path,
+            bytes,
+            busy,
+            busy_reason,
+        })
+    }
+
+    pub fn display_label(&self) -> String {
+        let name = self
+            .id
+            .strip_prefix("extra:")
+            .or_else(|| self.id.strip_prefix("extra-overflow:"))
+            .unwrap_or(&self.id);
+        if self.busy {
+            format!("{name}（{}，在用跳过）", format_bytes(self.bytes))
+        } else {
+            format!("{name}（{}）", format_bytes(self.bytes))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusyTargetRef {
+    pub id: String,
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+impl BusyTargetRef {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "path": self.path.to_string_lossy(),
+            "reason": self.reason,
+        })
+    }
+
+    fn from_diag_array(val: &Value) -> Vec<Self> {
+        val.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let obj = item.as_object()?;
+                let id = obj.get("id")?.as_str()?.to_string();
+                let path = PathBuf::from(obj.get("path")?.as_str()?);
+                let reason = obj
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                Some(Self { id, path, reason })
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PruneReport {
     pub generated_at: String,
@@ -2468,7 +2664,9 @@ pub struct PruneReport {
     pub overflow_level: Option<DiskLevel>,
     pub overflow_slots: Vec<String>,
     pub busy_targets: Vec<(String, PathBuf, BusyReason)>,
+    pub largest_target: Option<TargetUsage>,
     pub l0_bytes: u64,
+    pub l0_idle_incremental_bytes: u64,
     pub l0_items: usize,
     pub lru_bytes: u64,
     pub lru_items: usize,
@@ -2565,8 +2763,10 @@ impl PruneReport {
             "overflowSlots": self.overflow_slots,
             "overflowSlotCount": self.overflow_slots.len(),
             "busyTargets": busy_json,
+            "largestTarget": self.largest_target.as_ref().map(TargetUsage::to_json),
             "deleted": {
                 "l0Bytes": self.l0_bytes,
+                "l0IdleIncrementalBytes": self.l0_idle_incremental_bytes,
                 "l0Items": self.l0_items,
                 "lruBytes": self.lru_bytes,
                 "lruItems": self.lru_items,
@@ -2647,6 +2847,7 @@ pub fn prune_with(
     let mut entries: Vec<DeletedEntry> = Vec::new();
     let mut l0_primary_bytes = 0u64;
     let mut l0_overflow_bytes = 0u64;
+    let mut l0_idle_incremental_bytes = 0u64;
     let mut l0_items = 0usize;
 
     // Step 1: Zero-cost cleanup (L0) on every non-busy target.
@@ -2660,12 +2861,16 @@ pub fn prune_with(
             t.is_released_slot,
             &t.id,
             dry_run,
+            cfg.idle_incremental_hours,
+            now_epoch,
         );
         let total = stats.total_bytes();
         match t.disk {
             DiskRole::Primary => l0_primary_bytes = l0_primary_bytes.saturating_add(total),
             DiskRole::Overflow => l0_overflow_bytes = l0_overflow_bytes.saturating_add(total),
         }
+        l0_idle_incremental_bytes =
+            l0_idle_incremental_bytes.saturating_add(stats.idle_incremental_bytes);
         l0_items += stats.entries.len();
         entries.extend(stats.entries);
     }
@@ -2779,6 +2984,51 @@ pub fn prune_with(
         .unwrap_or(DiskLevel::Ok);
     let overflow_level = overflow_cur.map(|sp| cfg.overflow_level(&sp));
 
+    let mut deleted_by_target: HashMap<&str, u64> = HashMap::new();
+    if dry_run {
+        for e in &entries {
+            *deleted_by_target.entry(e.target.as_str()).or_insert(0) += e.bytes;
+        }
+    }
+    let focus_role = if primary_level >= DiskLevel::High {
+        Some(DiskRole::Primary)
+    } else if overflow_level.is_some_and(|l| l >= DiskLevel::High) {
+        Some(DiskRole::Overflow)
+    } else {
+        None
+    };
+    let mut largest_target: Option<TargetUsage> = None;
+    for (idx, t) in targets.iter().enumerate() {
+        if let Some(role) = focus_role {
+            if t.disk != role {
+                continue;
+            }
+        }
+        let measure_path = fs::canonicalize(&t.target_dir).unwrap_or_else(|_| t.target_dir.clone());
+        let raw_bytes = dir_disk_bytes(&measure_path);
+        let remaining_bytes = if dry_run {
+            raw_bytes.saturating_sub(deleted_by_target.get(t.id.as_str()).copied().unwrap_or(0))
+        } else {
+            raw_bytes
+        };
+        if remaining_bytes == 0 {
+            continue;
+        }
+        let busy_reason = busy.get(&idx).map(|r| r.kind_str().to_string());
+        let cand = TargetUsage {
+            id: t.id.clone(),
+            path: t.target_dir.clone(),
+            bytes: remaining_bytes,
+            busy: busy_reason.is_some(),
+            busy_reason,
+        };
+        match &largest_target {
+            None => largest_target = Some(cand),
+            Some(prev) if cand.bytes > prev.bytes => largest_target = Some(cand),
+            _ => {}
+        }
+    }
+
     let diag_path = diagnostic_file(state_root);
     let mut report = PruneReport {
         generated_at: iso(),
@@ -2794,7 +3044,9 @@ pub fn prune_with(
         overflow_level,
         overflow_slots,
         busy_targets,
+        largest_target,
         l0_bytes,
+        l0_idle_incremental_bytes,
         l0_items,
         lru_bytes,
         lru_items,
@@ -2860,7 +3112,11 @@ pub struct DiskHealthSummary {
     pub overflow_slots: Vec<String>,
     pub stale_runs: Vec<StaleSlotRun>,
     pub last_prune_at: Option<String>,
+    pub last_prune_epoch: Option<i64>,
+    pub last_prune_recent: bool,
     pub last_prune_freed_bytes: Option<u64>,
+    pub last_prune_busy_targets: Vec<BusyTargetRef>,
+    pub largest_target: Option<TargetUsage>,
     pub config_error: Option<String>,
 }
 
@@ -2873,6 +3129,21 @@ impl DiskHealthSummary {
         let p = self.primary.as_ref().map_or(DiskLevel::Ok, |v| v.level);
         let o = self.overflow.as_ref().map_or(DiskLevel::Ok, |v| v.level);
         p.max(o)
+    }
+
+    pub fn apply_prune_report_space(&mut self, report: &PruneReport) {
+        if let (Some(ref mut p), Some(after)) = (&mut self.primary, report.primary_after) {
+            p.space = after;
+            p.level = report.primary_level;
+        }
+        if let (Some(ref mut o), Some(after), Some(lvl)) = (
+            &mut self.overflow,
+            report.overflow_after,
+            report.overflow_level,
+        ) {
+            o.space = after;
+            o.level = lvl;
+        }
     }
 
     /// True when `status` human output should display a disk line.
@@ -2891,6 +3162,14 @@ impl DiskHealthSummary {
             || self.worst_level() >= DiskLevel::High
             || self.overflow_slot_count() > 0
             || !self.stale_runs.is_empty()
+    }
+
+    fn format_still_high_diag(&self) -> String {
+        if let Some(ref largest) = self.largest_target {
+            format!("清理后仍超水位：最大占用是 {}", largest.display_label())
+        } else {
+            "清理后仍超水位：最大占用不在受管构建根内".to_string()
+        }
     }
 
     pub fn format_compact_line(&self) -> Option<String> {
@@ -2956,12 +3235,50 @@ impl DiskHealthSummary {
     }
 
     pub fn format_stop_reminder(&self) -> Option<String> {
-        if !self.should_warn_stop() {
+        self.format_stop_reminder_with_prune(None)
+    }
+
+    pub fn format_stop_reminder_with_prune(
+        &self,
+        auto_prune: Option<&AutoPruneOutcome>,
+    ) -> Option<String> {
+        let just_pruned_freed = match auto_prune {
+            Some(AutoPruneOutcome::Pruned { report, .. }) => Some(report.total_freed_bytes()),
+            _ => None,
+        };
+        let prune_in_progress = matches!(auto_prune, Some(AutoPruneOutcome::AlreadyRunning));
+        let show_just_pruned = just_pruned_freed.is_some_and(|b| b > 0);
+        if !self.should_warn_stop() && !show_just_pruned && !prune_in_progress {
             return None;
         }
         let mut segs = Vec::new();
         if let Some(line) = self.format_compact_line() {
             segs.push(line);
+        }
+        let still_high = self.worst_level() >= DiskLevel::High;
+        if prune_in_progress {
+            if let Some(ref largest) = self.largest_target {
+                segs.push(format!(
+                    "正在后台自动清理中（上次最大占用：{}）",
+                    largest.display_label()
+                ));
+            } else {
+                segs.push("正在后台自动清理中".to_string());
+            }
+        } else if let Some(freed) = just_pruned_freed {
+            if freed > 0 {
+                segs.push(format!("已自动清理，释放 {}", format_bytes(freed)));
+            }
+            if still_high {
+                segs.push(self.format_still_high_diag());
+            }
+        } else if still_high && self.last_prune_epoch.is_some() {
+            if self.last_prune_recent {
+                if let Some(freed) = self.last_prune_freed_bytes.filter(|&b| b > 0) {
+                    segs.push(format!("已自动清理，释放 {}", format_bytes(freed)));
+                }
+            }
+            segs.push(self.format_still_high_diag());
         }
         if !self.stale_runs.is_empty() {
             let preview: Vec<String> = self
@@ -3007,7 +3324,10 @@ impl DiskHealthSummary {
             "overflowSlotCount": self.overflow_slots.len(),
             "staleRuns": self.stale_runs.iter().map(StaleSlotRun::to_json).collect::<Vec<_>>(),
             "lastPruneAt": self.last_prune_at,
+            "lastPruneEpoch": self.last_prune_epoch,
             "lastPruneFreedBytes": self.last_prune_freed_bytes,
+            "lastPruneBusyTargets": self.last_prune_busy_targets.iter().map(BusyTargetRef::to_json).collect::<Vec<_>>(),
+            "largestTarget": self.largest_target.as_ref().map(TargetUsage::to_json),
         });
         if let Some(ref err) = self.config_error {
             obj["configError"] = json!(err);
@@ -3065,7 +3385,13 @@ pub fn inspect_readonly_with(
         let v = s(&diag, "generatedAt");
         (!v.is_empty()).then(|| v.to_string())
     };
+    let last_prune_epoch = diag["generatedEpoch"].as_i64().filter(|&ep| ep > 0);
+    let recent_window = auto_prune_debounce_secs().max(3600);
+    let last_prune_recent = last_prune_epoch
+        .is_some_and(|ep| now_epoch.saturating_sub(ep) <= recent_window);
     let last_prune_freed_bytes = diag["deleted"]["totalBytes"].as_u64();
+    let last_prune_busy_targets = BusyTargetRef::from_diag_array(&diag["busyTargets"]);
+    let largest_target = TargetUsage::from_json(&diag["largestTarget"]);
 
     DiskHealthSummary {
         configured: cfg.configured,
@@ -3075,7 +3401,11 @@ pub fn inspect_readonly_with(
         overflow_slots,
         stale_runs,
         last_prune_at,
+        last_prune_epoch,
+        last_prune_recent,
         last_prune_freed_bytes,
+        last_prune_busy_targets,
+        largest_target,
         config_error: None,
     }
 }
@@ -3095,10 +3425,374 @@ pub fn inspect_readonly(state_root: &Path, cache_root: &Path, now_epoch: i64) ->
             overflow_slots: Vec::new(),
             stale_runs: Vec::new(),
             last_prune_at: None,
+            last_prune_epoch: None,
+            last_prune_recent: false,
             last_prune_freed_bytes: None,
+            last_prune_busy_targets: Vec::new(),
+            largest_target: None,
             config_error: Some(err),
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Automatic high-watermark pruning, debounce, single-instance lock & busy-root retry
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoPruneReason {
+    HighWatermark,
+    BusyTargetReleased,
+}
+
+#[derive(Clone, Debug)]
+pub enum AutoPruneOutcome {
+    NotNeeded,
+    Debounced {
+        #[cfg_attr(not(test), allow(dead_code))]
+        last_epoch: i64,
+    },
+    AlreadyRunning,
+    Pruned {
+        #[cfg_attr(not(test), allow(dead_code))]
+        reason: AutoPruneReason,
+        report: Box<PruneReport>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoPruneDecision {
+    Run(AutoPruneReason),
+    NotNeeded,
+    Debounced(i64),
+}
+
+pub fn auto_prune_debounce_secs() -> i64 {
+    setting("DISK_AUTO_PRUNE_DEBOUNCE_SECS", "")
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v >= 0)
+        .unwrap_or(AUTO_PRUNE_DEBOUNCE_SECS)
+}
+
+pub fn should_auto_trigger(cfg: &DiskConfig) -> bool {
+    cfg.configured || has_fake_space_override()
+}
+
+pub fn prune_lock_path(state_root: &Path) -> PathBuf {
+    state_root.join(".disk-prune.lock")
+}
+
+pub fn auto_prune_state_file(state_root: &Path) -> PathBuf {
+    state_root.join(".disk-auto-prune.json")
+}
+
+pub fn is_prune_running(state_root: &Path) -> bool {
+    let p = prune_lock_path(state_root);
+    p.is_file() && flock_is_held_exclusive(&p)
+}
+
+fn any_busy_target_released(
+    cfg: &DiskConfig,
+    pool_root: &Path,
+    proc_root: &Path,
+    lane_dir: &Path,
+    slot_held_fn: &dyn Fn(&Path) -> bool,
+    prev_busy: &[BusyTargetRef],
+) -> bool {
+    if prev_busy.is_empty() {
+        return false;
+    }
+    let targets = discover_targets(cfg, pool_root, slot_held_fn);
+    let matched: Vec<ManagedTarget> = targets
+        .into_iter()
+        .filter(|t| {
+            t.target_dir.is_dir()
+                && prev_busy
+                    .iter()
+                    .any(|b| b.id == t.id || b.path == t.target_dir)
+        })
+        .collect();
+    if matched.is_empty() {
+        return false;
+    }
+    // Fast path: check Cargo flock first; only scan `/proc` & `lane` for targets whose flock is free.
+    let mut flock_free: Vec<ManagedTarget> = Vec::new();
+    for t in matched {
+        if probe_cargo_flock(&t.target_dir).is_none() {
+            flock_free.push(t);
+        }
+    }
+    if flock_free.is_empty() {
+        return false;
+    }
+    let still_busy = probe_all_busy(&flock_free, proc_root, lane_dir);
+    (0..flock_free.len()).any(|idx| !still_busy.contains_key(&idx))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_auto_prune_decision(
+    cfg: &DiskConfig,
+    pool_root: &Path,
+    state_root: &Path,
+    proc_root: &Path,
+    lane_dir: &Path,
+    probe: &dyn SpaceProbe,
+    slot_held_fn: &dyn Fn(&Path) -> bool,
+    now_epoch: i64,
+    debounce_secs: i64,
+) -> AutoPruneDecision {
+    let diag = json(diagnostic_file(state_root));
+    let last_prune_epoch = diag["generatedEpoch"].as_i64().unwrap_or(0);
+    let prev_busy = BusyTargetRef::from_diag_array(&diag["busyTargets"]);
+
+    let auto_state = json(auto_prune_state_file(state_root));
+    let last_attempt_epoch = auto_state["lastAttemptEpoch"].as_i64().unwrap_or(0);
+    let last_busy_retry_epoch = auto_state["lastBusyRetryEpoch"].as_i64().unwrap_or(0);
+    let last_run_epoch = last_attempt_epoch.max(last_prune_epoch);
+
+    // Priority 1: If a previous prune skipped a busy root and at least one such root is now free,
+    // trigger a catch-up prune immediately (bypassing watermark & normal debounce) with anti-flap guard.
+    if !prev_busy.is_empty()
+        && any_busy_target_released(cfg, pool_root, proc_root, lane_dir, slot_held_fn, &prev_busy)
+    {
+        let retry_allowed = last_busy_retry_epoch < last_prune_epoch
+            || now_epoch.saturating_sub(last_busy_retry_epoch) >= BUSY_RETRY_COOLDOWN_SECS;
+        if retry_allowed {
+            return AutoPruneDecision::Run(AutoPruneReason::BusyTargetReleased);
+        }
+        return AutoPruneDecision::Debounced(last_busy_retry_epoch);
+    }
+
+    // Priority 2: Primary or overflow disk exceeded high watermark.
+    let primary_high = probe
+        .space(DiskRole::Primary, &cfg.primary_probe_path(pool_root))
+        .is_some_and(|sp| cfg.primary_is_high(&sp));
+    let overflow_high = cfg
+        .overflow_root
+        .as_deref()
+        .and_then(|r| probe.space(DiskRole::Overflow, r))
+        .is_some_and(|sp| cfg.overflow_is_high(&sp));
+    if !primary_high && !overflow_high {
+        return AutoPruneDecision::NotNeeded;
+    }
+
+    if debounce_secs > 0
+        && last_run_epoch > 0
+        && now_epoch.saturating_sub(last_run_epoch) < debounce_secs
+    {
+        return AutoPruneDecision::Debounced(last_run_epoch);
+    }
+
+    AutoPruneDecision::Run(AutoPruneReason::HighWatermark)
+}
+
+/// Core testable auto-prune runner with single-instance lock, debounce, and busy-root catch-up retry.
+#[allow(clippy::too_many_arguments)]
+pub fn run_auto_prune_with(
+    cfg: &DiskConfig,
+    pool_root: &Path,
+    state_root: &Path,
+    proc_root: &Path,
+    lane_dir: &Path,
+    runs: &[PathBuf],
+    probe: &dyn SpaceProbe,
+    slot_held_fn: &dyn Fn(&Path) -> bool,
+    now_epoch: i64,
+    debounce_secs: i64,
+) -> Res<AutoPruneOutcome> {
+    match evaluate_auto_prune_decision(
+        cfg,
+        pool_root,
+        state_root,
+        proc_root,
+        lane_dir,
+        probe,
+        slot_held_fn,
+        now_epoch,
+        debounce_secs,
+    ) {
+        AutoPruneDecision::NotNeeded => return Ok(AutoPruneOutcome::NotNeeded),
+        AutoPruneDecision::Debounced(last_epoch) => {
+            return Ok(AutoPruneOutcome::Debounced { last_epoch });
+        }
+        AutoPruneDecision::Run(_) => {}
+    }
+
+    let _ = fs::create_dir_all(state_root);
+    let Ok(_guard) =
+        crate::locks::try_acquire(crate::locks::LockKind::Worker, &prune_lock_path(state_root), true)
+    else {
+        return Ok(AutoPruneOutcome::AlreadyRunning);
+    };
+
+    // Double-check after acquiring the single-instance lock in case another worker just finished.
+    let reason = match evaluate_auto_prune_decision(
+        cfg,
+        pool_root,
+        state_root,
+        proc_root,
+        lane_dir,
+        probe,
+        slot_held_fn,
+        now_epoch,
+        debounce_secs,
+    ) {
+        AutoPruneDecision::NotNeeded => return Ok(AutoPruneOutcome::NotNeeded),
+        AutoPruneDecision::Debounced(last_epoch) => {
+            return Ok(AutoPruneOutcome::Debounced { last_epoch });
+        }
+        AutoPruneDecision::Run(r) => r,
+    };
+
+    let state_path = auto_prune_state_file(state_root);
+    let prev_state = json(&state_path);
+    let prev_retry = prev_state["lastBusyRetryEpoch"].as_i64().unwrap_or(0);
+    let new_retry = if reason == AutoPruneReason::BusyTargetReleased {
+        now_epoch
+    } else {
+        prev_retry
+    };
+    let _ = write_json(
+        &state_path,
+        &json!({
+            "lastAttemptEpoch": now_epoch,
+            "lastBusyRetryEpoch": new_retry,
+            "lastReason": match reason {
+                AutoPruneReason::HighWatermark => "high_watermark",
+                AutoPruneReason::BusyTargetReleased => "busy_target_released",
+            },
+        }),
+    );
+
+    let report = prune_with(
+        cfg,
+        pool_root,
+        state_root,
+        proc_root,
+        lane_dir,
+        runs,
+        probe,
+        slot_held_fn,
+        false,
+        now_epoch,
+    )?;
+    Ok(AutoPruneOutcome::Pruned {
+        reason,
+        report: Box::new(report),
+    })
+}
+
+/// Spawn a detached background `delegate _disk-prune-worker` (non-blocking).
+pub fn spawn_prune_worker() {
+    if cfg!(test) {
+        return;
+    }
+    let mut c = Command::new(script());
+    c.arg("_disk-prune-worker")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("DELEGATE_LANE_HELD");
+    group(&mut c);
+    let _ = c.spawn();
+}
+
+/// Non-blocking trigger for `lane` release, `finish_run`, and `status`:
+/// checks config, debounce, high watermark / released busy root, and spawns a single-instance
+/// background `_disk-prune-worker` only when needed.
+pub fn maybe_spawn_auto_prune() {
+    if cfg!(test) {
+        return;
+    }
+    let Ok(cfg) = load_user_config_strict() else {
+        return;
+    };
+    if !should_auto_trigger(&cfg) {
+        return;
+    }
+    let state = state_dir();
+    if is_prune_running(&state) {
+        return;
+    }
+    let pool_root = cache_dir().join("pool");
+    let lane_dir = state.join("lane");
+    let now = epoch() as i64;
+    let decision = evaluate_auto_prune_decision(
+        &cfg,
+        &pool_root,
+        &state,
+        Path::new("/proc"),
+        &lane_dir,
+        &RealSpaceProbe,
+        &crate::pool::is_slot_held,
+        now,
+        auto_prune_debounce_secs(),
+    );
+    if matches!(decision, AutoPruneDecision::Run(_)) {
+        spawn_prune_worker();
+    }
+}
+
+/// Synchronous single-instance auto-prune for Stop hook (`hook check`), so Stop can immediately
+/// report freed bytes or the largest remaining target if still over high watermark.
+pub fn try_auto_prune_for_stop(
+    state_root: &Path,
+    cache_root: &Path,
+    now_epoch: i64,
+) -> Option<AutoPruneOutcome> {
+    let Ok(cfg) = load_user_config_strict() else {
+        return None;
+    };
+    if !should_auto_trigger(&cfg) {
+        return None;
+    }
+    let pool_root = cache_root.join("pool");
+    let lane_dir = state_root.join("lane");
+    let runs = collect_all_run_dirs_readonly(state_root);
+    run_auto_prune_with(
+        &cfg,
+        &pool_root,
+        state_root,
+        Path::new("/proc"),
+        &lane_dir,
+        &runs,
+        &RealSpaceProbe,
+        &crate::pool::is_slot_held,
+        now_epoch,
+        auto_prune_debounce_secs(),
+    )
+    .ok()
+}
+
+/// `delegate _disk-prune-worker` — single-instance short-lived background disk prune worker.
+pub fn worker_command(_args: &[String]) -> Res<i32> {
+    let Ok(cfg) = load_user_config_strict() else {
+        return Ok(0);
+    };
+    if !should_auto_trigger(&cfg) {
+        return Ok(0);
+    }
+    let state = state_dir();
+    let cache = cache_dir();
+    let pool_root = cache.join("pool");
+    let lane_dir = state.join("lane");
+    let runs = collect_all_run_dirs_readonly(&state);
+    let now = epoch() as i64;
+    let _ = run_auto_prune_with(
+        &cfg,
+        &pool_root,
+        &state,
+        Path::new("/proc"),
+        &lane_dir,
+        &runs,
+        &RealSpaceProbe,
+        &crate::pool::is_slot_held,
+        now,
+        auto_prune_debounce_secs(),
+    );
+    Ok(0)
 }
 
 fn collect_all_run_dirs_readonly(state_root: &Path) -> Vec<PathBuf> {
@@ -3247,6 +3941,13 @@ pub fn command(args: &[String]) -> Res<i32> {
                         .map(|(id, _, r)| format!("{id}[{}]", r.kind_str()))
                         .collect();
                     println!("跳过在用构建根（{}）：{}", list.len(), list.join("、"));
+                }
+                if report.primary_level >= DiskLevel::High
+                    || report.overflow_level.is_some_and(|l| l >= DiskLevel::High)
+                {
+                    if let Some(ref largest) = report.largest_target {
+                        println!("清理后仍超水位：最大占用是 {}", largest.display_label());
+                    }
                 }
                 for m in &report.migrations {
                     println!(
@@ -3399,7 +4100,16 @@ mod tests {
         write_sized(&deps.join("my_app-2222222222222222"), 32768, 100, true);
 
         // First run as non-released slot: keeps newest exec, drops old exec + old own rlib + old unlocked session.
-        let stats = zero_cost_cleanup(&target, Some(&slot), false, "slot:demo-1", false);
+        let now_ep = epoch() as i64;
+        let stats = zero_cost_cleanup(
+            &target,
+            Some(&slot),
+            false,
+            "slot:demo-1",
+            false,
+            DEFAULT_IDLE_INCREMENTAL_HOURS,
+            now_ep,
+        );
         assert!(stats.session_bytes >= 16384);
         assert!(stats.stale_hash_bytes >= 65536);
         assert_eq!(stats.released_exec_bytes, 0);
@@ -3415,7 +4125,15 @@ mod tests {
         assert!(deps.join("my_app-2222222222222222").exists());
 
         // Now run as released slot: drops remaining test exec too while keeping rlib warm.
-        let rel_stats = zero_cost_cleanup(&target, Some(&slot), true, "slot:demo-1", false);
+        let rel_stats = zero_cost_cleanup(
+            &target,
+            Some(&slot),
+            true,
+            "slot:demo-1",
+            false,
+            DEFAULT_IDLE_INCREMENTAL_HOURS,
+            now_ep,
+        );
         assert!(rel_stats.released_exec_bytes >= 32768);
         assert!(!deps.join("my_app-2222222222222222").exists());
         assert!(deps.join("libmy_app-2222222222222222.rlib").exists());
@@ -3948,5 +4666,561 @@ mod tests {
         assert!(r_stale.is_dir());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn idle_incremental_crate_dir_eviction_and_config_validation() {
+        // Config validation for idleIncrementalHours: default 24, 0 allowed, negative/string rejected.
+        let def = load_config_from(Some(&json!({}))).unwrap();
+        assert_eq!(def.idle_incremental_hours, 24);
+        let custom = load_config_from(Some(&json!({"idleIncrementalHours": 12}))).unwrap();
+        assert_eq!(custom.idle_incremental_hours, 12);
+        let off = load_config_from(Some(&json!({"idleIncrementalHours": 0}))).unwrap();
+        assert_eq!(off.idle_incremental_hours, 0);
+        assert!(load_config_from(Some(&json!({"idleIncrementalHours": -1}))).is_err());
+        assert!(load_config_from(Some(&json!({"idleIncrementalHours": "24"}))).is_err());
+
+        let base = temp_dir("delegate-disk-idle-inc");
+        let pool = base.join("pool");
+        let extra = base.join("main-repo/target");
+        let state = base.join("state");
+        let lane_dir = state.join("lane");
+        fs::create_dir_all(&pool).unwrap();
+        fs::create_dir_all(&lane_dir).unwrap();
+
+        // Pool slot with 1 idle crate config dir (single session >24h) and 1 fresh crate config dir.
+        let slot = pool.join("demo-1");
+        let slot_target = slot.join("target");
+        let slot_idle = slot_target.join("debug/incremental/old_cfg-111");
+        write_sized(&slot_idle.join("s-a1-x1-svh/dep-graph.bin"), 32768, 26 * 3600, false);
+        let slot_fresh = slot_target.join("debug/incremental/fresh_cfg-222");
+        write_sized(&slot_fresh.join("s-b1-y1-svh/dep-graph.bin"), 32768, 30 * 3600, false);
+        write_sized(&slot_fresh.join("s-b2-y2-svh/dep-graph.bin"), 32768, 2 * 3600, false);
+
+        // Extra target (main repo) with:
+        // - entire idle crate config dir (>24h, single session) -> MUST be deleted by L0
+        // - fresh crate config dir (<24h, single session) -> MUST be kept
+        // - old crate config dir with `-working` session -> MUST be kept
+        // - old crate config dir with flocked `.lock` -> MUST be kept
+        let extra_idle = extra.join("debug/incremental/main_old-aaa");
+        write_sized(&extra_idle.join("s-c1-z1-svh/dep-graph.bin"), 65536, 30 * 3600, false);
+        let extra_fresh = extra.join("debug/incremental/main_new-bbb");
+        write_sized(&extra_fresh.join("s-d1-w1-svh/dep-graph.bin"), 65536, 3600, false);
+        let extra_working = extra.join("debug/incremental/main_work-ccc");
+        write_sized(&extra_working.join("s-e1-v1-working/query-cache.bin"), 32768, 30 * 3600, false);
+        let extra_locked = extra.join("debug/incremental/main_lock-ddd");
+        write_sized(&extra_locked.join("s-f1-u1-svh/dep-graph.bin"), 32768, 30 * 3600, false);
+        let inc_lock = locked_file(&extra_locked.join("s-f1-u1.lock"), "").unwrap();
+
+        // Low-watermark probe: proves idle incremental dir eviction happens at L0 without LRU.
+        let low_probe = SimProbe {
+            primary: DiskSpace::from_total_avail(10 * GIB, 8 * GIB), // 20% used
+            overflow: DiskSpace::from_total_avail(10 * GIB, 8 * GIB),
+        };
+        let now_ep = epoch() as i64;
+
+        // First with idleIncrementalHours = 0: whole idle dirs must remain untouched.
+        let cfg_off = DiskConfig {
+            extra_targets: vec![extra.clone()],
+            min_free_gib: 0,
+            idle_incremental_hours: 0,
+            ..Default::default()
+        };
+        let rep_off = prune_with(
+            &cfg_off,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &low_probe,
+            &|_| false,
+            true,
+            now_ep,
+        )
+        .unwrap();
+        assert_eq!(rep_off.l0_idle_incremental_bytes, 0);
+        assert!(slot_idle.exists());
+        assert!(extra_idle.exists());
+
+        // Now with default idleIncrementalHours = 24: idle whole dirs removed in both slot & extraTargets.
+        let cfg = DiskConfig {
+            extra_targets: vec![extra.clone()],
+            min_free_gib: 0,
+            idle_incremental_hours: 24,
+            ..Default::default()
+        };
+        let rep = prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &low_probe,
+            &|_| false,
+            false,
+            now_ep,
+        )
+        .unwrap();
+        assert_eq!(rep.lru_bytes, 0, "must be L0 only at low watermark");
+        assert!(rep.l0_idle_incremental_bytes >= 98304);
+        assert!(rep.entries.iter().any(|e| e.phase == "l0_idle_incremental" && e.path == slot_idle));
+        assert!(rep.entries.iter().any(|e| e.phase == "l0_idle_incremental" && e.path == extra_idle));
+
+        assert!(!slot_idle.exists(), "idle crate config dir in pool slot must be deleted");
+        assert!(!extra_idle.exists(), "idle crate config dir in extraTargets must be deleted");
+        assert!(slot_fresh.exists(), "fresh crate config dir in slot must be kept");
+        assert!(!slot_fresh.join("s-b1-y1-svh").exists(), "superseded session inside fresh dir still pruned");
+        assert!(slot_fresh.join("s-b2-y2-svh").exists(), "newest fresh session must survive");
+        assert!(extra_fresh.exists(), "fresh crate config dir in extraTargets must survive");
+        assert!(extra_working.exists(), "-working dir must survive");
+        assert!(extra_locked.exists(), "locked incremental dir must survive");
+
+        drop(inc_lock);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn busy_root_skipped_then_retried_immediately_after_lock_release() {
+        let base = temp_dir("delegate-disk-busy-retry");
+        let pool = base.join("pool");
+        let extra = base.join("main-repo/target");
+        let state = base.join("state");
+        let lane_dir = state.join("lane");
+        fs::create_dir_all(&pool).unwrap();
+        fs::create_dir_all(&lane_dir).unwrap();
+
+        // Pool slot with a small superseded session.
+        let slot = pool.join("demo-1");
+        let slot_inc = slot.join("target/debug/incremental/slot_crate-111");
+        write_sized(&slot_inc.join("s-a1-x1-svh/query-cache.bin"), 16384, 300, false);
+        write_sized(&slot_inc.join("s-a2-x2-svh/query-cache.bin"), 16384, 60, false);
+
+        // Main repo extra target: large idle incremental dir (>24h), currently LOCKED by Cargo.
+        let extra_idle = extra.join("debug/incremental/main_old-222");
+        write_sized(&extra_idle.join("s-c1-z1-svh/dep-graph.bin"), 256 * 1024, 30 * 3600, false);
+        let cargo_lock = locked_file(&extra.join("debug/.cargo-build-lock"), "").unwrap();
+
+        let cfg = DiskConfig {
+            extra_targets: vec![extra.clone()],
+            high_pct: 85,
+            target_pct: 70,
+            min_free_gib: 0,
+            idle_incremental_hours: 24,
+            configured: true,
+            ..Default::default()
+        };
+        let high_probe = SimProbe {
+            primary: DiskSpace::from_total_avail(10 * GIB, GIB), // 90% used
+            overflow: DiskSpace::from_total_avail(10 * GIB, 8 * GIB),
+        };
+        let low_probe = SimProbe {
+            primary: DiskSpace::from_total_avail(10 * GIB, 8 * GIB), // 20% used
+            overflow: DiskSpace::from_total_avail(10 * GIB, 8 * GIB),
+        };
+        let t0 = epoch() as i64;
+
+        // 1. High watermark triggers auto-prune; pool slot cleaned, busy extra target skipped & recorded.
+        let out1 = run_auto_prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &high_probe,
+            &|_| false,
+            t0,
+            300,
+        )
+        .unwrap();
+        let rep1 = match out1 {
+            AutoPruneOutcome::Pruned { reason, report } => {
+                assert_eq!(reason, AutoPruneReason::HighWatermark);
+                report
+            }
+            other => panic!("expected Pruned, got {other:?}"),
+        };
+        assert!(!slot_inc.join("s-a1-x1-svh").exists());
+        assert!(extra_idle.exists(), "busy extra target must be skipped while locked");
+        assert_eq!(rep1.busy_targets.len(), 1);
+        let largest = rep1.largest_target.as_ref().expect("largestTarget recorded");
+        assert_eq!(largest.path, extra);
+        assert!(largest.busy);
+
+        // 2. While lock is STILL held within debounce window, auto-prune must debounce (no spin).
+        let out2 = run_auto_prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &high_probe,
+            &|_| false,
+            t0 + 10,
+            300,
+        )
+        .unwrap();
+        assert!(matches!(out2, AutoPruneOutcome::Debounced { .. }), "got {out2:?}");
+
+        // 3. Cargo releases the lock -> catch-up prune runs IMMEDIATELY (bypassing debounce & watermark)!
+        drop(cargo_lock);
+        let out3 = run_auto_prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &low_probe,
+            &|_| false,
+            t0 + 15,
+            300,
+        )
+        .unwrap();
+        let rep3 = match out3 {
+            AutoPruneOutcome::Pruned { reason, report } => {
+                assert_eq!(reason, AutoPruneReason::BusyTargetReleased);
+                report
+            }
+            other => panic!("expected catch-up Pruned, got {other:?}"),
+        };
+        assert!(rep3.busy_targets.is_empty());
+        assert!(rep3.l0_idle_incremental_bytes >= 256 * 1024);
+        assert!(!extra_idle.exists(), "released busy target must be pruned on catch-up");
+
+        // 4. Subsequent trigger does not loop (busyTargets is now empty).
+        let out4 = run_auto_prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &low_probe,
+            &|_| false,
+            t0 + 20,
+            300,
+        )
+        .unwrap();
+        assert!(matches!(out4, AutoPruneOutcome::NotNeeded), "got {out4:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_prune_debounce_and_single_instance_lock() {
+        let base = temp_dir("delegate-disk-debounce");
+        let pool = base.join("pool");
+        let state = base.join("state");
+        let lane_dir = state.join("lane");
+        fs::create_dir_all(&pool).unwrap();
+        fs::create_dir_all(&lane_dir).unwrap();
+
+        let cfg = DiskConfig {
+            high_pct: 85,
+            target_pct: 70,
+            min_free_gib: 0,
+            configured: true,
+            ..Default::default()
+        };
+        let low_probe = SimProbe {
+            primary: DiskSpace::from_total_avail(10 * GIB, 8 * GIB),
+            overflow: DiskSpace::from_total_avail(10 * GIB, 8 * GIB),
+        };
+        let high_probe = SimProbe {
+            primary: DiskSpace::from_total_avail(10 * GIB, GIB), // 90%
+            overflow: DiskSpace::from_total_avail(10 * GIB, 8 * GIB),
+        };
+        let t0 = 1_795_000_000i64;
+
+        // Low watermark -> NotNeeded.
+        let r0 = run_auto_prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &low_probe,
+            &|_| false,
+            t0,
+            300,
+        )
+        .unwrap();
+        assert!(matches!(r0, AutoPruneOutcome::NotNeeded));
+
+        // High watermark at t0 -> Pruned.
+        let r1 = run_auto_prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &high_probe,
+            &|_| false,
+            t0,
+            300,
+        )
+        .unwrap();
+        assert!(matches!(
+            r1,
+            AutoPruneOutcome::Pruned {
+                reason: AutoPruneReason::HighWatermark,
+                ..
+            }
+        ));
+
+        // Within debounce window (t0 + 120 < t0 + 300) -> Debounced.
+        let r2 = run_auto_prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &high_probe,
+            &|_| false,
+            t0 + 120,
+            300,
+        )
+        .unwrap();
+        assert!(matches!(r2, AutoPruneOutcome::Debounced { last_epoch } if last_epoch == t0));
+
+        // After debounce window (t0 + 300) -> Pruned again.
+        let r3 = run_auto_prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &high_probe,
+            &|_| false,
+            t0 + 300,
+            300,
+        )
+        .unwrap();
+        assert!(matches!(
+            r3,
+            AutoPruneOutcome::Pruned {
+                reason: AutoPruneReason::HighWatermark,
+                ..
+            }
+        ));
+
+        // Single-instance lock held -> returns AlreadyRunning immediately.
+        let held = locked_file(&prune_lock_path(&state), "").unwrap();
+        assert!(is_prune_running(&state));
+        let r4 = run_auto_prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &high_probe,
+            &|_| false,
+            t0 + 900,
+            300,
+        )
+        .unwrap();
+        assert!(matches!(r4, AutoPruneOutcome::AlreadyRunning));
+
+        drop(held);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn symlink_extra_target_is_pruned_and_measured_in_largest_target() {
+        let base = temp_dir("delegate-disk-symlink-extra");
+        let pool = base.join("pool");
+        let state = base.join("state");
+        let lane_dir = state.join("lane");
+        let real_target = base.join("other-disk/repo-target");
+        let repo_dir = base.join("repo");
+        let symlink_target = repo_dir.join("target");
+        fs::create_dir_all(&pool).unwrap();
+        fs::create_dir_all(&lane_dir).unwrap();
+        fs::create_dir_all(&real_target).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        std::os::unix::fs::symlink(&real_target, &symlink_target).unwrap();
+
+        // Populate real target behind the symlink with both an idle incremental dir (>24h)
+        // and a warm non-evictable top-level binary so bytes remain after L0/LRU.
+        let idle_inc = real_target.join("debug/incremental/old_cfg-111");
+        write_sized(&idle_inc.join("s-a1-x1-svh/dep-graph.bin"), 65536, 30 * 3600, false);
+        let warm_bin = real_target.join("debug/app-bin");
+        write_sized(&warm_bin, 256 * 1024, 60, false);
+
+        let cfg = DiskConfig {
+            extra_targets: vec![symlink_target.clone()],
+            high_pct: 85,
+            target_pct: 70,
+            min_free_gib: 0,
+            idle_incremental_hours: 24,
+            ..Default::default()
+        };
+        let high_probe = SimProbe {
+            primary: DiskSpace::from_total_avail(10 * GIB, GIB), // 90% used
+            overflow: DiskSpace::from_total_avail(10 * GIB, 8 * GIB),
+        };
+        let now_ep = epoch() as i64;
+
+        let report = prune_with(
+            &cfg,
+            &pool,
+            &state,
+            Path::new("/nonexistent"),
+            &lane_dir,
+            &[],
+            &high_probe,
+            &|_| false,
+            false,
+            now_ep,
+        )
+        .unwrap();
+
+        assert!(
+            !idle_inc.exists(),
+            "prune must follow symlinked extra target to remove idle incremental dir"
+        );
+        assert!(warm_bin.exists());
+        let largest = report
+            .largest_target
+            .as_ref()
+            .expect("symlinked extra target must appear in largest_target");
+        assert_eq!(largest.path, symlink_target, "display path keeps registered symlink path");
+        assert_eq!(largest.id, format!("extra:{}", symlink_target.display()));
+        assert!(
+            largest.bytes >= 256 * 1024,
+            "largest_target must measure dereferenced dir bytes, got {}",
+            largest.bytes
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stop_reminder_reports_auto_prune_freed_and_largest_target_when_still_high() {
+        let mk_summary = |level: DiskLevel, used_pct_num: u64, largest: Option<TargetUsage>| {
+            let total = 100 * GIB;
+            let avail = total.saturating_sub(used_pct_num * GIB);
+            DiskHealthSummary {
+                configured: true,
+                primary: Some(VolumeHealth {
+                    root: PathBuf::from("/data/pool"),
+                    space: DiskSpace::from_total_avail(total, avail),
+                    level,
+                    high_pct: 85,
+                    target_pct: 70,
+                    min_free_bytes: 50 * GIB,
+                }),
+                overflow: None,
+                total_slots: 1,
+                overflow_slots: Vec::new(),
+                stale_runs: Vec::new(),
+                last_prune_at: Some("2026-11-29T13:20:00Z".to_string()),
+                last_prune_epoch: Some(1_795_000_000),
+                last_prune_recent: true,
+                last_prune_freed_bytes: Some(18 * GIB),
+                last_prune_busy_targets: Vec::new(),
+                largest_target: largest,
+                config_error: None,
+            }
+        };
+        let mk_report = |freed: u64, level: DiskLevel| PruneReport {
+            generated_at: "2026-11-29T13:20:00Z".to_string(),
+            generated_epoch: 1_795_000_000,
+            dry_run: false,
+            primary_root: PathBuf::from("/data/pool"),
+            primary_before: None,
+            primary_after: None,
+            primary_level: level,
+            overflow_root: None,
+            overflow_before: None,
+            overflow_after: None,
+            overflow_level: None,
+            overflow_slots: Vec::new(),
+            busy_targets: Vec::new(),
+            largest_target: None,
+            l0_bytes: freed,
+            l0_idle_incremental_bytes: 0,
+            l0_items: usize::from(freed > 0),
+            lru_bytes: 0,
+            lru_items: 0,
+            overflow_lru_bytes: 0,
+            overflow_lru_items: 0,
+            entries: Vec::new(),
+            migrations: Vec::new(),
+            stale_runs: Vec::new(),
+            diagnostic_path: None,
+        };
+
+        // A: Auto-pruned and dropped below high watermark -> says "已自动清理，释放 ...".
+        let ok_summary = mk_summary(DiskLevel::Ok, 70, None);
+        let outcome_ok = AutoPruneOutcome::Pruned {
+            reason: AutoPruneReason::HighWatermark,
+            report: Box::new(mk_report(18 * GIB, DiskLevel::Ok)),
+        };
+        let msg_a = ok_summary
+            .format_stop_reminder_with_prune(Some(&outcome_ok))
+            .unwrap();
+        assert!(msg_a.contains("已自动清理，释放 18.0 GiB"), "msg_a={msg_a}");
+        assert!(!msg_a.contains("清理后仍超水位"), "msg_a={msg_a}");
+
+        // B: Auto-pruned (freed > 0) but STILL high -> says both freed and largest target.
+        let largest = TargetUsage {
+            id: "extra:/data/repo/target".to_string(),
+            path: PathBuf::from("/data/repo/target"),
+            bytes: 97 * GIB,
+            busy: true,
+            busy_reason: Some("cargo_flock".to_string()),
+        };
+        let high_summary = mk_summary(DiskLevel::High, 87, Some(largest.clone()));
+        let outcome_still = AutoPruneOutcome::Pruned {
+            reason: AutoPruneReason::HighWatermark,
+            report: Box::new(mk_report(18 * GIB, DiskLevel::High)),
+        };
+        let msg_b = high_summary
+            .format_stop_reminder_with_prune(Some(&outcome_still))
+            .unwrap();
+        assert!(msg_b.contains("已自动清理，释放 18.0 GiB"), "msg_b={msg_b}");
+        assert!(
+            msg_b.contains("清理后仍超水位：最大占用是 /data/repo/target（97.0 GiB，在用跳过）"),
+            "msg_b={msg_b}"
+        );
+
+        // C: Auto-pruned freed 0 B and STILL high -> omits freed, reports largest target.
+        let outcome_zero = AutoPruneOutcome::Pruned {
+            reason: AutoPruneReason::HighWatermark,
+            report: Box::new(mk_report(0, DiskLevel::High)),
+        };
+        let msg_c = high_summary
+            .format_stop_reminder_with_prune(Some(&outcome_zero))
+            .unwrap();
+        assert!(!msg_c.contains("已自动清理，释放"), "msg_c={msg_c}");
+        assert!(
+            msg_c.contains("清理后仍超水位：最大占用是 /data/repo/target"),
+            "msg_c={msg_c}"
+        );
+
+        // D: Debounced (already pruned recently by worker) and STILL high -> reports both.
+        let msg_d = high_summary
+            .format_stop_reminder_with_prune(Some(&AutoPruneOutcome::Debounced {
+                last_epoch: 1_795_000_000,
+            }))
+            .unwrap();
+        assert!(msg_d.contains("已自动清理，释放 18.0 GiB"), "msg_d={msg_d}");
+        assert!(msg_d.contains("清理后仍超水位：最大占用是 /data/repo/target"), "msg_d={msg_d}");
+
+        // E: AlreadyRunning -> says background auto-prune in progress.
+        let msg_e = high_summary
+            .format_stop_reminder_with_prune(Some(&AutoPruneOutcome::AlreadyRunning))
+            .unwrap();
+        assert!(msg_e.contains("正在后台自动清理中"), "msg_e={msg_e}");
     }
 }

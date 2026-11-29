@@ -4774,9 +4774,19 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
     let cache = cache_dir();
     let now = epoch() as i64;
     let out = evaluate_core(&state, &cache, &payload, &cwd, now, EvalMode::Check);
-    let disk_health = crate::disk::inspect_readonly(&state, &cache, now);
+    let auto_prune = if out.allow_cross_session {
+        crate::disk::try_auto_prune_for_stop(&state, &cache, now)
+    } else {
+        None
+    };
+    let mut disk_health = crate::disk::inspect_readonly(&state, &cache, now);
+    if let Some(crate::disk::AutoPruneOutcome::Pruned { ref report, .. }) = auto_prune {
+        if crate::disk::has_fake_space_override() {
+            disk_health.apply_prune_report_space(report);
+        }
+    }
     let disk_note = if out.allow_cross_session {
-        disk_health.format_stop_reminder()
+        disk_health.format_stop_reminder_with_prune(auto_prune.as_ref())
     } else {
         None
     };
