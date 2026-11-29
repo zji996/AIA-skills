@@ -1423,7 +1423,14 @@ pub(crate) fn try_agy_exhaustion_handoff(
     let now_ep = epoch() as i64;
     let _ = crate::agy_accounts::mark_slot_quota_exhausted_passive(&from_acct, &model, now_ep);
 
-    let Some(to_acct) = crate::agy_accounts::select_handoff_target(&from_acct, &model, Some(run), false) else {
+    let thinking = s(meta, "thinking").to_string();
+    let Some(to_acct) = crate::agy_accounts::select_handoff_target(
+        &from_acct,
+        &model,
+        &thinking,
+        Some(run),
+        false,
+    ) else {
         return (verdict, answer, attempts);
     };
 
@@ -1587,7 +1594,7 @@ pub(crate) fn try_agy_model_missing_fresh_retry(
     }
     let fork = s(meta, "fork").to_string();
     let from_acct = s(meta, "agyAccount").to_string();
-    if fork.is_empty() || from_acct.is_empty() {
+    if from_acct.is_empty() {
         return (verdict, answer, attempts);
     }
     let Some(unrec) = crate::agy_accounts::attempt_unrecognized_model_error(run, attempts) else {
@@ -1595,13 +1602,7 @@ pub(crate) fn try_agy_model_missing_fresh_retry(
     };
     let thinking = s(meta, "thinking").to_string();
     let eff_model = crate::agy_accounts::effective_agy_model_id(&model, &thinking);
-    let now_ep = epoch() as i64;
-    let _ = crate::agy_accounts::record_account_model_catalog(
-        &from_acct,
-        &eff_model,
-        &unrec.available_models,
-        now_ep,
-    );
+    let _ = crate::agy_accounts::invalidate_and_refresh_slot_model_catalog(&from_acct, &eff_model);
 
     let Some(to_acct) = crate::agy_accounts::select_account_for_missing_model(
         &from_acct,
@@ -1615,11 +1616,16 @@ pub(crate) fn try_agy_model_missing_fresh_retry(
         return (verdict, answer, attempts);
     }
 
-    let prompt_file = run.join("fresh-reply-prompt.md");
-    let body = build_model_missing_fresh_prompt(run, meta);
-    if write(&prompt_file, body).is_err() {
-        return (verdict, answer, attempts);
-    }
+    let prompt_file = if !fork.is_empty() {
+        let p = run.join("fresh-reply-prompt.md");
+        let body = build_model_missing_fresh_prompt(run, meta);
+        if write(&p, body).is_err() {
+            return (verdict, answer, attempts);
+        }
+        Some(p)
+    } else {
+        None
+    };
 
     let reason = if eff_model.is_empty() {
         format!("原账号 {from_acct} 不含所选模型，已换到 {to_acct} 开新会话")
@@ -1679,7 +1685,9 @@ pub(crate) fn try_agy_model_missing_fresh_retry(
 
     let mut next_meta = meta.clone();
     next_meta["fork"] = Value::Null;
-    next_meta["agentPromptFile"] = json!(prompt_file);
+    if let Some(ref pf) = prompt_file {
+        next_meta["agentPromptFile"] = json!(pf);
+    }
     next_meta["freshAgySession"] = json!(true);
     next_meta["preferredAgyAccount"] = json!(&to_acct);
     next_meta["agyModelFallback"] = fallback_record;
@@ -1692,18 +1700,13 @@ pub(crate) fn try_agy_model_missing_fresh_retry(
         .unwrap_or(0);
     let (v, a, att) = attempts_from(&next_meta, run, attempts + 1, holder.clone(), grace.clone());
     sync_agy_account_fields(run, meta);
-    if v == "failed" {
-        if let Some(unrec2) =
-            crate::agy_accounts::attempt_unrecognized_model_error_since(run, att, stderr_offset)
-        {
-            let _ = crate::agy_accounts::record_account_model_catalog(
-                &to_acct,
-                &eff_model,
-                &unrec2.available_models,
-                epoch() as i64,
-            );
-            return (v, a, att);
-        }
+    if v == "failed"
+        && crate::agy_accounts::attempt_unrecognized_model_error_since(run, att, stderr_offset)
+            .is_some()
+    {
+        let _ =
+            crate::agy_accounts::invalidate_and_refresh_slot_model_catalog(&to_acct, &eff_model);
+        return (v, a, att);
     }
     let resumed = resume_transient(&next_meta, run, (v, a, att), holder.clone(), grace.clone());
     let (v, a, att) = resume_stalled(

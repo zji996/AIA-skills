@@ -59,6 +59,8 @@ argv = sys.argv[1:]
 if '--version' in argv:
     print('1.5.15')
     sys.exit(0)
+if argv == ['models']:
+    sys.exit(0)
 
 model = ''
 conv_in = ''

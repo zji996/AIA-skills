@@ -238,7 +238,7 @@ pub fn complete_words(raw_words: &[String], accounts_root: &Path) -> Vec<String>
                         "list" | "ls" | "status" => {
                             if cur.starts_with('-') {
                                 filter_prefix(
-                                    ["--quota", "--quota-if-stale", "--agy-bin", "--json"]
+                                    ["--quota", "--quota-if-stale", "--models", "--agy-bin", "--json"]
                                         .iter()
                                         .map(|s| (*s).to_string()),
                                     cur,
@@ -250,7 +250,7 @@ pub fn complete_words(raw_words: &[String], accounts_root: &Path) -> Vec<String>
                         "pick" => {
                             if cur.starts_with('-') {
                                 filter_prefix(
-                                    ["--model", "--json"].iter().map(|s| (*s).to_string()),
+                                    ["--model", "--thinking", "--json"].iter().map(|s| (*s).to_string()),
                                     cur,
                                 )
                             } else {

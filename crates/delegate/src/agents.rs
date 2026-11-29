@@ -2029,6 +2029,7 @@ pub fn run_agent_cancellable(
         let prep = crate::agy_accounts::AgyCredOverlay::prepare_for_session_with_opts(
             pinned_id.as_deref(),
             s(meta, "model"),
+            s(meta, "thinking"),
             true,
             preferred_acct,
             Some(run),

@@ -4591,9 +4591,11 @@ pub fn run_accept_and_review(
                         &rev_model,
                         epoch() as i64,
                     );
+                    let rev_thinking = s(&active_review_cfg, "thinking").to_string();
                     if let Some(to_acct) = crate::agy_accounts::select_handoff_target(
                         &from_acct,
                         &rev_model,
+                        &rev_thinking,
                         None,
                         true,
                     ) {

@@ -3605,6 +3605,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
     if command == "_merge-worker" {
         return premerge::worker_command(rest);
     }
+    if command == "_agy-models-refresh" {
+        return agy_accounts::refresh_models_worker_command(rest);
+    }
     if command == "snapshot" {
         return index::snapshot_command(rest);
     }

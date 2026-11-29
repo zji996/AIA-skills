@@ -63,8 +63,13 @@ fn parse_agy_version_output(raw: &str) -> Option<String> {
 /// Only intended for colleague launch paths (never called on read-only snapshot/pulse/TUI paths).
 pub fn cached_version() -> Option<String> {
     let bin = crate::agy_accounts::resolve_agy_bin(None).ok()?;
+    cached_version_for_bin(&bin)
+}
+
+/// Resolve and cache `agy --version` for an explicit `agy` binary path.
+pub fn cached_version_for_bin(bin: &Path) -> Option<String> {
     let cache_file = cache_dir().join(VERSION_CACHE_FILE);
-    cached_version_with(&bin, &cache_file)
+    cached_version_with(bin, &cache_file)
 }
 
 pub(crate) fn cached_version_with(bin: &Path, cache_file: &Path) -> Option<String> {

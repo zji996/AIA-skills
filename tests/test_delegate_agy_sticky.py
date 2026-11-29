@@ -25,6 +25,8 @@ class DelegateAgyStickyTests(unittest.TestCase):
         self.env["XDG_CONFIG_HOME"] = str(self.fake_home / ".config")
         self.env.pop("DELEGATE_AGY_BIN", None)
         self.calls_log = self.work / "agy-calls.jsonl"
+        self.models_log = self.work / "agy-models-calls.jsonl"
+        self.models_cfg = self.work / "agy-models-cfg.json"
 
     def write_user_config(self, doc: dict) -> None:
         cfg_dir = Path(self.env["XDG_CONFIG_HOME"]) / "delegate"
@@ -71,10 +73,9 @@ class DelegateAgyStickyTests(unittest.TestCase):
         bin_dir.mkdir(exist_ok=True)
         agy = bin_dir / "agy"
         counter_file = self.work / "agy-counter.txt"
-        if counter_file.exists():
-            counter_file.unlink()
-        if self.calls_log.exists():
-            self.calls_log.unlink()
+        for p in (counter_file, self.calls_log, self.models_log):
+            if p.exists():
+                p.unlink()
         agy.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, subprocess, sys\n"
@@ -82,6 +83,37 @@ class DelegateAgyStickyTests(unittest.TestCase):
             "argv = sys.argv[1:]\n"
             "if '--version' in argv or '--help' in argv:\n"
             "    print('1.6.0')\n"
+            "    sys.exit(0)\n"
+            "if argv == ['models']:\n"
+            "    h = Path(os.environ['HOME'])\n"
+            "    email = ''\n"
+            "    for rel in ('.gemini/antigravity-cli/antigravity-oauth-token', '.gemini/google_accounts.json'):\n"
+            "        p = h / rel\n"
+            "        if p.is_file():\n"
+            "            try:\n"
+            "                d = json.loads(p.read_text(encoding='utf-8'))\n"
+            "                email = d.get('id_token_email') or d.get('active') or email\n"
+            "            except Exception:\n"
+            "                pass\n"
+            f"    with open({str(self.models_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "        f.write(json.dumps({'email': email, 'home': str(h)}) + '\\n')\n"
+            f"    cfg_p = Path({str(self.models_cfg)!r})\n"
+            "    rows = [\n"
+            "        'gemini-4-neon-high\\tGemini 4 Neon (High)',\n"
+            "        'gemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)',\n"
+            "        'gemini-3.8-flash-high\\tGemini 3.8 Flash (High)',\n"
+            "        'claude-sonnet-5-5-high\\tClaude Sonnet 5.5 (High)',\n"
+            "        'gpt-oss-120b-medium\\tGPT-OSS 120B (Medium)',\n"
+            "    ]\n"
+            "    if cfg_p.is_file():\n"
+            "        cfg = json.loads(cfg_p.read_text(encoding='utf-8'))\n"
+            "        entry = cfg.get(email, cfg.get('*', rows))\n"
+            "        if isinstance(entry, dict):\n"
+            "            sys.stderr.write(entry.get('error', 'models failed') + '\\n')\n"
+            "            sys.exit(int(entry.get('exit', 1)))\n"
+            "        rows = entry\n"
+            "    for r in rows:\n"
+            "        print(r)\n"
             "    sys.exit(0)\n"
             "if not os.environ.get('DELEGATE_RUN_DIR'):\n"
             "    sys.exit(0)\n"
@@ -625,26 +657,41 @@ class DelegateAgyStickyTests(unittest.TestCase):
         self.assertIn(expected_reason, sh.stdout)
 
     def test_sticky_reply_uncached_unrecognized_model_retries_fresh_once_and_caches(self):
-        """W287: without prior model catalog cache, sticky reply catches agy's startup
-        unrecognized-model error, caches the catalog, retries ONCE as fresh on current
+        """W287+W292: when a slot loses a model inside the catalog TTL window, sticky reply
+        catches agy's binary unrecognized-model error, invalidates that slot and re-queries
+        `agy models` to update the two-column catalog, retries ONCE as fresh on the current
         selected account without losing worktree changes, and never retries infinitely."""
         self._seed_three_accounts()
         repo = self.repo({"src/app.txt": "v0\n"})
+        ultra_rows = [
+            "gemini-4-neon-high\tGemini 4 Neon (High)",
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+            "gemini-3.8-flash-high\tGemini 3.8 Flash (High)",
+            "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+            "gpt-oss-120b-medium\tGPT-OSS 120B (Medium)",
+        ]
+        non_ultra_rows = [
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+            "gemini-3.8-flash-high\tGemini 3.8 Flash (High)",
+            "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+            "gpt-oss-120b-medium\tGPT-OSS 120B (Medium)",
+        ]
+        self.models_cfg.write_text(
+            json.dumps(
+                {
+                    "alpha@example.test": ultra_rows,
+                    "beta@example.test": ultra_rows,
+                    "gamma@example.test": ultra_rows,
+                }
+            ),
+            encoding="utf-8",
+        )
         self._install_scripted_agy(
             "acct = os.environ.get('DELEGATE_AGY_ACCOUNT', '')\n"
             "if call_idx >= 2 and acct == 'alpha':\n"
             "    sys.stderr.write(\n"
             "        'invalid model selection (--model \"gemini-4-neon-high\" --effort \"\"): '\n"
             "        'model gemini-4-neon-high is not recognized as a known model or custom model in settings\\n'\n"
-            "        'Available models:\\n'\n"
-            "        '  Gemini 4 Hydrogen (High)\\n'\n"
-            "        '  Gemini 4 Hydrogen (XHigh)\\n'\n"
-            "        '  Gemini 4 Hydrogen (Medium)\\n'\n"
-            "        '  Gemini 4 Hydrogen (Low)\\n'\n"
-            "        '  Gemini 3.8 Flash (High)\\n'\n"
-            "        '  Claude Sonnet 4.6 (Thinking)\\n'\n"
-            "        '  Claude Opus 4.6 (Thinking)\\n'\n"
-            "        '  GPT-OSS 120B (Medium)\\n'\n"
             "    )\n"
             "    sys.exit(1)\n"
             "p = Path('src/app.txt')\n"
@@ -666,7 +713,21 @@ class DelegateAgyStickyTests(unittest.TestCase):
         wt_path = Path(json.loads((dir1 / "meta.json").read_text(encoding="utf-8"))["worktree"]["path"])
         self.assertEqual(self.cli("agy", "account", "use", "beta").returncode, 0)
 
-        # Reply without any catalog cache: attempt 1 fails on alpha, attempt 2 succeeds fresh on beta.
+        # Simulate alpha losing Ultra inside the 8h TTL window: server `agy models` now omits Neon.
+        self.models_cfg.write_text(
+            json.dumps(
+                {
+                    "alpha@example.test": non_ultra_rows,
+                    "beta@example.test": ultra_rows,
+                    "gamma@example.test": ultra_rows,
+                }
+            ),
+            encoding="utf-8",
+        )
+        models_before = len(self.models_log.read_text(encoding="utf-8").splitlines()) if self.models_log.exists() else 0
+
+        # Reply with stale-in-TTL cache: attempt 1 fails on alpha, supervisor invalidates alpha
+        # and re-queries `agy models`, then attempt 2 succeeds fresh on beta.
         run2, dir2 = self._reply_and_wait(run1, "continue after ultra drop", "--minor")
         sum2 = json.loads((dir2 / "summary.json").read_text(encoding="utf-8"))
         self.assertEqual(sum2.get("state"), "delivered")
@@ -692,16 +753,33 @@ class DelegateAgyStickyTests(unittest.TestCase):
         self.assertEqual(sh.returncode, 0, sh.stderr)
         self.assertIn(expected_reason, sh.stdout)
 
-        # Catalog cache was written for alpha with normalized display names.
+        # `agy models` was re-queried for alpha and persisted both id & Display Name columns.
+        models_lines = [json.loads(l) for l in self.models_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertGreater(len(models_lines), models_before)
+        self.assertEqual(models_lines[-1]["email"], "alpha@example.test")
         quota_path = Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-quota.json"
         qdoc = json.loads(quota_path.read_text(encoding="utf-8"))
         alpha_q = qdoc["accounts"]["alpha"]
         self.assertIn("gemini-4-hydrogen-high", alpha_q.get("availableModels", []))
         self.assertIn("gemini-3-8-flash-high", alpha_q.get("availableModels", []))
         self.assertIn("gpt-oss-120b-medium", alpha_q.get("availableModels", []))
-        self.assertIn("gemini-4-neon-high", alpha_q.get("unsupportedModels", []))
+        self.assertNotIn("gemini-4-neon-high", alpha_q.get("availableModels", []))
+        cat_ids = [m["id"] for m in alpha_q.get("modelCatalog", [])]
+        cat_names = [m["name"] for m in alpha_q.get("modelCatalog", [])]
+        self.assertIn("gemini-4-hydrogen-high", cat_ids)
+        self.assertIn("Gemini 4 Hydrogen (High)", cat_names)
 
         # Verify no infinite retry when the fallback account ALSO rejects the model.
+        self.models_cfg.write_text(
+            json.dumps(
+                {
+                    "alpha@example.test": ultra_rows,
+                    "beta@example.test": ultra_rows,
+                    "gamma@example.test": ultra_rows,
+                }
+            ),
+            encoding="utf-8",
+        )
         self._install_scripted_agy(
             "acct = os.environ.get('DELEGATE_AGY_ACCOUNT', '')\n"
             "if call_idx == 1:\n"
@@ -710,14 +788,23 @@ class DelegateAgyStickyTests(unittest.TestCase):
             "    sys.stderr.write(\n"
             "        'invalid model selection (--model \"gemini-4-neon-high\" --effort \"\"): '\n"
             "        'model gemini-4-neon-high is not recognized as a known model or custom model in settings\\n'\n"
-            "        'Available models:\\n  Gemini 3.8 Flash (High)\\n  Gemini 4 Hydrogen (High)\\n'\n"
             "    )\n"
             "    sys.exit(1)\n"
         )
-        # Reset cache & start a fresh chain on alpha, then switch to auto.
         quota_path.unlink()
         self.assertEqual(self.cli("agy", "account", "use", "alpha").returncode, 0)
         run_cap1, _ = self._start_and_wait(repo, "cap test", "--no-scout", "--thinking", "high")
+        # Both accounts drop Neon on the server while cached catalogs are still fresh.
+        self.models_cfg.write_text(
+            json.dumps(
+                {
+                    "alpha@example.test": non_ultra_rows,
+                    "beta@example.test": non_ultra_rows,
+                    "gamma@example.test": non_ultra_rows,
+                }
+            ),
+            encoding="utf-8",
+        )
         self.assertEqual(self.cli("agy", "account", "use", "auto").returncode, 0)
         run_cap2, dir_cap2 = self._reply_and_wait(run_cap1, "should retry once then fail", "--minor")
         sum_cap2 = json.loads((dir_cap2 / "summary.json").read_text(encoding="utf-8"))
@@ -729,6 +816,16 @@ class DelegateAgyStickyTests(unittest.TestCase):
         self.assertNotEqual(cap_calls[2]["account"], "alpha")
 
         # Verify unrelated startup failures do NOT trigger model-missing account switch.
+        self.models_cfg.write_text(
+            json.dumps(
+                {
+                    "alpha@example.test": ultra_rows,
+                    "beta@example.test": ultra_rows,
+                    "gamma@example.test": ultra_rows,
+                }
+            ),
+            encoding="utf-8",
+        )
         self._install_scripted_agy(
             "if call_idx == 1:\n"
             "    emit_agy('initial ok', cid='conv-other-1')\n"

@@ -2354,6 +2354,13 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     if !prompt_protected.is_empty() {
         extra["promptProtectedPaths"] = json!(prompt_protected);
     }
+    if crate::agy::is_agy(o.model.as_deref().unwrap_or("")) {
+        crate::agy_accounts::preflight_agy_model_for_dispatch(
+            o.model.as_deref().unwrap_or(""),
+            o.thinking.as_deref().unwrap_or(""),
+            None,
+        )?;
+    }
     let mut scout_echo: Option<String> = None;
     if let Some(map_arg) = o.map.as_deref() {
         let resolved = resolve_reused_map(map_arg, &workdir, repo.as_deref())?;
@@ -2951,11 +2958,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         }
     }
     let mut sticky_model_missing: Option<(String, String, String)> = None;
-    if !o.fresh
-        && session.is_some()
-        && crate::agy::is_agy(o.model.as_deref().unwrap_or(""))
-        && crate::agy::colleague(s(&meta, "model")) == crate::agy::BIN
-    {
+    if crate::agy::is_agy(o.model.as_deref().unwrap_or("")) {
         let target_model = o.model.as_deref().unwrap_or("");
         let target_thinking = o.thinking.as_deref().unwrap_or("");
         let pinned = s(&meta, "agyAccount");
@@ -2964,7 +2967,16 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         } else {
             s(&summary, "agyAccount")
         };
-        if !inherited.is_empty()
+        let is_sticky_agy = !o.fresh
+            && session.is_some()
+            && crate::agy::colleague(s(&meta, "model")) == crate::agy::BIN
+            && !inherited.is_empty();
+        crate::agy_accounts::preflight_agy_model_for_dispatch(
+            target_model,
+            target_thinking,
+            is_sticky_agy.then_some(inherited),
+        )?;
+        if is_sticky_agy
             && crate::agy_accounts::account_known_missing_model(
                 inherited,
                 target_model,

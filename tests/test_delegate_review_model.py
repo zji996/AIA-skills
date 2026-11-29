@@ -90,6 +90,8 @@ class DelegateReviewModelTests(unittest.TestCase):
             "if '--version' in argv:\n"
             "    print('1.5.15')\n"
             "    sys.exit(0)\n"
+            "if argv == ['models']:\n"
+            "    sys.exit(0)\n"
             "model = ''\n"
             "effort = ''\n"
             "conv_in = ''\n"

@@ -23,7 +23,14 @@ class DelegateAppendTests(unittest.TestCase):
     def _install_fake_agy(self, script_body: str) -> Path:
         self.fake_pi([fixtures.answer("ok"), fixtures.SETTLED])
         fake_agy = self.bin / "agy"
-        fake_agy.write_text("#!/usr/bin/env python3\n" + script_body, encoding="utf-8")
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys as _sys\n"
+            "if _sys.argv[1:] == ['models']:\n"
+            "    _sys.exit(0)\n"
+            + script_body,
+            encoding="utf-8",
+        )
         fake_agy.chmod(0o755)
         self.env["DELEGATE_AGY_BIN"] = str(fake_agy)
         self.user_config(

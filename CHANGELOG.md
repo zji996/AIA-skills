@@ -4,6 +4,7 @@
 
 - `delegate`：新增 `delegate start --map <run-id|文件>`（`queue add` 同透传），把既有侦察/审查运行结果或本地地图文件按现有 scout-first 格式直接注入写手首轮提示词并跳过自起侦察（失败关闭：来源缺失、未结束、空结果或不可读时拒绝启动不留运行）；`meta.json` 记 `mapSource`/`mapBaseCommit`，开工对比 `mapBaseCommit..` 写手基线并在提及文件有变动时于地图下方追加漂移文件与提交摘要提示（无漂移不加）；`card`/`status`/`show` 显示「地图复用自 `<来源>`」与漂移文件数，`usage --by scout` 区分「复用地图 / 自带侦察 / 无侦察」汇总返工率与 token 成本。
 
+- `delegate`：按账号槽位通过干净 `TempHome`（只复制凭据与 `KEYRING_MARKERS`、零 symlink、直调 `resolve_agy_bin` 真实二进制、遵守 W291 令牌回写合并规则）运行 `agy models` 建立两列模型目录缓存（`id` + 显示名，8 小时保底 TTL 且无硬上限，版本变化整体失效、缓存缺失同步查、过期用旧目录先派并后台 `_agy-models-refresh` 单飞刷新、失败记诊断沿用旧目录）；派活前（新运行与续作）按目录排除缺模型槽位，全部槽位缺失时拒绝并列出各号目录；简化 W287 删掉报错正文列表解析，保留二元报错判定作兜底并立即失效重查 `agy models` 换号；`agy account status`/`list` 输出各号模型族与查询时间摘要。
 - `delegate`：修复两步派发侦察阶段执行 `delegate reply --now` 误停父运行并丢轮的问题——`--now` 停当前轮前先做只读可续跑预检（确认工作区与会话可续接；已归档、会话丢失或工作区未就绪时直接拒绝并给出原因与下一步，不改运行状态）；侦察阶段收到 `reply` 或 `reply --now` 时不打断探路，排入写手首轮提示词并与探路笔记（含探路失败/丢弃路径与附图）一并交付，回显「侦察中，追加内容会在写手开工时一并交给它。」。
 - `delegate`：将 `crates/delegate` Rust 单元测试纳入 `scripts/verify.sh` 门禁并隔离全部测试目录（收口 `common::config_dir()`、测试期默认落入临时目录并加防真实用户目录误写守卫）；修复 `LockGuard::drop` 未先 `flock(LOCK_UN)` 导致并发子进程窗口锁延迟释放、`hook_check` 未向 `work::load_readonly_in_at` 透传评估时间及过时单测。
 

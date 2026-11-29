@@ -69,6 +69,8 @@ class Delegate1124FixesTests(unittest.TestCase):
             "if '--version' in argv:\n"
             "    print('1.6.0')\n"
             "    sys.exit(0)\n"
+            "if argv == ['models']:\n"
+            "    sys.exit(0)\n"
             f"counter = Path({str(counter_file)!r})\n"
             f"inv_log = Path({str(log_file)!r})\n"
             "call_idx = int(counter.read_text()) + 1 if counter.exists() else 1\n"

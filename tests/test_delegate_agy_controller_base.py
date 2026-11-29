@@ -212,6 +212,8 @@ class DelegateAgyControllerBaseTests(unittest.TestCase):
             "if '--version' in sys.argv[1:]:\n"
             "    print('1.6.0')\n"
             "    sys.exit(0)\n"
+            "if sys.argv[1:] == ['models']:\n"
+            "    sys.exit(0)\n"
             f"Path({str(dumped_agy)!r}).write_text('\\n'.join(f'{{k}}={{v}}' for k, v in os.environ.items()) + '\\n')\n"
             "sys.stdin.readline()\n"
             "print(json.dumps({'event': 'init', 'conversation_id': 'child-conv-1'}), flush=True)\n"

@@ -129,6 +129,8 @@ class Delegate633Tests(unittest.TestCase):
             "if '--version' in argv:\n"
             "    print('1.5.15')\n"
             "    sys.exit(0)\n"
+            "if argv == ['models']:\n"
+            "    sys.exit(0)\n"
             f"counter = Path({str(counter_file)!r})\n"
             "call_idx = int(counter.read_text()) + 1 if counter.exists() else 1\n"
             "counter.write_text(str(call_idx))\n"

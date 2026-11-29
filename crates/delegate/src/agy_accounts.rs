@@ -986,6 +986,14 @@ fn quota_timeout_secs() -> u64 {
         .unwrap_or(DEFAULT_QUOTA_TIMEOUT_SECS)
 }
 
+fn models_timeout_secs() -> u64 {
+    env::var("DELEGATE_AGY_MODELS_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or_else(quota_timeout_secs)
+}
+
 fn preserve_real_toolchain_envs(cmd: &mut Command, real_home: &Path) {
     for (key, rel) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
         if env::var_os(key).is_none_or(|v| v.is_empty()) {
@@ -994,8 +1002,10 @@ fn preserve_real_toolchain_envs(cmd: &mut Command, real_home: &Path) {
     }
 }
 
-fn run_agy_usage_cmd(
+fn run_agy_isolated_cmd(
     agy_bin: &Path,
+    args: &[&str],
+    cmd_label: &str,
     target_home: &Path,
     real_home: &Path,
     isolated_temp_home: bool,
@@ -1003,7 +1013,7 @@ fn run_agy_usage_cmd(
 ) -> Result<(String, String), String> {
     let mut cmd = Command::new(agy_bin);
     crate::common::strip_antigravity_env(&mut cmd);
-    cmd.args(["-p", "/usage"])
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1017,7 +1027,7 @@ fn run_agy_usage_cmd(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to run {} -p /usage: {e}", agy_bin.display()))?;
+        .map_err(|e| format!("failed to run {} ({cmd_label}): {e}", agy_bin.display()))?;
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -1044,13 +1054,11 @@ fn run_agy_usage_cmd(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break Err(format!(
-                        "agy -p /usage timed out after {timeout_secs}s"
-                    ));
+                    break Err(format!("{cmd_label} timed out after {timeout_secs}s"));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => break Err(format!("wait agy -p /usage failed: {e}")),
+            Err(e) => break Err(format!("wait {cmd_label} failed: {e}")),
         }
     };
 
@@ -1067,9 +1075,45 @@ fn run_agy_usage_cmd(
         } else {
             format!("exit status {st}")
         };
-        return Err(format!("agy -p /usage failed: {msg}"));
+        return Err(format!("{cmd_label} failed: {msg}"));
     }
     Ok((stdout, stderr))
+}
+
+fn run_agy_usage_cmd(
+    agy_bin: &Path,
+    target_home: &Path,
+    real_home: &Path,
+    isolated_temp_home: bool,
+    timeout_secs: u64,
+) -> Result<(String, String), String> {
+    run_agy_isolated_cmd(
+        agy_bin,
+        &["-p", "/usage"],
+        "agy -p /usage",
+        target_home,
+        real_home,
+        isolated_temp_home,
+        timeout_secs,
+    )
+}
+
+fn run_agy_models_cmd(
+    agy_bin: &Path,
+    target_home: &Path,
+    real_home: &Path,
+    isolated_temp_home: bool,
+    timeout_secs: u64,
+) -> Result<(String, String), String> {
+    run_agy_isolated_cmd(
+        agy_bin,
+        &["models"],
+        "agy models",
+        target_home,
+        real_home,
+        isolated_temp_home,
+        timeout_secs,
+    )
 }
 
 const IDENTITY_MISMATCH_MSG: &str = "身份不符，未更新";
@@ -3807,6 +3851,9 @@ fn snapshot_json_opts(
             if let Some(q) = enrich_quota_for_snapshot(&quota_cache["accounts"][id], now_ep) {
                 item["quota"] = q;
             }
+            if let Some(mc) = build_model_catalog_summary_json(&quota_cache["accounts"][id], now_ep) {
+                item["modelCatalog"] = mc;
+            }
             if let Some(view) = usage_view {
                 item["usage"] = view.usage.clone();
                 if !view.quota_note.is_null() {
@@ -4992,17 +5039,895 @@ pub fn attempt_quota_exhausted_error(run: &Path, attempt: i64) -> Option<String>
     None
 }
 
-const MODEL_CATALOG_TTL_SECS: i64 = 24 * 3600;
+const MODEL_CATALOG_TTL_SECS: i64 = 8 * 3600;
+const MODEL_CATALOG_FAILURE_BACKOFF_SECS: i64 = 5 * 60;
 
 fn copy_preserved_model_catalog(prev_acct: &Value, acct_doc: &mut Value) {
     for key in [
+        "modelCatalog",
         "availableModels",
         "unsupportedModels",
         "modelCatalogUpdatedAt",
         "modelCatalogUpdatedEpoch",
+        "modelCatalogAgyVersion",
+        "modelCatalogLastAttemptEpoch",
+        "modelCatalogLastAttemptAgyVersion",
+        "modelCatalogLastError",
+        "modelCatalogInvalidatedEpoch",
     ] {
         if let Some(v) = prev_acct.get(key).filter(|v| !v.is_null()) {
             acct_doc[key] = v.clone();
+        }
+    }
+}
+
+/// One model row returned by `agy models` (`<id>\t<Display Name>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyModelEntry {
+    pub id: String,
+    pub name: String,
+}
+
+/// Parse stdout of `agy models` (two columns: `<model-id>\t<Display Name>`, or 2+ spaces).
+/// Ignores blank lines, ANSI escapes, and non-two-column lines (such as JSON event output or errors).
+pub fn parse_agy_models_output(raw: &str) -> Vec<AgyModelEntry> {
+    let mut out: Vec<AgyModelEntry> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for line in raw.lines() {
+        let clean = strip_ansi(line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pair = if let Some((l, r)) = trimmed.split_once('\t') {
+            Some((l.trim(), r.trim()))
+        } else if let Some((l, r)) = trimmed.split_once("  ") {
+            Some((l.trim(), r.trim()))
+        } else {
+            None
+        };
+        let Some((id_raw, name_raw)) = pair else {
+            continue;
+        };
+        if id_raw.is_empty()
+            || name_raw.is_empty()
+            || id_raw.chars().any(char::is_whitespace)
+            || id_raw.starts_with(['{', '[', '"', '\''])
+        {
+            continue;
+        }
+        let norm = normalize_agy_model_key(id_raw);
+        if norm.is_empty() {
+            continue;
+        }
+        if seen.insert(norm) {
+            out.push(AgyModelEntry {
+                id: id_raw.to_string(),
+                name: name_raw.to_string(),
+            });
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+struct SlotModelsFetch {
+    id: String,
+    ok: bool,
+    identity_mismatch: bool,
+    error: Option<String>,
+    models: Vec<AgyModelEntry>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    refreshed_creds: usize,
+}
+
+impl SlotModelsFetch {
+    fn error_result(id: &str, err: String) -> Self {
+        Self {
+            id: id.to_string(),
+            ok: false,
+            identity_mismatch: false,
+            error: Some(err),
+            models: Vec::new(),
+            refreshed_creds: 0,
+        }
+    }
+
+    fn mismatch_result(id: &str, expected_email: &str, observed_email: &str) -> Self {
+        let detail = match (!expected_email.is_empty(), !observed_email.is_empty()) {
+            (true, true) => format!("{IDENTITY_MISMATCH_MSG}（期望 {expected_email}，实际 {observed_email}）"),
+            (true, false) => format!("{IDENTITY_MISMATCH_MSG}（期望 {expected_email}，实际身份未知）"),
+            _ => IDENTITY_MISMATCH_MSG.to_string(),
+        };
+        Self {
+            id: id.to_string(),
+            ok: false,
+            identity_mismatch: true,
+            error: Some(detail),
+            models: Vec::new(),
+            refreshed_creds: 0,
+        }
+    }
+}
+
+/// Run `agy models </dev/null` for a single account slot in a clean isolated `0700` `TempHome`
+/// (copying only slot credentials and `KEYRING_MARKERS`, with zero symlinks to real HOME).
+/// Uses the resolved real `agy` binary directly (avoiding `~/.local/bin/agy` shell wrappers).
+/// If `agy models` refreshes OAuth tokens, verifies identity and merges back to the slot under
+/// W291 writeback rules.
+fn fetch_models_for_slot(
+    agy_bin: &Path,
+    real_home: &Path,
+    root: &Path,
+    id: &str,
+    expected_email_in: &str,
+    timeout_secs: u64,
+) -> SlotModelsFetch {
+    let sdir = slot_dir(root, id);
+    let expected_email = {
+        let trimmed = expected_email_in.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            slot_email(&sdir).unwrap_or_default()
+        }
+    };
+    if !slot_has_core_token(&sdir) {
+        return SlotModelsFetch::error_result(
+            id,
+            "slot missing core OAuth credentials".to_string(),
+        );
+    }
+    let start_login_gen = slot_login_gen(&load_state(root), id);
+
+    let temp_home = match TempHome::create() {
+        Ok(t) => t,
+        Err(err) => return SlotModelsFetch::error_result(id, err),
+    };
+    seed_keyring_markers(real_home, &temp_home.path);
+    if let Err(err) = install_slot_to_home(&sdir, &temp_home.path) {
+        return SlotModelsFetch::error_result(id, err);
+    }
+
+    let pre_cred_emails = collect_home_cred_emails(&temp_home.path);
+    if !expected_email.is_empty() {
+        for (_, actual) in &pre_cred_emails {
+            if !actual.eq_ignore_ascii_case(&expected_email) {
+                return SlotModelsFetch::mismatch_result(id, &expected_email, actual);
+            }
+        }
+    }
+
+    let mut before: BTreeMap<&'static str, Option<Vec<u8>>> = BTreeMap::new();
+    for cf in CRED_FILES {
+        let p = temp_home.path.join(cf.home_rel);
+        let bytes = fs::read(&p).ok();
+        before.insert(cf.slot_name, bytes);
+    }
+
+    let run_res = run_agy_models_cmd(agy_bin, &temp_home.path, real_home, true, timeout_secs);
+    let (stdout, stderr) = match run_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            drop(temp_home);
+            return SlotModelsFetch::error_result(id, err);
+        }
+    };
+
+    let post_cred_emails = collect_home_cred_emails(&temp_home.path);
+    let mut output_emails = extract_identity_emails_from_output(&stdout);
+    for e in extract_identity_emails_from_output(&stderr) {
+        push_unique_email_ci(&mut output_emails, &e);
+    }
+    let log_emails = extract_identity_emails_from_agy_logs(&temp_home.path);
+    if let Err(observed) =
+        verify_slot_identity(&expected_email, &post_cred_emails, &output_emails, &log_emails)
+    {
+        drop(temp_home);
+        return SlotModelsFetch::mismatch_result(id, &expected_email, &observed);
+    }
+
+    let mut refreshed: Vec<(&CredFile, Vec<u8>)> = Vec::new();
+    for cf in CRED_FILES {
+        let p = temp_home.path.join(cf.home_rel);
+        if let Ok(after_bytes) = fs::read(&p) {
+            if !after_bytes.is_empty()
+                && before.get(cf.slot_name).and_then(Option::as_ref) != Some(&after_bytes)
+                && cred_file_valid_for_email(cf, &after_bytes, &expected_email)
+            {
+                refreshed.push((cf, after_bytes));
+            }
+        }
+    }
+
+    let mut refreshed_creds = 0usize;
+    if !refreshed.is_empty() {
+        if let Ok(_lock) = acquire_accounts_lock(root) {
+            let mut st = load_state(root);
+            if st["accounts"].get(id).is_some() && slot_login_gen(&st, id) == start_login_gen {
+                let _ = ensure_dir_mode(&sdir, 0o700);
+                for (cf, bytes) in &refreshed {
+                    let dst = sdir.join(cf.slot_name);
+                    if let Some(merged) =
+                        prepare_slot_file_writeback(cf, &dst, bytes, &expected_email)
+                    {
+                        if write_secret_0600(&dst, &merged, true).is_ok() {
+                            refreshed_creds += 1;
+                        }
+                    }
+                }
+                if refreshed_creds > 0 {
+                    if let Some(obj) = st["accounts"][id].as_object_mut() {
+                        obj.insert("lastSyncedAt".into(), json!(iso()));
+                    }
+                    let _ = save_state(root, &st);
+                }
+            }
+        }
+    }
+
+    drop(temp_home);
+
+    let models = parse_agy_models_output(&stdout);
+    if models.is_empty() {
+        return SlotModelsFetch::error_result(
+            id,
+            "agy models returned no recognizable models".to_string(),
+        );
+    }
+
+    SlotModelsFetch {
+        id: id.to_string(),
+        ok: true,
+        identity_mismatch: false,
+        error: None,
+        models,
+        refreshed_creds,
+    }
+}
+
+struct ModelCatalogRefreshLockGuard {
+    file: File,
+}
+
+impl Drop for ModelCatalogRefreshLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn acquire_model_catalog_refresh_lock(
+    state_root: &Path,
+    timeout: Duration,
+) -> Option<ModelCatalogRefreshLockGuard> {
+    let _ = fs::create_dir_all(state_root);
+    let path = state_root.join("agy-model-catalog-refresh.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Some(ModelCatalogRefreshLockGuard { file });
+        }
+        if timeout.is_zero() || Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotCatalogFreshness {
+    Ineligible,
+    Missing,
+    VersionChanged,
+    Stale,
+    Fresh,
+}
+
+fn acct_has_model_catalog(acct: &Value) -> bool {
+    if let Some(arr) = acct["modelCatalog"].as_array() {
+        if arr.iter().any(|e| {
+            !normalize_agy_model_key(s(e, "id")).is_empty()
+                || !normalize_agy_model_key(s(e, "name")).is_empty()
+        }) {
+            return true;
+        }
+    }
+    if let Some(arr) = acct["availableModels"].as_array() {
+        if arr
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|m| !normalize_agy_model_key(m).is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn slot_model_catalog_freshness(
+    root: &Path,
+    cache: &Value,
+    id: &str,
+    agy_version: Option<&str>,
+    now_ep: i64,
+) -> SlotCatalogFreshness {
+    if !slot_has_core_token(&slot_dir(root, id)) {
+        return SlotCatalogFreshness::Ineligible;
+    }
+    let acct = &cache["accounts"][id];
+    let has_catalog = acct_has_model_catalog(acct);
+    if !has_catalog {
+        return SlotCatalogFreshness::Missing;
+    }
+    let updated_ep = acct["modelCatalogUpdatedEpoch"].as_i64().unwrap_or(0);
+    let invalidated_ep = acct["modelCatalogInvalidatedEpoch"].as_i64().unwrap_or(0);
+    if invalidated_ep > 0 && invalidated_ep >= updated_ep {
+        return SlotCatalogFreshness::VersionChanged;
+    }
+    let cur_ver = agy_version.map(str::trim).filter(|v| !v.is_empty());
+    let cached_ver = s(acct, "modelCatalogAgyVersion").trim();
+    if matches!(cur_ver, Some(cv) if !cached_ver.is_empty() && cached_ver != cv) {
+        return SlotCatalogFreshness::VersionChanged;
+    }
+    if updated_ep > 0 && now_ep > 0 && now_ep - updated_ep >= MODEL_CATALOG_TTL_SECS {
+        return SlotCatalogFreshness::Stale;
+    }
+    SlotCatalogFreshness::Fresh
+}
+
+fn slot_model_catalog_in_backoff(
+    acct: &Value,
+    agy_version: Option<&str>,
+    now_ep: i64,
+    failure_backoff_secs: i64,
+) -> bool {
+    if failure_backoff_secs <= 0 {
+        return false;
+    }
+    let last_err = s(acct, "modelCatalogLastError").trim();
+    let last_attempt_ep = acct["modelCatalogLastAttemptEpoch"].as_i64().unwrap_or(0);
+    if last_err.is_empty() || last_attempt_ep <= 0 || now_ep <= 0 {
+        return false;
+    }
+    // An `agy` version upgrade after a failed attempt bypasses failure backoff immediately.
+    let cur_ver = agy_version.map(str::trim).filter(|v| !v.is_empty());
+    let last_ver = s(acct, "modelCatalogLastAttemptAgyVersion").trim();
+    if matches!(cur_ver, Some(cv) if !last_ver.is_empty() && last_ver != cv) {
+        return false;
+    }
+    now_ep - last_attempt_ep < failure_backoff_secs
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelCatalogRefreshOptions {
+    pub force: bool,
+    pub include_stale: bool,
+    pub failure_backoff_secs: i64,
+    pub lock_wait_timeout: Duration,
+    pub slot_filter: Option<Vec<String>>,
+    pub missing_model_hint: Option<String>,
+}
+
+impl ModelCatalogRefreshOptions {
+    pub fn sync_missing_or_version_changed() -> Self {
+        Self {
+            force: false,
+            include_stale: false,
+            failure_backoff_secs: MODEL_CATALOG_FAILURE_BACKOFF_SECS,
+            lock_wait_timeout: Duration::from_secs(20),
+            slot_filter: None,
+            missing_model_hint: None,
+        }
+    }
+
+    pub fn background_stale() -> Self {
+        Self {
+            force: false,
+            include_stale: true,
+            failure_backoff_secs: MODEL_CATALOG_FAILURE_BACKOFF_SECS,
+            lock_wait_timeout: Duration::ZERO,
+            slot_filter: None,
+            missing_model_hint: None,
+        }
+    }
+
+    pub fn forced(slot_filter: Option<Vec<String>>, missing_model_hint: Option<String>) -> Self {
+        Self {
+            force: true,
+            include_stale: true,
+            failure_backoff_secs: 0,
+            lock_wait_timeout: Duration::from_secs(25),
+            slot_filter,
+            missing_model_hint,
+        }
+    }
+}
+
+fn slot_needs_model_catalog_refresh(
+    root: &Path,
+    cache: &Value,
+    id: &str,
+    agy_version: Option<&str>,
+    now_ep: i64,
+    opts: &ModelCatalogRefreshOptions,
+) -> bool {
+    let freshness = slot_model_catalog_freshness(root, cache, id, agy_version, now_ep);
+    if freshness == SlotCatalogFreshness::Ineligible {
+        return false;
+    }
+    if opts.force {
+        return true;
+    }
+    let acct = &cache["accounts"][id];
+    if slot_model_catalog_in_backoff(acct, agy_version, now_ep, opts.failure_backoff_secs) {
+        return false;
+    }
+    match freshness {
+        SlotCatalogFreshness::Missing | SlotCatalogFreshness::VersionChanged => true,
+        SlotCatalogFreshness::Stale => opts.include_stale,
+        SlotCatalogFreshness::Fresh | SlotCatalogFreshness::Ineligible => false,
+    }
+}
+
+fn ensure_acct_cache_entry<'a>(cache: &'a mut Value, account_id: &str) -> &'a mut Value {
+    if !cache["accounts"].is_object() {
+        cache["accounts"] = json!({});
+    }
+    cache["accounts"]
+        .as_object_mut()
+        .unwrap()
+        .entry(account_id.to_string())
+        .or_insert_with(|| {
+            json!({
+                "fetchedAt": "",
+                "fetchedEpoch": 0,
+                "ok": true,
+                "entries": [],
+                "unknownLines": [],
+                "refreshedCreds": 0,
+                "history": [],
+            })
+        })
+}
+
+fn apply_model_catalog_success_to_acct(
+    acct: &mut Value,
+    models: &[AgyModelEntry],
+    agy_version: Option<&str>,
+    missing_model_hint: Option<&str>,
+    now_ep: i64,
+) {
+    let now_iso = format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ");
+    let catalog_json: Vec<Value> = models
+        .iter()
+        .map(|m| json!({"id": m.id, "name": m.name}))
+        .collect();
+    let mut avail_norm: Vec<String> = models
+        .iter()
+        .map(|m| normalize_agy_model_key(&m.id))
+        .filter(|k| !k.is_empty())
+        .collect();
+    avail_norm.sort();
+    avail_norm.dedup();
+
+    acct["modelCatalog"] = Value::Array(catalog_json);
+    acct["availableModels"] = json!(avail_norm);
+    acct["modelCatalogUpdatedAt"] = json!(now_iso);
+    acct["modelCatalogUpdatedEpoch"] = json!(now_ep);
+    acct["modelCatalogLastAttemptEpoch"] = json!(now_ep);
+    if let Some(ver) = agy_version.map(str::trim).filter(|v| !v.is_empty()) {
+        acct["modelCatalogAgyVersion"] = json!(ver);
+    }
+    if let Some(obj) = acct.as_object_mut() {
+        obj.remove("modelCatalogLastError");
+        obj.remove("modelCatalogInvalidatedEpoch");
+        obj.remove("modelCatalogLastAttemptAgyVersion");
+    }
+
+    // A fresh catalog replaces prior unsupported hints unless `agy` rejected a model that
+    // still appeared in `agy models` (keep it in `unsupportedModels` so we do not loop).
+    let missing_norm = missing_model_hint
+        .map(normalize_agy_model_key)
+        .unwrap_or_default();
+    if !missing_norm.is_empty() && avail_norm.iter().any(|k| k == &missing_norm) {
+        acct["unsupportedModels"] = json!([missing_norm]);
+    } else if let Some(obj) = acct.as_object_mut() {
+        obj.remove("unsupportedModels");
+    }
+}
+
+fn apply_model_catalog_failure_to_acct(
+    acct: &mut Value,
+    err_msg: &str,
+    agy_version: Option<&str>,
+    missing_model_hint: Option<&str>,
+    now_ep: i64,
+) {
+    // Preserve prior `modelCatalog` / `availableModels` / `modelCatalogUpdatedEpoch` (degrade
+    // cleanly to old catalog while recording failure diagnostic).
+    acct["modelCatalogLastAttemptEpoch"] = json!(now_ep);
+    acct["modelCatalogLastError"] = json!(clip(err_msg.trim(), 240));
+    if let Some(ver) = agy_version.map(str::trim).filter(|v| !v.is_empty()) {
+        acct["modelCatalogLastAttemptAgyVersion"] = json!(ver);
+    }
+    let missing_norm = missing_model_hint
+        .map(normalize_agy_model_key)
+        .unwrap_or_default();
+    if !missing_norm.is_empty() {
+        let mut unsup: Vec<String> = acct["unsupportedModels"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(normalize_agy_model_key)
+                    .filter(|m| !m.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !unsup.iter().any(|m| m == &missing_norm) {
+            unsup.push(missing_norm);
+        }
+        unsup.sort();
+        unsup.dedup();
+        acct["unsupportedModels"] = json!(unsup);
+    }
+}
+
+/// Core testable singleflight model-catalog refresh:
+/// - Skips lock & subprocesses if no target slot needs refresh.
+/// - Serializes concurrent callers via `<state>/agy-model-catalog-refresh.lock` with double-check.
+/// - Never holds `locks::acquire_state` while running `agy models` subprocesses.
+/// - Preserves prior catalog on failure (recording `modelCatalogLastError` + `modelCatalogLastAttemptEpoch`).
+fn refresh_model_catalogs_singleflight_in<F, N>(
+    root: &Path,
+    state_root: &Path,
+    agy_version: Option<&str>,
+    opts: &ModelCatalogRefreshOptions,
+    now_fn: N,
+    fetch_fn: F,
+) -> Res<Value>
+where
+    F: Fn(&str, &str) -> SlotModelsFetch + Sync,
+    N: Fn() -> i64 + Sync,
+{
+    let state = load_state(root);
+    let mut all_targets: Vec<(String, String)> = Vec::new();
+    if let Some(map) = state["accounts"].as_object() {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for id in keys {
+            if let Some(ref filter) = opts.slot_filter {
+                if !filter.iter().any(|f| f == id) {
+                    continue;
+                }
+            }
+            let email = s(&map[id], "email").to_string();
+            all_targets.push((id.clone(), email));
+        }
+    }
+    if all_targets.is_empty() {
+        return Ok(load_quota_cache_in(state_root));
+    }
+
+    let pre_cache = load_quota_cache_in(state_root);
+    let pre_now = now_fn();
+    if !opts.force
+        && !all_targets.iter().any(|(id, _)| {
+            slot_needs_model_catalog_refresh(root, &pre_cache, id, agy_version, pre_now, opts)
+        })
+    {
+        return Ok(pre_cache);
+    }
+
+    let Some(_refresh_guard) =
+        acquire_model_catalog_refresh_lock(state_root, opts.lock_wait_timeout)
+    else {
+        return Ok(load_quota_cache_in(state_root));
+    };
+
+    let mid_cache = load_quota_cache_in(state_root);
+    let mid_now = now_fn();
+    let targets: Vec<(String, String)> = all_targets
+        .into_iter()
+        .filter(|(id, _)| {
+            slot_needs_model_catalog_refresh(root, &mid_cache, id, agy_version, mid_now, opts)
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(mid_cache);
+    }
+
+    let mut results: Vec<SlotModelsFetch> = Vec::with_capacity(targets.len());
+    thread::scope(|sc| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|(id, email)| {
+                let id_str = id.as_str();
+                let email_str = email.as_str();
+                let fetch_ref = &fetch_fn;
+                sc.spawn(move || fetch_ref(id_str, email_str))
+            })
+            .collect();
+        for h in handles {
+            if let Ok(r) = h.join() {
+                results.push(r);
+            }
+        }
+    });
+
+    let now_ep = now_fn();
+    let _lock = crate::locks::acquire_state(state_root).ok();
+    let mut cache = load_quota_cache_in(state_root);
+    cache["schemaVersion"] = json!(QUOTA_CACHE_SCHEMA_VERSION);
+    for res in results {
+        let acct = ensure_acct_cache_entry(&mut cache, &res.id);
+        if res.ok && !res.identity_mismatch && !res.models.is_empty() {
+            apply_model_catalog_success_to_acct(
+                acct,
+                &res.models,
+                agy_version,
+                opts.missing_model_hint.as_deref(),
+                now_ep,
+            );
+        } else {
+            let err_msg = res
+                .error
+                .as_deref()
+                .unwrap_or("agy models refresh failed");
+            apply_model_catalog_failure_to_acct(
+                acct,
+                err_msg,
+                agy_version,
+                opts.missing_model_hint.as_deref(),
+                now_ep,
+            );
+        }
+    }
+    save_quota_cache_in(state_root, &cache)?;
+    Ok(cache)
+}
+
+pub fn refresh_model_catalogs_singleflight(
+    agy_bin_opt: Option<&str>,
+    opts: &ModelCatalogRefreshOptions,
+) -> Res<Value> {
+    let root = accounts_root();
+    let state_root = state_dir();
+    let explicit_bin = agy_bin_opt
+        .filter(|s| !s.trim().is_empty())
+        .map(|p| resolve_agy_bin(Some(p)))
+        .transpose()?;
+    let agy_version = match explicit_bin.as_deref() {
+        Some(bin) => crate::agy::cached_version_for_bin(bin),
+        None => crate::agy::cached_version(),
+    };
+    if !opts.force {
+        let pre_cache = load_quota_cache_in(&state_root);
+        let state = load_state(&root);
+        let now_ep = epoch() as i64;
+        let any_needed = state["accounts"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .filter(|id| {
+                opts.slot_filter
+                    .as_ref()
+                    .is_none_or(|f| f.iter().any(|x| x == *id))
+            })
+            .any(|id| {
+                slot_needs_model_catalog_refresh(
+                    &root,
+                    &pre_cache,
+                    id,
+                    agy_version.as_deref(),
+                    now_ep,
+                    opts,
+                )
+            });
+        if !any_needed {
+            return Ok(pre_cache);
+        }
+    }
+    let agy_bin = match explicit_bin {
+        Some(bin) => bin,
+        None => resolve_agy_bin(None)?,
+    };
+    let real_home = home();
+    let timeout_secs = models_timeout_secs();
+    refresh_model_catalogs_singleflight_in(
+        &root,
+        &state_root,
+        agy_version.as_deref(),
+        opts,
+        || epoch() as i64,
+        |id, email| {
+            fetch_models_for_slot(&agy_bin, &real_home, &root, id, email, timeout_secs)
+        },
+    )
+}
+
+/// Spawn a detached background `delegate _agy-models-refresh` so expired catalogs refresh
+/// asynchronously without blocking the dispatch hot path.
+pub fn spawn_background_model_catalog_refresh() {
+    let mut c = Command::new(script());
+    c.arg("_agy-models-refresh")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("DELEGATE_LANE_HELD");
+    group(&mut c);
+    let _ = c.spawn();
+}
+
+/// Hidden detached worker entrypoint: `delegate _agy-models-refresh`.
+/// Uses `LOCK_NB` singleflight lock; exits 0 immediately if another refresh is active.
+pub fn refresh_models_worker_command(_args: &[String]) -> Res<i32> {
+    let opts = ModelCatalogRefreshOptions::background_stale();
+    let _ = refresh_model_catalogs_singleflight(None, &opts);
+    Ok(0)
+}
+
+/// Ensure all configured `agy` slots have usable model catalogs before dispatch:
+/// - Missing or `agy`-version-changed slots: synchronously refresh once (singleflight).
+/// - Stale (>8h, same version) slots: DO NOT block; return old catalog and invoke `spawn_bg_fn`.
+fn ensure_model_catalogs_ready_in<F, N, B>(
+    root: &Path,
+    state_root: &Path,
+    agy_version: Option<&str>,
+    now_fn: N,
+    fetch_fn: F,
+    mut spawn_bg_fn: B,
+) -> (Value, bool)
+where
+    F: Fn(&str, &str) -> SlotModelsFetch + Sync,
+    N: Fn() -> i64 + Sync,
+    B: FnMut(),
+{
+    let sync_opts = ModelCatalogRefreshOptions::sync_missing_or_version_changed();
+    let cache = refresh_model_catalogs_singleflight_in(
+        root,
+        state_root,
+        agy_version,
+        &sync_opts,
+        &now_fn,
+        fetch_fn,
+    )
+    .unwrap_or_else(|_| load_quota_cache_in(state_root));
+
+    let state = load_state(root);
+    let now_ep = now_fn();
+    let bg_opts = ModelCatalogRefreshOptions::background_stale();
+    let any_stale = state["accounts"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .any(|id| {
+            slot_model_catalog_freshness(root, &cache, id, agy_version, now_ep)
+                == SlotCatalogFreshness::Stale
+                && !slot_model_catalog_in_backoff(
+                    &cache["accounts"][id],
+                    agy_version,
+                    now_ep,
+                    bg_opts.failure_backoff_secs,
+                )
+        });
+    if any_stale {
+        spawn_bg_fn();
+    }
+    (cache, any_stale)
+}
+
+pub fn ensure_model_catalogs_ready() -> Value {
+    let root = accounts_root();
+    if !accounts_meta_path(&root).is_file() {
+        return load_quota_cache_in(&state_dir());
+    }
+    let state_root = state_dir();
+    let state = load_state(&root);
+    if state["accounts"].as_object().is_none_or(Map::is_empty) {
+        return load_quota_cache_in(&state_root);
+    }
+    let agy_version = crate::agy::cached_version();
+    let real_home = home();
+    let timeout_secs = models_timeout_secs();
+    let (cache, _) = ensure_model_catalogs_ready_in(
+        &root,
+        &state_root,
+        agy_version.as_deref(),
+        || epoch() as i64,
+        |id, email| match resolve_agy_bin(None) {
+            Ok(agy_bin) => fetch_models_for_slot(&agy_bin, &real_home, &root, id, email, timeout_secs),
+            Err(err) => SlotModelsFetch::error_result(id, err),
+        },
+        spawn_background_model_catalog_refresh,
+    );
+    cache
+}
+
+/// Immediately invalidate a single slot's model catalog (after a runtime unrecognized-model error)
+/// and run a forced singleflight `agy models` re-fetch for that slot. On fetch failure, preserves
+/// the old catalog, records the error diagnostic, and marks `missing_model` in `unsupportedModels`.
+fn invalidate_and_refresh_slot_model_catalog_in<F, N>(
+    root: &Path,
+    state_root: &Path,
+    account_id: &str,
+    missing_model: &str,
+    agy_version: Option<&str>,
+    now_fn: N,
+    fetch_fn: F,
+) -> Res<Value>
+where
+    F: Fn(&str, &str) -> SlotModelsFetch + Sync,
+    N: Fn() -> i64 + Sync,
+{
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return Ok(load_quota_cache_in(state_root));
+    }
+    let now_ep = now_fn();
+    {
+        let _lock = crate::locks::acquire_state(state_root).ok();
+        let mut cache = load_quota_cache_in(state_root);
+        let acct = ensure_acct_cache_entry(&mut cache, account_id);
+        acct["modelCatalogInvalidatedEpoch"] = json!(now_ep);
+        let _ = save_quota_cache_in(state_root, &cache);
+    }
+    let opts = ModelCatalogRefreshOptions::forced(
+        Some(vec![account_id.to_string()]),
+        (!missing_model.trim().is_empty()).then(|| missing_model.trim().to_string()),
+    );
+    refresh_model_catalogs_singleflight_in(root, state_root, agy_version, &opts, now_fn, fetch_fn)
+}
+
+pub fn invalidate_and_refresh_slot_model_catalog(
+    account_id: &str,
+    missing_model: &str,
+) -> Res<Value> {
+    let root = accounts_root();
+    let state_root = state_dir();
+    let agy_version = crate::agy::cached_version();
+    match resolve_agy_bin(None) {
+        Ok(agy_bin) => {
+            let real_home = home();
+            let timeout_secs = models_timeout_secs();
+            invalidate_and_refresh_slot_model_catalog_in(
+                &root,
+                &state_root,
+                account_id,
+                missing_model,
+                agy_version.as_deref(),
+                || epoch() as i64,
+                |id, email| {
+                    fetch_models_for_slot(&agy_bin, &real_home, &root, id, email, timeout_secs)
+                },
+            )
+        }
+        Err(err) => {
+            let now_ep = epoch() as i64;
+            let _lock = crate::locks::acquire_state(&state_root).ok();
+            let mut cache = load_quota_cache_in(&state_root);
+            let acct = ensure_acct_cache_entry(&mut cache, account_id);
+            acct["modelCatalogInvalidatedEpoch"] = json!(now_ep);
+            apply_model_catalog_failure_to_acct(
+                acct,
+                &err,
+                agy_version.as_deref(),
+                (!missing_model.trim().is_empty()).then_some(missing_model.trim()),
+                now_ep,
+            );
+            let _ = save_quota_cache_in(&state_root, &cache);
+            Ok(cache)
         }
     }
 }
@@ -5020,7 +5945,6 @@ pub fn effective_agy_model_id(model: &str, thinking: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnrecognizedModelError {
     pub detail: String,
-    pub available_models: Vec<String>,
 }
 
 /// Strict detector for `agy` rejecting `--model` as missing from the account's model catalog.
@@ -5092,82 +6016,9 @@ pub(crate) fn normalize_agy_model_key(raw: &str) -> String {
     out
 }
 
-/// Extract normalized model keys from the `Available models:` section of an `agy` model error.
-/// Handles real `agy` display names (e.g. `  Gemini 4 Hydrogen (High)`), tab-separated
-/// `<id>\t<display>` lines, and id-formatted bulleted or comma-separated lists.
-pub fn parse_available_models_from_error(text: &str) -> Vec<String> {
-    let lower = text.to_ascii_lowercase();
-    let Some(idx) = lower.rfind("available models:") else {
-        return Vec::new();
-    };
-    let rest = &text[idx + "available models:".len()..];
-    let mut models: Vec<String> = Vec::new();
-    let mut inline_found = false;
-    let mut saw_indented_or_bulleted = false;
-
-    for (line_idx, raw_line) in rest.lines().enumerate() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            if !models.is_empty() {
-                break;
-            }
-            continue;
-        }
-        let is_indented = raw_line.starts_with([' ', '\t']);
-        let is_bulleted = trimmed.starts_with(['-', '*', '•']);
-        if line_idx > 0 && (inline_found || saw_indented_or_bulleted) && !is_indented && !is_bulleted
-        {
-            break;
-        }
-        let line_before = models.len();
-        for seg in trimmed.split(',') {
-            let s_seg = seg
-                .trim()
-                .trim_start_matches(['-', '*', '•'])
-                .trim();
-            if s_seg.is_empty() {
-                continue;
-            }
-            let s_seg = if s_seg.contains('\t') {
-                s_seg
-                    .split('\t')
-                    .map(str::trim)
-                    .find(|p| !p.is_empty())
-                    .unwrap_or("")
-            } else {
-                s_seg
-            };
-            if s_seg.is_empty() || s_seg.contains(": ") || s_seg.ends_with(':') {
-                if !models.is_empty() {
-                    break;
-                }
-                continue;
-            }
-            let key = normalize_agy_model_key(s_seg);
-            if !key.is_empty() {
-                models.push(key);
-            }
-        }
-        if line_idx == 0 && models.len() > line_before {
-            inline_found = true;
-        } else if line_idx > 0 {
-            if models.len() > line_before {
-                if is_indented || is_bulleted {
-                    saw_indented_or_bulleted = true;
-                }
-            } else if !models.is_empty() {
-                break;
-            }
-        }
-    }
-    models.sort();
-    models.dedup();
-    models
-}
-
 /// Inspect `run/stderr.log` (optionally only bytes written at or after `stderr_offset`) and
-/// `run/events.jsonl` (for `attempt`) to detect an `agy` startup "unrecognized model" rejection
-/// and parse any `Available models:` list it printed.
+/// `run/events.jsonl` (for `attempt`) to detect an `agy` startup "unrecognized model" rejection.
+/// Binary classification only: the full catalog is fetched via `agy models` after invalidation.
 pub fn attempt_unrecognized_model_error_since(
     run: &Path,
     attempt: i64,
@@ -5200,7 +6051,6 @@ pub fn attempt_unrecognized_model_error_since(
                     .unwrap_or(slice.trim());
                 return Some(UnrecognizedModelError {
                     detail: clip(first_line, 300),
-                    available_models: parse_available_models_from_error(slice),
                 });
             }
         }
@@ -5214,13 +6064,8 @@ pub fn attempt_unrecognized_model_error_since(
             if s(ev, "e") == "turn_error" {
                 let detail = s(ev, "detail");
                 if is_unrecognized_model_error(detail) {
-                    let mut avail = parse_available_models_from_error(detail);
-                    if avail.is_empty() && !stderr_tail.is_empty() {
-                        avail = parse_available_models_from_error(&stderr_tail);
-                    }
                     return Some(UnrecognizedModelError {
                         detail: clip(detail.trim(), 300),
-                        available_models: avail,
                     });
                 }
             }
@@ -5230,13 +6075,8 @@ pub fn attempt_unrecognized_model_error_since(
         if let Some(ev) = evs.iter().rev().find(|ev| s(ev, "e") == "turn_error") {
             let detail = s(ev, "detail");
             if is_unrecognized_model_error(detail) {
-                let mut avail = parse_available_models_from_error(detail);
-                if avail.is_empty() && !stderr_tail.is_empty() {
-                    avail = parse_available_models_from_error(&stderr_tail);
-                }
                 return Some(UnrecognizedModelError {
                     detail: clip(detail.trim(), 300),
-                    available_models: avail,
                 });
             }
         }
@@ -5251,15 +6091,26 @@ pub fn attempt_unrecognized_model_error(
     attempt_unrecognized_model_error_since(run, attempt, 0)
 }
 
+fn model_key_has_effort_suffix(key: &str) -> bool {
+    ["-low", "-medium", "-high", "-xhigh", "-max"]
+        .iter()
+        .any(|suf| key.ends_with(suf))
+}
+
 /// Check an account's cached model catalog entry in `agy-quota.json` to see whether
-/// `(model, thinking)` is known to be missing from this account. Returns `false` when
-/// no catalog cache exists, when the parsed catalog is empty (treated as unknown), when
-/// the cache is expired, or when the model is present.
+/// `(model, thinking)` is known to be missing from this account.
+/// - No hard TTL cap: stale (>8h) catalogs remain valid for selection until refreshed.
+/// - Matches against both `id` and display `name` (normalized via `normalize_agy_model_key`),
+///   plus legacy `availableModels` entries.
+/// - When `thinking` is empty and the model id has no effort suffix (e.g. bare `agy/gemini-4-neon`
+///   passed to `account pick --model`), accepts any `<id>-<effort>` variant in the catalog so real
+///   `agy 1.5.20` effort-suffixed catalogs do not falsely reject accounts that have that model family.
+/// - Returns `false` when no catalog exists or the parsed catalog is empty (unknown).
 pub(crate) fn acct_known_missing_model(
     acct_quota: &Value,
     model: &str,
     thinking: &str,
-    now_ep: i64,
+    _now_ep: i64,
 ) -> bool {
     if !acct_quota.is_object() {
         return false;
@@ -5268,34 +6119,53 @@ pub(crate) fn acct_known_missing_model(
     if target.is_empty() {
         return false;
     }
-    if let Some(updated_ep) = acct_quota["modelCatalogUpdatedEpoch"]
-        .as_i64()
-        .filter(|&e| e > 0)
-    {
-        if now_ep > 0 && now_ep - updated_ep > MODEL_CATALOG_TTL_SECS {
-            return false;
+    if let Some(unsup) = acct_quota["unsupportedModels"].as_array() {
+        if unsup
+            .iter()
+            .filter_map(Value::as_str)
+            .map(normalize_agy_model_key)
+            .any(|m| !m.is_empty() && m == target)
+        {
+            return true;
+        }
+    }
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(cat) = acct_quota["modelCatalog"].as_array() {
+        for entry in cat {
+            let id_k = normalize_agy_model_key(s(entry, "id"));
+            if !id_k.is_empty() {
+                keys.push(id_k);
+            }
+            let name_k = normalize_agy_model_key(s(entry, "name"));
+            if !name_k.is_empty() {
+                keys.push(name_k);
+            }
         }
     }
     if let Some(avail) = acct_quota["availableModels"].as_array() {
-        let normalized_avail: Vec<String> = avail
-            .iter()
-            .filter_map(Value::as_str)
-            .map(normalize_agy_model_key)
-            .filter(|m| !m.is_empty())
-            .collect();
-        if normalized_avail.is_empty() {
+        for m in avail.iter().filter_map(Value::as_str) {
+            let k = normalize_agy_model_key(m);
+            if !k.is_empty() {
+                keys.push(k);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return false;
+    }
+    if keys.iter().any(|k| k == &target) {
+        return false;
+    }
+    if thinking.trim().is_empty() && !model_key_has_effort_suffix(&target) {
+        let has_effort_variant = ["low", "medium", "high", "xhigh", "max"].iter().any(|lvl| {
+            let cand = format!("{target}-{lvl}");
+            keys.iter().any(|k| k == &cand)
+        });
+        if has_effort_variant {
             return false;
         }
-        return !normalized_avail.iter().any(|m| m == &target);
     }
-    if let Some(unsup) = acct_quota["unsupportedModels"].as_array() {
-        return unsup
-            .iter()
-            .filter_map(Value::as_str)
-            .map(normalize_agy_model_key)
-            .any(|m| !m.is_empty() && m == target);
-    }
-    false
+    true
 }
 
 pub fn account_known_missing_model_in(
@@ -5317,92 +6187,309 @@ pub fn account_known_missing_model(account_id: &str, model: &str, thinking: &str
     account_known_missing_model_in(&state_dir(), account_id, model, thinking, epoch() as i64)
 }
 
-/// Persist an account's discovered model catalog into `<state>/agy-quota.json`
+/// Persist an account's `agy models` catalog (id + display name) into `<state>/agy-quota.json`
 /// while preserving all existing quota entries, history, and timestamps.
-/// When `available_models` yields zero normalized entries, treats the catalog as unknown
-/// and skips persisting so we never falsely mark models missing.
+/// When `models` is empty, treats the catalog as unknown and skips persisting.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn record_account_model_catalog_in(
     state_root: &Path,
     account_id: &str,
-    missing_model: &str,
-    available_models: &[String],
+    models: &[AgyModelEntry],
+    agy_version: Option<&str>,
     now_ep: i64,
 ) -> Res<()> {
     let account_id = account_id.trim();
     if account_id.is_empty() {
         return Ok(());
     }
-    let missing_norm = normalize_agy_model_key(missing_model);
-    let mut avail_norm: Vec<String> = available_models
+    let valid_models: Vec<AgyModelEntry> = models
         .iter()
-        .map(|m| normalize_agy_model_key(m))
-        .filter(|m| !m.is_empty())
+        .filter(|m| !normalize_agy_model_key(&m.id).is_empty())
+        .cloned()
         .collect();
-    avail_norm.sort();
-    avail_norm.dedup();
-    if avail_norm.is_empty() {
+    if valid_models.is_empty() {
         return Ok(());
     }
     let _lock = crate::locks::acquire_state(state_root).ok();
     let mut cache = load_quota_cache_in(state_root);
-    if !cache["accounts"].is_object() {
-        cache["accounts"] = json!({});
-    }
-    let now_iso = format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ");
-    let acct = cache["accounts"]
-        .as_object_mut()
-        .unwrap()
-        .entry(account_id.to_string())
-        .or_insert_with(|| {
-            json!({
-                "fetchedAt": "",
-                "fetchedEpoch": 0,
-                "ok": true,
-                "entries": [],
-                "unknownLines": [],
-                "refreshedCreds": 0,
-                "history": [],
-            })
-        });
-    acct["availableModels"] = json!(avail_norm);
-    let mut unsup: Vec<String> = acct["unsupportedModels"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(normalize_agy_model_key)
-                .filter(|m| !m.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    unsup.retain(|m| !avail_norm.iter().any(|a| a == m));
-    if !missing_norm.is_empty() && !avail_norm.iter().any(|a| a == &missing_norm) {
-        unsup.push(missing_norm);
-    }
-    unsup.sort();
-    unsup.dedup();
-    if !unsup.is_empty() {
-        acct["unsupportedModels"] = json!(unsup);
-    } else if let Some(obj) = acct.as_object_mut() {
-        obj.remove("unsupportedModels");
-    }
-    acct["modelCatalogUpdatedAt"] = json!(now_iso);
-    acct["modelCatalogUpdatedEpoch"] = json!(now_ep);
+    let acct = ensure_acct_cache_entry(&mut cache, account_id);
+    apply_model_catalog_success_to_acct(acct, &valid_models, agy_version, None, now_ep);
     save_quota_cache_in(state_root, &cache)
 }
 
-pub fn record_account_model_catalog(
-    account_id: &str,
-    missing_model: &str,
-    available_models: &[String],
+fn strip_effort_display_suffix(label: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(open) = trimmed.rfind(" (") {
+        if trimmed.ends_with(')') {
+            let inner = trimmed[open + 2..trimmed.len() - 1]
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                inner.as_str(),
+                "low" | "medium" | "high" | "xhigh" | "max" | "thinking" | "default"
+            ) {
+                return trimmed[..open].trim().to_string();
+            }
+        }
+    }
+    for suf in ["-xhigh", "-medium", "-high", "-low", "-max", "-thinking"] {
+        if trimmed.to_ascii_lowercase().ends_with(suf) && trimmed.len() > suf.len() + 1 {
+            return trimmed[..trimmed.len() - suf.len()].to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Extract ordered deduplicated model family labels from an account's cached model catalog.
+pub(crate) fn summarize_model_families_from_acct(acct_quota: &Value) -> Vec<String> {
+    let mut families: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let push_family = |families: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, raw: &str| {
+        let fam = strip_effort_display_suffix(raw);
+        let key = fam.to_ascii_lowercase();
+        if !fam.is_empty() && seen.insert(key) {
+            families.push(fam);
+        }
+    };
+    if let Some(cat) = acct_quota["modelCatalog"].as_array() {
+        for entry in cat {
+            let name = s(entry, "name").trim();
+            let id = s(entry, "id").trim();
+            if !name.is_empty() {
+                push_family(&mut families, &mut seen, name);
+            } else if !id.is_empty() {
+                push_family(&mut families, &mut seen, id);
+            }
+        }
+    }
+    if families.is_empty() {
+        if let Some(avail) = acct_quota["availableModels"].as_array() {
+            for m in avail.iter().filter_map(Value::as_str) {
+                push_family(&mut families, &mut seen, m);
+            }
+        }
+    }
+    families
+}
+
+/// Strictly read-only JSON summary of an account's cached model catalog for `snapshot_json`,
+/// `delegate agy account status`, and `delegate agy account list`.
+pub(crate) fn build_model_catalog_summary_json(acct_quota: &Value, now_ep: i64) -> Option<Value> {
+    if !acct_quota.is_object() {
+        return None;
+    }
+    let models_arr: Vec<Value> = if let Some(cat) = acct_quota["modelCatalog"].as_array() {
+        cat.iter()
+            .filter(|e| !s(e, "id").trim().is_empty() || !s(e, "name").trim().is_empty())
+            .cloned()
+            .collect()
+    } else if let Some(avail) = acct_quota["availableModels"].as_array() {
+        avail
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| json!({"id": m, "name": m}))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let last_err = s(acct_quota, "modelCatalogLastError").trim().to_string();
+    if models_arr.is_empty() && last_err.is_empty() {
+        return None;
+    }
+    let families = summarize_model_families_from_acct(acct_quota);
+    let updated_at = s(acct_quota, "modelCatalogUpdatedAt").to_string();
+    let updated_ep = acct_quota["modelCatalogUpdatedEpoch"].as_i64().unwrap_or(0);
+    let age_secs = (updated_ep > 0 && now_ep > 0).then(|| (now_ep - updated_ep).max(0));
+    let stale = updated_ep > 0 && now_ep > 0 && now_ep - updated_ep >= MODEL_CATALOG_TTL_SECS;
+    let agy_ver = s(acct_quota, "modelCatalogAgyVersion").trim().to_string();
+    let mut out = json!({
+        "count": models_arr.len(),
+        "families": families,
+        "models": models_arr,
+        "updatedAt": updated_at,
+        "updatedEpoch": updated_ep,
+        "ageSeconds": age_secs,
+        "stale": stale,
+    });
+    if !agy_ver.is_empty() {
+        out["agyVersion"] = json!(agy_ver);
+    }
+    if !last_err.is_empty() {
+        out["lastError"] = json!(last_err);
+    }
+    Some(out)
+}
+
+fn format_slot_catalog_summary_text(acct_quota: &Value, now_ep: i64) -> String {
+    let families = summarize_model_families_from_acct(acct_quota);
+    let updated_ep = acct_quota["modelCatalogUpdatedEpoch"].as_i64().unwrap_or(0);
+    let updated_at = s(acct_quota, "modelCatalogUpdatedAt").trim();
+    let last_err = s(acct_quota, "modelCatalogLastError").trim();
+    if families.is_empty() {
+        if !last_err.is_empty() {
+            return format!("未查询（上次失败：{last_err}）");
+        }
+        return "未查询".to_string();
+    }
+    let time_part = if updated_ep > 0 && now_ep > 0 {
+        let age = format_age_compact((now_ep - updated_ep).max(0));
+        let stale_tag = if now_ep - updated_ep >= MODEL_CATALOG_TTL_SECS {
+            "，已过期"
+        } else {
+            ""
+        };
+        if !updated_at.is_empty() {
+            format!("{age}{stale_tag} @ {updated_at}")
+        } else {
+            format!("{age}{stale_tag}")
+        }
+    } else if !updated_at.is_empty() {
+        updated_at.to_string()
+    } else {
+        "时间未知".to_string()
+    };
+    let err_part = if !last_err.is_empty() {
+        format!("；上次刷新失败：{last_err}")
+    } else {
+        String::new()
+    };
+    format!("{}（{time_part}{err_part}）", families.join(", "))
+}
+
+/// Pre-dispatch check against cached `agy` model catalogs:
+/// - Rejects with a detailed per-account catalog listing when NO healthy account has `(model, thinking)`.
+/// - In fixed mode (`use <id>`), also rejects when the fixed target (and sticky pinned account, if any)
+///   lacks `(model, thinking)` and points out which other slots have it.
+pub(crate) fn preflight_agy_model_catalog_check_in(
+    root: &Path,
+    state: &Value,
+    quota_cache: &Value,
+    model: &str,
+    thinking: &str,
+    pinned_id: Option<&str>,
     now_ep: i64,
 ) -> Res<()> {
-    record_account_model_catalog_in(
-        &state_dir(),
-        account_id,
-        missing_model,
-        available_models,
-        now_ep,
+    if !crate::agy::is_agy(model) {
+        return Ok(());
+    }
+    let eff_model = effective_agy_model_id(model, thinking);
+    if eff_model.is_empty() {
+        return Ok(());
+    }
+    let mut all_ids: Vec<String> = state["accounts"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    all_ids.sort();
+    if all_ids.is_empty() {
+        return Ok(());
+    }
+    let healthy: Vec<String> = all_ids
+        .iter()
+        .filter(|id| check_slot_health(root, state, quota_cache, id).is_ok())
+        .cloned()
+        .collect();
+    if healthy.is_empty() {
+        return Ok(());
+    }
+    let active_id = state["active"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let supporting: Vec<String> = healthy
+        .iter()
+        .filter(|id| !acct_known_missing_model(&quota_cache["accounts"][id.as_str()], model, thinking, now_ep))
+        .cloned()
+        .collect();
+
+    let format_catalog_lines = || -> String {
+        healthy
+            .iter()
+            .map(|id| {
+                let mark = if active_id.as_deref() == Some(id.as_str()) {
+                    "*"
+                } else {
+                    " "
+                };
+                let desc = format_slot_catalog_summary_text(&quota_cache["accounts"][id.as_str()], now_ep);
+                format!("  {mark} {id}：{desc}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    if supporting.is_empty() {
+        return Err(format!(
+            "没有 agy 账号支持所选模型 {eff_model}：\n{}\n请更换模型或检查账号订阅；查看详情：`delegate agy account status`。",
+            format_catalog_lines()
+        ));
+    }
+
+    if !is_auto_mode_state(state) {
+        let pin = pinned_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(pin_id) = pin {
+            let pin_missing = healthy.iter().any(|h| h == pin_id)
+                && acct_known_missing_model(&quota_cache["accounts"][pin_id], model, thinking, now_ep);
+            let act_can_take_over = active_id.as_deref().is_some_and(|act| {
+                act != pin_id && supporting.iter().any(|s| s == act)
+            });
+            if pin_missing && !act_can_take_over {
+                let act_note = match active_id.as_deref() {
+                    Some(act) if act != pin_id => format!("且当前固定号 {act} 也不含该模型"),
+                    _ => "且当前为固定号模式".to_string(),
+                };
+                return Err(format!(
+                    "原账号 {pin_id} 不含所选模型 {eff_model}（{act_note}；可用账号：{}）：\n{}\n可运行 `delegate agy account use {}` 或 `delegate agy account use auto` 后重试。",
+                    supporting.join(", "),
+                    format_catalog_lines(),
+                    supporting[0]
+                ));
+            }
+        } else if let Some(ref act) = active_id {
+            if healthy.iter().any(|h| h == act)
+                && acct_known_missing_model(&quota_cache["accounts"][act.as_str()], model, thinking, now_ep)
+            {
+                return Err(format!(
+                    "当前固定 agy 账号 {act} 不含所选模型 {eff_model}（可用账号：{}）：\n{}\n可运行 `delegate agy account use {}` 或 `delegate agy account use auto` 后重试。",
+                    supporting.join(", "),
+                    format_catalog_lines(),
+                    supporting[0]
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Ensure `agy` model catalogs are ready (sync if missing/version-changed; background if stale)
+/// and reject early when no eligible account supports `(model, thinking)`.
+pub fn preflight_agy_model_for_dispatch(
+    model: &str,
+    thinking: &str,
+    pinned_id: Option<&str>,
+) -> Res<()> {
+    if !crate::agy::is_agy(model) {
+        return Ok(());
+    }
+    let root = accounts_root();
+    if !accounts_meta_path(&root).is_file() {
+        return Ok(());
+    }
+    let state = load_state(&root);
+    if state["accounts"].as_object().is_none_or(Map::is_empty) {
+        return Ok(());
+    }
+    let cache = ensure_model_catalogs_ready();
+    preflight_agy_model_catalog_check_in(
+        &root,
+        &state,
+        &cache,
+        model,
+        thinking,
+        pinned_id,
+        epoch() as i64,
     )
 }
 
@@ -6345,11 +7432,43 @@ pub fn select_account_for_new_session(
     cfg: &AgyAutoSwitchConfig,
     now_ep: i64,
 ) -> AutoSwitchDecision {
+    select_account_for_new_session_in(
+        root,
+        state,
+        quota_cache,
+        pool_current,
+        running_writers,
+        model,
+        "",
+        false,
+        cfg,
+        now_ep,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_account_for_new_session_in(
+    root: &Path,
+    state: &Value,
+    quota_cache: &Value,
+    pool_current: &BTreeMap<QuotaPool, String>,
+    running_writers: &BTreeMap<(String, QuotaPool), usize>,
+    model: &str,
+    thinking: &str,
+    check_catalog: bool,
+    cfg: &AgyAutoSwitchConfig,
+    now_ep: i64,
+) -> AutoSwitchDecision {
     let active_id = state["active"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let pool = classify_model_pool(model);
+    let eff_model = if check_catalog {
+        effective_agy_model_id(model, thinking)
+    } else {
+        String::new()
+    };
 
     let mut all_ids: Vec<String> = state["accounts"]
         .as_object()
@@ -6373,6 +7492,20 @@ pub fn select_account_for_new_session(
     }
 
     if all_ids.len() <= 1 {
+        if check_catalog && !eff_model.is_empty() {
+            if let Some(ref act) = active_id {
+                if acct_known_missing_model(&quota_cache["accounts"][act], model, thinking, now_ep) {
+                    return AutoSwitchDecision {
+                        selected_id: None,
+                        current_before: Some(act.clone()),
+                        pool,
+                        pointer_changed: false,
+                        switched: None,
+                        reason: format!("全部账号均不含 {eff_model}"),
+                    };
+                }
+            }
+        }
         return AutoSwitchDecision {
             selected_id: active_id.clone(),
             current_before: active_id,
@@ -6383,13 +7516,13 @@ pub fn select_account_for_new_session(
         };
     }
 
-    let healthy: Vec<String> = all_ids
+    let all_healthy: Vec<String> = all_ids
         .iter()
         .filter(|id| check_slot_health(root, state, quota_cache, id).is_ok())
         .cloned()
         .collect();
 
-    if healthy.is_empty() {
+    if all_healthy.is_empty() {
         return AutoSwitchDecision {
             selected_id: active_id.clone(),
             current_before: active_id,
@@ -6400,9 +7533,42 @@ pub fn select_account_for_new_session(
         };
     }
 
+    let healthy: Vec<String> = if check_catalog && !eff_model.is_empty() {
+        all_healthy
+            .iter()
+            .filter(|id| {
+                !acct_known_missing_model(&quota_cache["accounts"][id.as_str()], model, thinking, now_ep)
+            })
+            .cloned()
+            .collect()
+    } else {
+        all_healthy.clone()
+    };
+
+    if healthy.is_empty() {
+        return AutoSwitchDecision {
+            selected_id: None,
+            current_before: active_id,
+            pool,
+            pointer_changed: false,
+            switched: None,
+            reason: format!("全部健康账号均不含 {eff_model}"),
+        };
+    }
+
+    let prior_ptr = pool
+        .and_then(|p| pool_current.get(&p).cloned())
+        .filter(|id| all_healthy.iter().any(|h| h == id))
+        .or_else(|| active_id.clone());
+    let prior_missing_model = check_catalog
+        && !eff_model.is_empty()
+        && prior_ptr.as_deref().is_some_and(|pid| {
+            all_healthy.iter().any(|h| h == pid) && !healthy.iter().any(|h| h == pid)
+        });
+
     if healthy.len() == 1 {
         let only = healthy[0].clone();
-        if active_id.as_deref() == Some(only.as_str()) {
+        if !prior_missing_model && active_id.as_deref() == Some(only.as_str()) {
             return AutoSwitchDecision {
                 selected_id: Some(only.clone()),
                 current_before: Some(only),
@@ -6412,7 +7578,22 @@ pub fn select_account_for_new_session(
                 reason: "仅 1 个可用健康账号，保持不变".to_string(),
             };
         }
-        let from = active_id.clone().unwrap_or_else(|| only.clone());
+        let from = prior_ptr.clone().unwrap_or_else(|| only.clone());
+        if from == only {
+            return AutoSwitchDecision {
+                selected_id: Some(only.clone()),
+                current_before: Some(only),
+                pool,
+                pointer_changed: false,
+                switched: None,
+                reason: "仅 1 个可用健康账号，保持不变".to_string(),
+            };
+        }
+        let reason = if prior_missing_model {
+            format!("{from} 不含 {eff_model}，改用 {only}")
+        } else {
+            "仅 1 个健康可用号（原号不可用）".to_string()
+        };
         return AutoSwitchDecision {
             selected_id: Some(only.clone()),
             current_before: Some(from.clone()),
@@ -6422,18 +7603,18 @@ pub fn select_account_for_new_session(
                 kind: "auto".to_string(),
                 from,
                 to: only,
-                model: None,
-                reason: "仅 1 个健康可用号（原号不可用）".to_string(),
+                model: prior_missing_model.then(|| eff_model.clone()),
+                reason: reason.clone(),
                 pool: pool.map(|p| p.key().to_string()),
                 from_quota: None,
                 to_quota: None,
                 cache_age_secs: None,
             }),
-            reason: "仅 1 个健康可用号（原号不可用）".to_string(),
+            reason,
         };
     }
 
-    // Unknown model: stay on `active_id` unless it is at 0%, and NEVER overwrite `poolCurrent`.
+    // Unknown model: stay on `active_id` unless it is at 0% (or excluded by catalog), and NEVER overwrite `poolCurrent`.
     let Some(pool) = pool else {
         let base = active_id
             .as_ref()
@@ -6442,6 +7623,28 @@ pub fn select_account_for_new_session(
             .unwrap_or_else(|| healthy[0].clone());
         let base_zero = slot_has_any_zero_entry(&quota_cache["accounts"][&base], now_ep);
         if !base_zero {
+            if prior_missing_model {
+                let from = prior_ptr.unwrap_or_else(|| base.clone());
+                let reason = format!("未知模型池：{from} 不含 {eff_model}，改用 {base}（不改池指针）");
+                return AutoSwitchDecision {
+                    selected_id: Some(base.clone()),
+                    current_before: Some(from.clone()),
+                    pool: None,
+                    pointer_changed: false,
+                    switched: Some(AgyAccountSwitch {
+                        kind: "auto".to_string(),
+                        from,
+                        to: base,
+                        model: Some(eff_model),
+                        reason: reason.clone(),
+                        pool: None,
+                        from_quota: None,
+                        to_quota: None,
+                        cache_age_secs: None,
+                    }),
+                    reason,
+                };
+            }
             return AutoSwitchDecision {
                 selected_id: Some(base.clone()),
                 current_before: Some(base),
@@ -6455,17 +7658,22 @@ pub fn select_account_for_new_session(
             .iter()
             .find(|id| *id != &base && !slot_has_any_zero_entry(&quota_cache["accounts"][id.as_str()], now_ep))
         {
-            let reason = format!("未知模型池：{base} 存在 0% 池，改用 {alt}（不改池指针）");
+            let from = if prior_missing_model {
+                prior_ptr.unwrap_or_else(|| base.clone())
+            } else {
+                base.clone()
+            };
+            let reason = format!("未知模型池：{from} 不可用/存在 0% 池，改用 {alt}（不改池指针）");
             return AutoSwitchDecision {
                 selected_id: Some(alt.clone()),
-                current_before: Some(base.clone()),
+                current_before: Some(from.clone()),
                 pool: None,
                 pointer_changed: false,
                 switched: Some(AgyAccountSwitch {
                     kind: "auto".to_string(),
-                    from: base,
+                    from,
                     to: alt.clone(),
-                    model: None,
+                    model: prior_missing_model.then_some(eff_model),
                     reason: reason.clone(),
                     pool: None,
                     from_quota: None,
@@ -6485,7 +7693,7 @@ pub fn select_account_for_new_session(
         };
     };
 
-    // Known pool: resolve current pointer (defaulting to active_id if unset or unhealthy).
+    // Known pool: resolve current pointer (defaulting to active_id if unset or unhealthy/missing model).
     let stored_ptr = pool_current.get(&pool).cloned();
     let current_id = stored_ptr
         .as_ref()
@@ -6531,29 +7739,42 @@ pub fn select_account_for_new_session(
                 .then_with(|| id_a.cmp(id_b))
         });
         let (best_id, best_eval) = higher.remove(0);
-        let reason = format!(
-            "{} {}档（{}），改用 {}档 {}（{}）",
-            current_id,
-            cur_eval.tier.label_zh(),
-            cur_eval.format_short(),
-            best_eval.tier.label_zh(),
-            best_id,
-            best_eval.format_short(),
-        );
+        let from_id = if prior_missing_model {
+            prior_ptr.clone().unwrap_or_else(|| current_id.clone())
+        } else {
+            current_id.clone()
+        };
+        let reason = if prior_missing_model {
+            format!(
+                "{from_id} 不含 {eff_model}，改用 {}档 {best_id}（{}）",
+                best_eval.tier.label_zh(),
+                best_eval.format_short(),
+            )
+        } else {
+            format!(
+                "{} {}档（{}），改用 {}档 {}（{}）",
+                current_id,
+                cur_eval.tier.label_zh(),
+                cur_eval.format_short(),
+                best_eval.tier.label_zh(),
+                best_id,
+                best_eval.format_short(),
+            )
+        };
         let switched = AgyAccountSwitch {
             kind: "auto".to_string(),
-            from: current_id.clone(),
+            from: from_id.clone(),
             to: best_id.clone(),
-            model: None,
+            model: prior_missing_model.then(|| eff_model.clone()),
             reason: reason.clone(),
             pool: Some(pool.key().to_string()),
-            from_quota: Some(cur_eval.to_quota_json()),
+            from_quota: (!prior_missing_model).then(|| cur_eval.to_quota_json()),
             to_quota: Some(best_eval.to_quota_json()),
             cache_age_secs: cur_eval.cache_age_secs.or(best_eval.cache_age_secs),
         };
         return AutoSwitchDecision {
             selected_id: Some(best_id),
-            current_before: Some(current_id),
+            current_before: Some(from_id),
             pool: Some(pool),
             pointer_changed: true,
             switched: Some(switched),
@@ -6577,25 +7798,37 @@ pub fn select_account_for_new_session(
         if !better_red.is_empty() {
             better_red.sort_by(|(id_a, _, ka), (id_b, _, kb)| kb.cmp(ka).then_with(|| id_a.cmp(id_b)));
             let (best_id, best_eval, _) = better_red.remove(0);
-            let reason = format!(
-                "双红档：{current_id}（{}），改用 {best_id}（{}）",
-                cur_eval.format_short(),
-                best_eval.format_short(),
-            );
+            let from_id = if prior_missing_model {
+                prior_ptr.clone().unwrap_or_else(|| current_id.clone())
+            } else {
+                current_id.clone()
+            };
+            let reason = if prior_missing_model {
+                format!(
+                    "{from_id} 不含 {eff_model}，改用 {best_id}（{}）",
+                    best_eval.format_short(),
+                )
+            } else {
+                format!(
+                    "双红档：{current_id}（{}），改用 {best_id}（{}）",
+                    cur_eval.format_short(),
+                    best_eval.format_short(),
+                )
+            };
             let switched = AgyAccountSwitch {
                 kind: "auto".to_string(),
-                from: current_id.clone(),
+                from: from_id.clone(),
                 to: best_id.clone(),
-                model: None,
+                model: prior_missing_model.then(|| eff_model.clone()),
                 reason: reason.clone(),
                 pool: Some(pool.key().to_string()),
-                from_quota: Some(cur_eval.to_quota_json()),
+                from_quota: (!prior_missing_model).then(|| cur_eval.to_quota_json()),
                 to_quota: Some(best_eval.to_quota_json()),
                 cache_age_secs: cur_eval.cache_age_secs.or(best_eval.cache_age_secs),
             };
             return AutoSwitchDecision {
                 selected_id: Some(best_id),
-                current_before: Some(current_id),
+                current_before: Some(from_id),
                 pool: Some(pool),
                 pointer_changed: true,
                 switched: Some(switched),
@@ -6604,7 +7837,36 @@ pub fn select_account_for_new_session(
         }
     }
 
-    // 3. Same tier (Green/Green or Yellow/Yellow) or tied Red: stay on current pointer!
+    // 3. Same tier (Green/Green or Yellow/Yellow) or tied Red: stay on current pointer
+    // (or record switch if prior pointer lacked the model).
+    if prior_missing_model {
+        let from_id = prior_ptr.unwrap_or_else(|| current_id.clone());
+        let reason = format!(
+            "{from_id} 不含 {eff_model}，改用 {}档 {current_id}（{}）",
+            cur_eval.tier.label_zh(),
+            cur_eval.format_short(),
+        );
+        let switched = AgyAccountSwitch {
+            kind: "auto".to_string(),
+            from: from_id.clone(),
+            to: current_id.clone(),
+            model: Some(eff_model),
+            reason: reason.clone(),
+            pool: Some(pool.key().to_string()),
+            from_quota: None,
+            to_quota: Some(cur_eval.to_quota_json()),
+            cache_age_secs: cur_eval.cache_age_secs,
+        };
+        return AutoSwitchDecision {
+            selected_id: Some(current_id),
+            current_before: Some(from_id),
+            pool: Some(pool),
+            pointer_changed: true,
+            switched: Some(switched),
+            reason,
+        };
+    }
+
     let reason = format!(
         "维持当前号 {current_id}：{}档（{}），无严格更高档备选",
         cur_eval.tier.label_zh(),
@@ -6624,6 +7886,7 @@ pub fn select_account_for_new_session(
 /// - When `require_non_red == true` (reviewer): only accepts Green or Yellow candidates.
 /// - When `require_non_red == false` (writer/read-only): prefers Green > Yellow, or Red with `5h > 0`
 ///   and not passively exhausted.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn select_handoff_target_in(
     root: &Path,
@@ -6632,6 +7895,33 @@ pub fn select_handoff_target_in(
     running_writers: &BTreeMap<(String, QuotaPool), usize>,
     from_id: &str,
     model: &str,
+    cfg: &AgyAutoSwitchConfig,
+    now_ep: i64,
+    require_non_red: bool,
+) -> Option<String> {
+    select_handoff_target_with_thinking_in(
+        root,
+        state,
+        quota_cache,
+        running_writers,
+        from_id,
+        model,
+        "",
+        cfg,
+        now_ep,
+        require_non_red,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_handoff_target_with_thinking_in(
+    root: &Path,
+    state: &Value,
+    quota_cache: &Value,
+    running_writers: &BTreeMap<(String, QuotaPool), usize>,
+    from_id: &str,
+    model: &str,
+    thinking: &str,
     cfg: &AgyAutoSwitchConfig,
     now_ep: i64,
     require_non_red: bool,
@@ -6646,7 +7936,11 @@ pub fn select_handoff_target_in(
     all_ids.sort();
     let candidates: Vec<String> = all_ids
         .into_iter()
-        .filter(|id| id != from_id && check_slot_health(root, state, quota_cache, id).is_ok())
+        .filter(|id| {
+            id != from_id
+                && check_slot_health(root, state, quota_cache, id).is_ok()
+                && !acct_known_missing_model(&quota_cache["accounts"][id], model, thinking, now_ep)
+        })
         .collect();
     if candidates.is_empty() {
         return None;
@@ -6697,6 +7991,7 @@ pub fn select_handoff_target_in(
 pub fn select_handoff_target(
     from_id: &str,
     model: &str,
+    thinking: &str,
     exclude_run: Option<&Path>,
     require_non_red: bool,
 ) -> Option<String> {
@@ -6709,13 +8004,14 @@ pub fn select_handoff_target(
     let state = load_state(&root);
     let quota_cache = load_quota_cache_in(&state_root);
     let running = count_running_writers(&state_root, exclude_run);
-    select_handoff_target_in(
+    select_handoff_target_with_thinking_in(
         &root,
         &state,
         &quota_cache,
         &running,
         from_id,
         model,
+        thinking,
         &cfg,
         epoch() as i64,
         require_non_red,
@@ -7014,7 +8310,7 @@ impl AgyCredOverlay {
     /// NEVER triggers automatic account selection or quota refresh (used by `probe` and
     /// explicit active-slot tooling).
     pub fn prepare_active() -> Res<(Option<String>, Option<Self>)> {
-        let prep = Self::prepare_for_session_with_opts(None, "", false, None, None)?;
+        let prep = Self::prepare_for_session_with_opts(None, "", "", false, None, None)?;
         Ok((prep.account_id, prep.overlay))
     }
 
@@ -7022,13 +8318,14 @@ impl AgyCredOverlay {
     /// NEVER triggering automatic account selection or quota refresh (used by `AuthRefresh` probe).
     pub fn prepare_for_account(account_id: Option<&str>) -> Res<(Option<String>, Option<Self>)> {
         let pinned = account_id.map(str::trim).filter(|s| !s.is_empty());
-        let prep = Self::prepare_for_session_with_opts(pinned, "", false, None, None)?;
+        let prep = Self::prepare_for_session_with_opts(pinned, "", "", false, None, None)?;
         Ok((prep.account_id, prep.overlay))
     }
 
     pub fn prepare_for_session_with_opts(
         pinned_id: Option<&str>,
         model: &str,
+        thinking: &str,
         allow_auto_switch: bool,
         preferred_account: Option<&str>,
         current_run_dir: Option<&Path>,
@@ -7049,6 +8346,12 @@ impl AgyCredOverlay {
         let cfg = load_agy_auto_switch_config();
         let pinned = pinned_id.map(str::trim).filter(|s| !s.is_empty());
         let preferred = preferred_account.map(str::trim).filter(|s| !s.is_empty());
+
+        // Ensure model catalogs are ready BEFORE taking `accounts/.lock` (fast no-op when
+        // already populated; sync on missing/version-changed, background on stale).
+        if allow_auto_switch && crate::agy::is_agy(model) {
+            let _ = ensure_model_catalogs_ready();
+        }
 
         // Lazy singleflight quota refresh BEFORE taking `accounts/.lock` (only for new sessions
         // in `auto` mode with >= 2 configured slots).
@@ -7075,9 +8378,11 @@ impl AgyCredOverlay {
                     let cur_opts = QuotaRefreshOptions::auto_stale(min_secs, Some(vec![cid.clone()]));
                     let fresh = !slot_needs_refresh(&root, &pre_cache, cid, now_ep, &cur_opts);
                     let healthy = check_slot_health(&root, &pre_state, &pre_cache, cid).is_ok();
+                    let has_model =
+                        !acct_known_missing_model(&pre_cache["accounts"][cid], model, thinking, now_ep);
                     let k = running.get(&(cid.clone(), p)).copied().unwrap_or(0);
                     let eval = evaluate_slot_pool(&pre_cache["accounts"][cid], p, &cfg, k, now_ep);
-                    fresh && healthy && eval.tier == QuotaTier::Green
+                    fresh && healthy && has_model && eval.tier == QuotaTier::Green
                 } else {
                     false
                 };
@@ -7094,6 +8399,12 @@ impl AgyCredOverlay {
                     let now_green = if let (Some(ref cid), Some(p)) = (&current_id, pool) {
                         let healthy =
                             check_slot_health(&root, &pre_state, &after_cur_cache, cid).is_ok();
+                        let has_model = !acct_known_missing_model(
+                            &after_cur_cache["accounts"][cid],
+                            model,
+                            thinking,
+                            after_now,
+                        );
                         let k = running.get(&(cid.clone(), p)).copied().unwrap_or(0);
                         let eval = evaluate_slot_pool(
                             &after_cur_cache["accounts"][cid],
@@ -7102,7 +8413,7 @@ impl AgyCredOverlay {
                             k,
                             after_now,
                         );
-                        healthy && eval.tier == QuotaTier::Green
+                        healthy && has_model && eval.tier == QuotaTier::Green
                     } else {
                         false
                     };
@@ -7124,6 +8435,7 @@ impl AgyCredOverlay {
             pinned,
             preferred,
             model,
+            thinking,
             allow_auto_switch,
             &cfg,
             &quota_cache,
@@ -7150,6 +8462,7 @@ impl AgyCredOverlay {
             real_xdg_config,
             None,
             None,
+            "",
             "",
             false,
             &AgyAutoSwitchConfig::default(),
@@ -7178,6 +8491,7 @@ impl AgyCredOverlay {
             pinned_id,
             None,
             model,
+            "",
             false,
             &AgyAutoSwitchConfig::default(),
             quota_cache,
@@ -7196,6 +8510,7 @@ impl AgyCredOverlay {
         pinned_id: Option<&str>,
         preferred_account: Option<&str>,
         model: &str,
+        thinking: &str,
         allow_auto_switch: bool,
         auto_cfg: &AgyAutoSwitchConfig,
         quota_cache: &Value,
@@ -7257,16 +8572,29 @@ impl AgyCredOverlay {
                 (active_id.clone(), None)
             }
         } else if allow_auto_switch && is_auto_mode_state(&state) {
-            let decision = select_account_for_new_session(
+            let decision = select_account_for_new_session_in(
                 root,
                 &state,
                 quota_cache,
                 pool_current,
                 running_writers,
                 model,
+                thinking,
+                true,
                 auto_cfg,
                 now_ep,
             );
+            if decision.selected_id.is_none() {
+                preflight_agy_model_catalog_check_in(
+                    root,
+                    &state,
+                    quota_cache,
+                    model,
+                    thinking,
+                    None,
+                    now_ep,
+                )?;
+            }
             if decision.pointer_changed {
                 if let (Some(p), Some(ref sel)) = (decision.pool, &decision.selected_id) {
                     pointer_update = Some((p, sel.clone()));
@@ -7489,7 +8817,32 @@ fn is_executable_file(p: &Path) -> bool {
         && fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
 
-pub(crate) fn resolve_agy_bin(explicit: Option<&str>) -> Res<PathBuf> {
+fn is_home_agy_wrapper(candidate: &Path, home_dir: &Path) -> bool {
+    let default_entry = home_dir.join(".local/bin/agy");
+    if candidate == default_entry {
+        return true;
+    }
+    if let (Ok(c_canon), Ok(e_canon)) = (fs::canonicalize(candidate), fs::canonicalize(&default_entry)) {
+        if c_canon == e_canon {
+            return true;
+        }
+    }
+    if fs::metadata(candidate).is_ok_and(|m| m.len() <= 4096) {
+        if let Ok(text) = fs::read_to_string(candidate) {
+            if text.starts_with("#!") && (text.contains("libexec/agy") || text.contains("agy-swap")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_agy_bin_in(
+    explicit: Option<&str>,
+    env_bin: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
+    home_dir: &Path,
+) -> Res<PathBuf> {
     if let Some(p) = explicit.filter(|s| !s.trim().is_empty()) {
         let pb = PathBuf::from(p);
         if is_executable_file(&pb) {
@@ -7497,30 +8850,37 @@ pub(crate) fn resolve_agy_bin(explicit: Option<&str>) -> Res<PathBuf> {
         }
         return Err(format!("--agy-bin is not executable: {}", pb.display()));
     }
-    if let Ok(env_bin) = env::var("DELEGATE_AGY_BIN") {
-        let trimmed = env_bin.trim();
-        if !trimmed.is_empty() {
-            let pb = PathBuf::from(trimmed);
-            if is_executable_file(&pb) {
-                return Ok(pb);
-            }
-            return Err(format!("DELEGATE_AGY_BIN is not executable: {}", pb.display()));
+    if let Some(trimmed) = env_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(trimmed);
+        if is_executable_file(&pb) {
+            return Ok(pb);
         }
+        return Err(format!("DELEGATE_AGY_BIN is not executable: {}", pb.display()));
     }
-    // Prefer real binary under ~/.local/libexec/agy when present to bypass any legacy wrapper.
-    let libexec = home().join(".local/libexec/agy");
-    if is_executable_file(&libexec) {
-        return Ok(libexec);
-    }
-    if let Some(paths) = env::var_os("PATH") {
-        for dir in env::split_paths(&paths) {
+    let libexec = home_dir.join(".local/libexec/agy");
+    if let Some(paths) = path_env {
+        for dir in env::split_paths(paths) {
             let candidate = dir.join("agy");
             if is_executable_file(&candidate) {
+                // Bypass `~/.local/bin/agy` or any shell wrapper pointing at `$HOME/.local/libexec/agy`
+                // (which fails with exit 127 inside a clean TempHome), while honoring explicit PATH overrides.
+                if is_home_agy_wrapper(&candidate, home_dir) && is_executable_file(&libexec) {
+                    return Ok(libexec);
+                }
                 return Ok(candidate);
             }
         }
     }
+    if is_executable_file(&libexec) {
+        return Ok(libexec);
+    }
     Err("could not locate executable `agy` (checked ~/.local/libexec/agy and PATH; override with --agy-bin)".into())
+}
+
+pub(crate) fn resolve_agy_bin(explicit: Option<&str>) -> Res<PathBuf> {
+    let env_bin = env::var("DELEGATE_AGY_BIN").ok();
+    let path_env = env::var_os("PATH");
+    resolve_agy_bin_in(explicit, env_bin.as_deref(), path_env.as_deref(), &home())
 }
 
 fn print_duplicate_quota_warnings(snap: &Value) {
@@ -7697,14 +9057,87 @@ fn detect_bare_running_agy_for_home(home_dir: &Path) -> Vec<RunningAgy> {
         .collect()
 }
 
+fn format_model_catalog_brief(mc: &Value) -> String {
+    if !mc.is_object() {
+        return String::new();
+    }
+    let families: Vec<&str> = mc["families"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let age = mc["ageSeconds"]
+        .as_i64()
+        .map(format_age_compact)
+        .unwrap_or_default();
+    let last_err = s(mc, "lastError").trim();
+    if families.is_empty() {
+        if !last_err.is_empty() {
+            return format!(" models[err:{last_err}]");
+        }
+        return String::new();
+    }
+    let shown = if families.len() > 4 {
+        format!("{} 等{}族", families[..4].join("/"), families.len())
+    } else {
+        families.join("/")
+    };
+    let stale_tag = if b(mc, "stale") { ",过期" } else { "" };
+    if age.is_empty() {
+        format!(" models[{shown}]")
+    } else {
+        format!(" models[{shown} · {age}{stale_tag}]")
+    }
+}
+
+fn format_model_catalog_status_line(item: &Value) -> String {
+    let mc = &item["modelCatalog"];
+    if !mc.is_object() {
+        return "未查询".to_string();
+    }
+    let families: Vec<&str> = mc["families"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let count = mc["count"].as_u64().unwrap_or(0);
+    let updated_at = s(mc, "updatedAt").trim();
+    let age = mc["ageSeconds"]
+        .as_i64()
+        .map(format_age_compact)
+        .unwrap_or_default();
+    let stale_tag = if b(mc, "stale") { "，已过期" } else { "" };
+    let last_err = s(mc, "lastError").trim();
+    if families.is_empty() {
+        if !last_err.is_empty() {
+            return format!("未查询（上次失败：{last_err}）");
+        }
+        return "未查询".to_string();
+    }
+    let time_part = match (!age.is_empty(), !updated_at.is_empty()) {
+        (true, true) => format!("{age}{stale_tag} @ {updated_at}"),
+        (true, false) => format!("{age}{stale_tag}"),
+        (false, true) => updated_at.to_string(),
+        (false, false) => "时间未知".to_string(),
+    };
+    let err_part = if !last_err.is_empty() {
+        format!("；上次刷新失败：{last_err}")
+    } else {
+        String::new()
+    };
+    format!("{}（{count} models, {time_part}{err_part}）", families.join(", "))
+}
+
 fn cmd_list(args: &[String]) -> Res<i32> {
-    let usage = "delegate agy account list [--quota|--quota-if-stale] [--agy-bin PATH] [--json]";
-    let (pos, flags, kv) =
-        parse_simple(usage, args, &["--json", "--quota", "--quota-if-stale"], &["--agy-bin"])?;
+    let usage = "delegate agy account list [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]";
+    let (pos, flags, kv) = parse_simple(
+        usage,
+        args,
+        &["--json", "--quota", "--quota-if-stale", "--models"],
+        &["--agy-bin"],
+    )?;
     if !pos.is_empty() {
         return Err(unrecognized_arg(
             &pos.join(" "),
-            &["--json", "--quota", "--quota-if-stale", "--agy-bin"],
+            &["--json", "--quota", "--quota-if-stale", "--models", "--agy-bin"],
             usage,
         ));
     }
@@ -7712,6 +9145,10 @@ fn cmd_list(args: &[String]) -> Res<i32> {
         refresh_all_quotas(value(&kv, "--agy-bin"))?;
     } else if has(&flags, "--quota-if-stale") {
         refresh_stale_quotas(value(&kv, "--agy-bin"), None)?;
+    }
+    if has(&flags, "--models") {
+        let opts = ModelCatalogRefreshOptions::forced(None, None);
+        refresh_model_catalogs_singleflight(value(&kv, "--agy-bin"), &opts)?;
     }
     let snap = snapshot_json();
     if has(&flags, "--json") {
@@ -7779,7 +9216,8 @@ fn cmd_list(args: &[String]) -> Res<i32> {
                 format!(" rem({})", note_bits.join(","))
             }
         };
-        println!("  {mark} {id:<16} {email:<30} last_used={last_str} files={files}{usage_part}{quota_part}{label_part}");
+        let models_part = format_model_catalog_brief(&item["modelCatalog"]);
+        println!("  {mark} {id:<16} {email:<30} last_used={last_str} files={files}{usage_part}{quota_part}{models_part}{label_part}");
     }
     // Always list the virtual `auto` slot row and mark `*` when selected.
     let auto_mark = if is_auto { "*" } else { " " };
@@ -7809,13 +9247,17 @@ fn cmd_list(args: &[String]) -> Res<i32> {
 }
 
 fn cmd_status(args: &[String]) -> Res<i32> {
-    let usage = "delegate agy account status [--quota|--quota-if-stale] [--agy-bin PATH] [--json]";
-    let (pos, flags, kv) =
-        parse_simple(usage, args, &["--json", "--quota", "--quota-if-stale"], &["--agy-bin"])?;
+    let usage = "delegate agy account status [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]";
+    let (pos, flags, kv) = parse_simple(
+        usage,
+        args,
+        &["--json", "--quota", "--quota-if-stale", "--models"],
+        &["--agy-bin"],
+    )?;
     if !pos.is_empty() {
         return Err(unrecognized_arg(
             &pos.join(" "),
-            &["--json", "--quota", "--quota-if-stale", "--agy-bin"],
+            &["--json", "--quota", "--quota-if-stale", "--models", "--agy-bin"],
             usage,
         ));
     }
@@ -7823,6 +9265,10 @@ fn cmd_status(args: &[String]) -> Res<i32> {
         refresh_all_quotas(value(&kv, "--agy-bin"))?;
     } else if has(&flags, "--quota-if-stale") {
         refresh_stale_quotas(value(&kv, "--agy-bin"), None)?;
+    }
+    if has(&flags, "--models") {
+        let opts = ModelCatalogRefreshOptions::forced(None, None);
+        refresh_model_catalogs_singleflight(value(&kv, "--agy-bin"), &opts)?;
     }
     let snap = snapshot_json();
     if has(&flags, "--json") {
@@ -7942,6 +9388,14 @@ fn cmd_status(args: &[String]) -> Res<i32> {
                 };
                 println!("quota note ({prio}): {}", parts.join(", "));
             }
+        }
+    }
+    if !accounts.is_empty() {
+        println!("model catalogs:");
+        for item in &accounts {
+            let mark = if b(item, "active") { "*" } else { " " };
+            let id = s(item, "id");
+            println!("  {mark} {id}: {}", format_model_catalog_status_line(item));
         }
     }
     println!("total slots: {}", accounts.len());
@@ -9477,35 +10931,67 @@ fn cmd_note(args: &[String]) -> Res<i32> {
     Ok(0)
 }
 
-fn resolve_pick_model_alias(raw: &str) -> String {
+fn resolve_pick_model_alias_from_docs(
+    raw: &str,
+    repo_doc: Option<&Value>,
+    user_doc: Option<&Value>,
+) -> (String, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return (String::new(), None);
     }
-    // Try repo `.delegate.json` first, then user config `models` alias map (strictly read-only).
-    if let Ok(cwd) = env::current_dir() {
-        if let Some(top) = git_top(&cwd) {
-            if let Ok(Some(repo_doc)) = crate::config::read_file(&top.join(".delegate.json")) {
-                if let Some(entry) = repo_doc.get("models").and_then(|m| m.get(trimmed)) {
-                    if let Some(mapped) = crate::models::alias_model(entry) {
-                        return mapped.to_string();
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(Some(user_doc)) = crate::config::read_file(&crate::config::user_path()) {
-        if let Some(entry) = user_doc.get("models").and_then(|m| m.get(trimmed)) {
+    let mut mapped_model: Option<String> = None;
+    let mut alias_thinking: Option<String> = None;
+
+    for doc in [repo_doc, user_doc].into_iter().flatten() {
+        if let Some(entry) = doc.get("models").and_then(|m| m.get(trimmed)) {
             if let Some(mapped) = crate::models::alias_model(entry) {
-                return mapped.to_string();
+                mapped_model = Some(mapped.to_string());
+                alias_thinking = entry
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string);
+                break;
             }
         }
     }
-    trimmed.to_string()
+
+    let default_thinking = alias_thinking.or_else(|| {
+        [repo_doc, user_doc]
+            .into_iter()
+            .flatten()
+            .find_map(|doc| {
+                doc.get("thinking")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+            })
+    });
+
+    (
+        mapped_model.unwrap_or_else(|| trimmed.to_string()),
+        default_thinking,
+    )
 }
 
-/// Strictly read-only dry-run report for `delegate agy account pick [--model <alias>] [--json]`.
-/// Never creates a run, never queries `agy -p /usage`, never mutates state files.
+fn resolve_pick_model_alias(raw: &str) -> (String, Option<String>) {
+    // Try repo `.delegate.json` first, then user config `models` alias & `thinking` (strictly read-only).
+    let repo_doc = env::current_dir()
+        .ok()
+        .and_then(|cwd| git_top(&cwd))
+        .and_then(|top| crate::config::read_file(&top.join(".delegate.json")).ok().flatten());
+    let user_doc = crate::config::read_file(&crate::config::user_path())
+        .ok()
+        .flatten();
+    resolve_pick_model_alias_from_docs(raw, repo_doc.as_ref(), user_doc.as_ref())
+}
+
+/// Strictly read-only dry-run report for `delegate agy account pick [--model <alias>] [--thinking <level>] [--json]`.
+/// Never creates a run, never queries `agy -p /usage` or `agy models`, never mutates state files.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn build_pick_report_in(
     root: &Path,
@@ -9515,6 +11001,33 @@ pub fn build_pick_report_in(
     running_writers: &BTreeMap<(String, QuotaPool), usize>,
     model_input: Option<&str>,
     resolved_model: Option<&str>,
+    cfg: &AgyAutoSwitchConfig,
+    now_ep: i64,
+) -> Value {
+    build_pick_report_with_thinking_in(
+        root,
+        state,
+        quota_cache,
+        pool_current,
+        running_writers,
+        model_input,
+        resolved_model,
+        None,
+        cfg,
+        now_ep,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_pick_report_with_thinking_in(
+    root: &Path,
+    state: &Value,
+    quota_cache: &Value,
+    pool_current: &BTreeMap<QuotaPool, String>,
+    running_writers: &BTreeMap<(String, QuotaPool), usize>,
+    model_input: Option<&str>,
+    resolved_model: Option<&str>,
+    resolved_thinking: Option<&str>,
     cfg: &AgyAutoSwitchConfig,
     now_ep: i64,
 ) -> Value {
@@ -9630,18 +11143,28 @@ pub fn build_pick_report_in(
 
     if let Some(raw_m) = model_input.filter(|m| !m.trim().is_empty()) {
         let res_m = resolved_model.unwrap_or(raw_m);
-        let dec = select_account_for_new_session(
+        let res_t = resolved_thinking.map(str::trim).unwrap_or("");
+        let dec = select_account_for_new_session_in(
             root,
             state,
             quota_cache,
             pool_current,
             running_writers,
             res_m,
+            res_t,
+            true,
             cfg,
             now_ep,
         );
         out["model"] = json!(raw_m);
         out["resolvedModel"] = json!(res_m);
+        if !res_t.is_empty() {
+            out["thinking"] = json!(res_t);
+            let eff = effective_agy_model_id(res_m, res_t);
+            if !eff.is_empty() {
+                out["effectiveModel"] = json!(eff);
+            }
+        }
         out["pool"] = json!(dec.pool.map(QuotaPool::key));
         out["current"] = json!(dec.current_before);
         out["selected"] = json!(dec.selected_id);
@@ -9681,14 +11204,37 @@ fn format_pick_pool_eval_cell(pool_obj: &Value) -> String {
 }
 
 fn cmd_pick(args: &[String]) -> Res<i32> {
-    let usage = "delegate agy account pick [--model <alias>] [--json]";
-    let (pos, flags, kv) = parse_simple(usage, args, &["--json"], &["--model"])?;
+    let usage = "delegate agy account pick [--model <alias>] [--thinking <level>] [--json]";
+    let (pos, flags, kv) =
+        parse_simple(usage, args, &["--json"], &["--model", "--thinking"])?;
     if !pos.is_empty() {
-        return Err(unrecognized_arg(&pos.join(" "), &["--json", "--model"], usage));
+        return Err(unrecognized_arg(
+            &pos.join(" "),
+            &["--json", "--model", "--thinking"],
+            usage,
+        ));
     }
     let json_out = has(&flags, "--json");
     let model_input = value(&kv, "--model");
-    let resolved = model_input.map(resolve_pick_model_alias);
+    let cli_thinking = value(&kv, "--thinking").map(str::trim).filter(|t| !t.is_empty());
+    if let Some(lvl) = cli_thinking {
+        crate::models::validate_thinking(lvl)?;
+    }
+    let (resolved_model, alias_thinking) = match model_input {
+        Some(raw) => {
+            let (m, t) = resolve_pick_model_alias(raw);
+            (Some(m), t)
+        }
+        None => (None, None),
+    };
+    let env_thinking = {
+        let v = setting("THINKING", "");
+        (!v.trim().is_empty()).then(|| v.trim().to_string())
+    };
+    let resolved_thinking: Option<String> = cli_thinking
+        .map(str::to_string)
+        .or(env_thinking)
+        .or(alias_thinking);
 
     let root = accounts_root();
     let state_root = state_dir();
@@ -9699,14 +11245,15 @@ fn cmd_pick(args: &[String]) -> Res<i32> {
     let cfg = load_agy_auto_switch_config();
     let now_ep = epoch() as i64;
 
-    let report = build_pick_report_in(
+    let report = build_pick_report_with_thinking_in(
         &root,
         &state,
         &quota_cache,
         &pool_cur,
         &running,
         model_input,
-        resolved.as_deref(),
+        resolved_model.as_deref(),
+        resolved_thinking.as_deref(),
         &cfg,
         now_ep,
     );
@@ -9806,11 +11353,11 @@ fn print_account_help() {
          \x20 login [<id>] [--reauth] [--force] [--label TEXT] [--agy-bin PATH] [--json]\n\
          \x20                                      Switch local ~/.gemini login (without <id>, list slots & highlight local/delegate);\n\
          \x20                                      runs isolated OAuth first if <id> is missing or --reauth is set; refuses while bare agy runs unless --force\n\
-         \x20 account list [--quota|--quota-if-stale] [--agy-bin PATH] [--json]\n\
-         \x20                                      List saved account slots, delegate selection, local login, 5h/7d usage & quota\n\
-         \x20 account status [--quota|--quota-if-stale] [--agy-bin PATH] [--json]\n\
-         \x20                                      Show delegate selection, local login, quota, usage, running agy\n\
-         \x20 account pick [--model ALIAS] [--json]\n\
+         \x20 account list [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]\n\
+         \x20                                      List saved account slots, delegate selection, local login, 5h/7d usage, quota & model catalogs\n\
+         \x20 account status [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]\n\
+         \x20                                      Show delegate selection, local login, quota, model catalogs, usage, running agy\n\
+         \x20 account pick [--model ALIAS] [--thinking LEVEL] [--json]\n\
          \x20                                      Read-only dry-run: show which account a new session would pick from cache\n\
          \x20 account add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH] [-- <agy-args>...]\n\
          \x20                                      Run interactive agy login in a temp HOME and add to pool (touches neither ~/.gemini nor delegate selection)\n\
@@ -11247,6 +12794,7 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             None,
             None,
             "",
+            "",
             false,
             &cfg,
             &q,
@@ -11267,6 +12815,7 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             None,
             None,
             "agy/gemini-4-neon",
+            "high",
             true,
             &cfg,
             &q,
@@ -12533,38 +14082,21 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
     }
 
     #[test]
-    fn unrecognized_model_error_detection_and_available_models_parsing() {
-        // Real agy 1.5.20 error output verbatim (display names with parenthesized tiers).
+    fn unrecognized_model_error_binary_detection_and_real_fixture_parsing() {
+        // Real agy 1.5.20 error output verbatim: binary classification only.
         let real_err = concat!(
             "invalid model selection (--model \"gemini-4-neon-high\" --effort \"\"): ",
             "model gemini-4-neon-high is not recognized as a known model or custom model in settings\n",
             "Available models:\n",
             "  Gemini 4 Hydrogen (High)\n",
-            "  Gemini 4 Hydrogen (XHigh)\n",
-            "  Gemini 4 Hydrogen (Medium)\n",
-            "  Gemini 4 Hydrogen (Low)\n",
-            "  Gemini 3.8 Flash (High)\n",
-            "  Claude Sonnet 4.6 (Thinking)\n",
-            "  Claude Opus 4.6 (Thinking)\n",
-            "  GPT-OSS 120B (Medium)\n",
         );
         assert!(is_unrecognized_model_error(real_err));
-        let parsed = parse_available_models_from_error(real_err);
-        assert_eq!(
-            parsed,
-            vec![
-                "claude-opus-4-6-thinking".to_string(),
-                "claude-sonnet-4-6-thinking".to_string(),
-                "gemini-3-8-flash-high".to_string(),
-                "gemini-4-hydrogen-high".to_string(),
-                "gemini-4-hydrogen-low".to_string(),
-                "gemini-4-hydrogen-medium".to_string(),
-                "gemini-4-hydrogen-xhigh".to_string(),
-                "gpt-oss-120b-medium".to_string(),
-            ]
-        );
-        assert!(!parsed.iter().any(|m| m.contains("neon")));
-        assert!(!parsed.iter().any(|m| m == "gemini" || m == "claude" || m == "gpt-oss"));
+        assert!(!is_unrecognized_model_error("quota exceeded for Gemini Models"));
+        assert!(!is_unrecognized_model_error("401 UNAUTHENTICATED: Expected OAuth 2 access token"));
+        assert!(!is_unrecognized_model_error("connection reset by peer"));
+        assert!(!is_unrecognized_model_error(
+            "invalid model selection: --effort is not supported for model gemini-4-neon-high"
+        ));
 
         // Shared normalization matches display names and CLI ids identically.
         assert_eq!(
@@ -12584,50 +14116,30 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             normalize_agy_model_key("gpt-oss-120b-medium")
         );
 
-        // Legacy/future id-formatted lines (bulleted, tab-separated, inline comma-separated) also work.
-        let id_bullet_err = "invalid model selection (--model \"gemini-4-neon-high\"): model gemini-4-neon-high is not recognized as a known model or custom model in settings\nAvailable models:\n  - gemini-4-hydrogen-high\n  - gemini-3.8-flash-high\n  - claude-sonnet-5-5-high (default)\n\nHint: run agy --help\n";
-        assert_eq!(
-            parse_available_models_from_error(id_bullet_err),
-            vec![
-                "claude-sonnet-5-5-high".to_string(),
-                "gemini-3-8-flash-high".to_string(),
-                "gemini-4-hydrogen-high".to_string(),
-            ]
-        );
-        let tab_err = "invalid model selection (--model \"x\"): model x is not recognized as a known model\nAvailable models:\n  gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n  claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n";
-        assert_eq!(
-            parse_available_models_from_error(tab_err),
-            vec![
-                "claude-sonnet-5-5-high".to_string(),
-                "gemini-4-hydrogen-high".to_string(),
-            ]
-        );
-        let inline_err = "invalid model selection (--model \"gemini-4-neon-high\"): model gemini-4-neon-high is not recognized as a known model or custom model in settings. Available models: Gemini 4 Hydrogen (High), claude-sonnet-5-5-high.\nUsage: agy [flags]";
-        assert_eq!(
-            parse_available_models_from_error(inline_err),
-            vec![
-                "claude-sonnet-5-5-high".to_string(),
-                "gemini-4-hydrogen-high".to_string(),
-            ]
-        );
+        // Parse real recorded `agy 1.5.20` `agy models` fixture (27 two-column rows).
+        let fixture = include_str!("../../../tests/fixtures/agy-1.5.20/models.txt");
+        let parsed = parse_agy_models_output(fixture);
+        assert_eq!(parsed.len(), 27);
+        assert_eq!(parsed[0].id, "gemini-4-neon-high");
+        assert_eq!(parsed[0].name, "Gemini 4 Neon (High)");
+        assert!(parsed
+            .iter()
+            .any(|m| m.id == "gemini-3.8-flash-high" && m.name == "Gemini 3.8 Flash (High)"));
+        assert!(parsed
+            .iter()
+            .any(|m| m.id == "gemini-pro-orchestrator-neon" && m.name == "Orchestrator (Neon)"));
 
-        // Unparseable or empty Available models -> empty vec (treated as unknown, never false-missing).
-        assert!(parse_available_models_from_error(
-            "invalid model selection: model x is not recognized as a known model"
-        )
-        .is_empty());
-        assert!(parse_available_models_from_error(
-            "Available models:\n  (none)\n"
+        // Non-two-column lines (JSON events, plain errors) must NOT parse as models.
+        assert!(parse_agy_models_output(
+            "{\"event\":\"init\",\"conversation_id\":\"c1\"}\nError: timed out waiting for available models\n"
         )
         .is_empty());
 
-        // Must NOT match quota exhaustion, auth/401, network, or effort-unsupported errors.
-        assert!(!is_unrecognized_model_error("quota exceeded for Gemini Models"));
-        assert!(!is_unrecognized_model_error("401 UNAUTHENTICATED: Expected OAuth 2 access token"));
-        assert!(!is_unrecognized_model_error("connection reset by peer"));
-        assert!(!is_unrecognized_model_error(
-            "invalid model selection: --effort is not supported for model gemini-4-neon-high"
-        ));
+        // Also accepts 2+ spaces separator.
+        let spaced = parse_agy_models_output("gemini-4-hydrogen-high  Gemini 4 Hydrogen (High)\n");
+        assert_eq!(spaced.len(), 1);
+        assert_eq!(spaced[0].id, "gemini-4-hydrogen-high");
+        assert_eq!(spaced[0].name, "Gemini 4 Hydrogen (High)");
 
         // Verify attempt_unrecognized_model_error_since respects stderr_offset.
         let base = std::env::temp_dir().join(format!(
@@ -12640,8 +14152,6 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
         let off = fs::metadata(base.join("stderr.log")).unwrap().len();
         let first = attempt_unrecognized_model_error(&base, 1).expect("attempt 1 detected");
         assert!(first.detail.contains("gemini-4-neon-high"));
-        assert_eq!(first.available_models.len(), 8);
-        assert!(first.available_models.contains(&"gemini-4-hydrogen-high".to_string()));
         append(base.join("stderr.log"), "HTTP 502 Bad Gateway\n").unwrap();
         assert!(
             attempt_unrecognized_model_error_since(&base, 2, off).is_none(),
@@ -12664,15 +14174,9 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             now_ep
         ));
 
-        // Unparseable (empty) catalog -> treated as unknown (never marks any model missing).
-        record_account_model_catalog_in(
-            &state_root,
-            "acct-a",
-            "gemini-4-neon-high",
-            &[],
-            now_ep,
-        )
-        .unwrap();
+        // Empty catalog -> treated as unknown (never marks any model missing).
+        record_account_model_catalog_in(&state_root, "acct-a", &[], Some("1.5.20"), now_ep)
+            .unwrap();
         assert!(!account_known_missing_model_in(
             &state_root,
             "acct-a",
@@ -12687,29 +14191,31 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             now_ep + 10
         ));
 
-        // Feed the real agy 1.5.20 error output directly through parser -> cache -> lookup.
-        let real_err = concat!(
-            "invalid model selection (--model \"gemini-4-neon-high\" --effort \"\"): ",
-            "model gemini-4-neon-high is not recognized as a known model or custom model in settings\n",
-            "Available models:\n",
-            "  Gemini 4 Hydrogen (High)\n",
-            "  Gemini 4 Hydrogen (XHigh)\n",
-            "  Gemini 4 Hydrogen (Medium)\n",
-            "  Gemini 4 Hydrogen (Low)\n",
-            "  Gemini 3.8 Flash (High)\n",
-            "  Claude Sonnet 4.6 (Thinking)\n",
-            "  Claude Opus 4.6 (Thinking)\n",
-            "  GPT-OSS 120B (Medium)\n",
-        );
-        let parsed_avail = parse_available_models_from_error(real_err);
+        // Feed subset of real agy 1.5.20 catalog (without Neon) into cache.
+        let non_ultra_models = parse_agy_models_output(concat!(
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n",
+            "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n",
+            "gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n",
+            "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n",
+            "gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n",
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)\n",
+        ));
         record_account_model_catalog_in(
             &state_root,
             "acct-a",
-            "gemini-4-neon-high",
-            &parsed_avail,
+            &non_ultra_models,
+            Some("1.5.20"),
             now_ep,
         )
         .unwrap();
+
+        // Both id and display name are persisted.
+        let cached = load_quota_cache_in(&state_root);
+        let acct_a = &cached["accounts"]["acct-a"];
+        assert_eq!(acct_a["modelCatalog"].as_array().unwrap().len(), 6);
+        assert_eq!(acct_a["modelCatalogAgyVersion"], "1.5.20");
+        assert_eq!(acct_a["modelCatalog"][0]["id"], "gemini-4-hydrogen-high");
+        assert_eq!(acct_a["modelCatalog"][0]["name"], "Gemini 4 Hydrogen (High)");
 
         // Missing model (`gemini-4-neon` + high) -> detected as missing.
         assert!(account_known_missing_model_in(
@@ -12726,8 +14232,7 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             "",
             now_ep + 60
         ));
-        // Present models (`gemini-4-hydrogen` + high, `gemini-3.8-flash` + high, `gpt-oss-120b` + medium)
-        // MUST stay sticky (not missing).
+        // Present models match by both id and display name.
         assert!(!account_known_missing_model_in(
             &state_root,
             "acct-a",
@@ -12752,20 +14257,40 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
         assert!(!account_known_missing_model_in(
             &state_root,
             "acct-a",
-            "agy/claude-sonnet-4-6-thinking",
+            "agy/gemini-pro-orchestrator",
             "",
             now_ep + 60
         ));
-        // Expired catalog (> 24h) stops asserting missing.
-        assert!(!account_known_missing_model_in(
+        // Stale catalog (> 8h) STILL enforces known-missing (no hard expiry cap!).
+        assert_eq!(MODEL_CATALOG_TTL_SECS, 8 * 3600);
+        assert!(account_known_missing_model_in(
             &state_root,
             "acct-a",
             "agy/gemini-4-neon",
             "high",
-            now_ep + MODEL_CATALOG_TTL_SECS + 10
+            now_ep + MODEL_CATALOG_TTL_SECS + 3600
         ));
 
-        // Quota refresh (ok, !ok, and identity_mismatch) must preserve model catalog fields.
+        // Summary JSON exposes families, count, updatedAt, ageSeconds, stale flag.
+        let sum_fresh = build_model_catalog_summary_json(acct_a, now_ep + 180).unwrap();
+        assert_eq!(sum_fresh["count"], 6);
+        assert_eq!(sum_fresh["stale"], false);
+        assert_eq!(sum_fresh["ageSeconds"], 180);
+        assert_eq!(
+            sum_fresh["families"],
+            json!([
+                "Gemini 4 Hydrogen",
+                "Gemini 3.8 Flash",
+                "Claude Sonnet 5.5",
+                "GPT-OSS 120B",
+                "Orchestrator (Carbon)"
+            ])
+        );
+        let sum_stale =
+            build_model_catalog_summary_json(acct_a, now_ep + MODEL_CATALOG_TTL_SECS + 10).unwrap();
+        assert_eq!(sum_stale["stale"], true);
+
+        // Quota refresh (ok, !ok, and identity_mismatch) must preserve ALL model catalog fields.
         let opts = QuotaRefreshOptions::forced();
         let _ = refresh_quotas_singleflight_in(
             &root,
@@ -12799,6 +14324,9 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             },
         )
         .unwrap();
+        let after_q = load_quota_cache_in(&state_root);
+        assert_eq!(after_q["accounts"]["acct-a"]["modelCatalogAgyVersion"], "1.5.20");
+        assert_eq!(after_q["accounts"]["acct-a"]["modelCatalog"].as_array().unwrap().len(), 6);
         assert!(account_known_missing_model_in(
             &state_root,
             "acct-a",
@@ -12807,7 +14335,7 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             now_ep + 120
         ));
 
-        // Failed refresh also preserves model catalog.
+        // Failed & identity mismatch quota refreshes also preserve model catalog.
         let _ = refresh_quotas_singleflight_in(
             &root,
             &state_root,
@@ -12824,7 +14352,6 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             now_ep + 180
         ));
 
-        // Identity mismatch refresh also preserves model catalog.
         let _ = refresh_quotas_singleflight_in(
             &root,
             &state_root,
@@ -12840,6 +14367,485 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             "high",
             now_ep + 240
         ));
+    }
+
+    #[test]
+    fn model_catalog_lifecycle_missing_stale_version_change_and_runtime_invalidation() {
+        let (_base, root, state_root, _, _state) = setup_two_test_slots();
+        let t0 = iso_epoch("2026-11-29T12:00:00Z").unwrap();
+        let ultra = parse_agy_models_output(include_str!("../../../tests/fixtures/agy-1.5.20/models.txt"));
+        let non_ultra = parse_agy_models_output(
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-3.8-flash-high\tGemini 3.8 Flash (High)\n",
+        );
+
+        // 1. Missing cache -> sync fetches both slots; no background refresh needed.
+        let fetched = std::sync::Mutex::new(Vec::<String>::new());
+        let mut bg_count = 0usize;
+        let (c1, bg1) = ensure_model_catalogs_ready_in(
+            &root,
+            &state_root,
+            Some("1.5.20"),
+            || t0,
+            |id, _email| {
+                fetched.lock().unwrap().push(id.to_string());
+                SlotModelsFetch {
+                    id: id.to_string(),
+                    ok: true,
+                    identity_mismatch: false,
+                    error: None,
+                    models: if id == "acct-a" { non_ultra.clone() } else { ultra.clone() },
+                    refreshed_creds: 0,
+                }
+            },
+            || bg_count += 1,
+        );
+        assert!(!bg1);
+        assert_eq!(bg_count, 0);
+        assert_eq!(fetched.lock().unwrap().len(), 2);
+        assert_eq!(c1["accounts"]["acct-a"]["modelCatalogAgyVersion"], "1.5.20");
+        assert!(acct_known_missing_model(&c1["accounts"]["acct-a"], "agy/gemini-4-neon", "high", t0));
+        assert!(!acct_known_missing_model(&c1["accounts"]["acct-b"], "agy/gemini-4-neon", "high", t0));
+
+        // 2. Fresh cache (< 8h, same version) -> 0 sync fetches, 0 bg refreshes.
+        fetched.lock().unwrap().clear();
+        let (_, bg2) = ensure_model_catalogs_ready_in(
+            &root,
+            &state_root,
+            Some("1.5.20"),
+            || t0 + 3600,
+            |id, _email| {
+                fetched.lock().unwrap().push(id.to_string());
+                SlotModelsFetch::error_result(id, "should not run".into())
+            },
+            || bg_count += 1,
+        );
+        assert!(!bg2);
+        assert_eq!(bg_count, 0);
+        assert!(fetched.lock().unwrap().is_empty());
+
+        // 3. Stale cache (>= 8h, same version) -> 0 sync fetches, triggers bg refresh, keeps old catalog!
+        let (c3, bg3) = ensure_model_catalogs_ready_in(
+            &root,
+            &state_root,
+            Some("1.5.20"),
+            || t0 + MODEL_CATALOG_TTL_SECS + 60,
+            |id, _email| {
+                fetched.lock().unwrap().push(id.to_string());
+                SlotModelsFetch::error_result(id, "must not block hot path".into())
+            },
+            || bg_count += 1,
+        );
+        assert!(bg3, "stale catalog must trigger background refresh");
+        assert_eq!(bg_count, 1);
+        assert!(fetched.lock().unwrap().is_empty(), "stale catalog must NOT block sync path");
+        assert!(acct_known_missing_model(
+            &c3["accounts"]["acct-a"],
+            "agy/gemini-4-neon",
+            "high",
+            t0 + MODEL_CATALOG_TTL_SECS + 60
+        ));
+
+        // 4. agy version change (1.5.20 -> 1.5.21) -> invalidates all slots and sync re-fetches!
+        let (c4, bg4) = ensure_model_catalogs_ready_in(
+            &root,
+            &state_root,
+            Some("1.5.21"),
+            || t0 + 120,
+            |id, _email| {
+                fetched.lock().unwrap().push(id.to_string());
+                SlotModelsFetch {
+                    id: id.to_string(),
+                    ok: true,
+                    identity_mismatch: false,
+                    error: None,
+                    models: ultra.clone(),
+                    refreshed_creds: 0,
+                }
+            },
+            || bg_count += 1,
+        );
+        assert!(!bg4);
+        assert_eq!(fetched.lock().unwrap().len(), 2);
+        assert_eq!(c4["accounts"]["acct-a"]["modelCatalogAgyVersion"], "1.5.21");
+        assert!(!acct_known_missing_model(&c4["accounts"]["acct-a"], "agy/gemini-4-neon", "high", t0 + 120));
+
+        // 5. Runtime invalidation on acct-a when agy models succeeds with non-ultra list.
+        fetched.lock().unwrap().clear();
+        let c5 = invalidate_and_refresh_slot_model_catalog_in(
+            &root,
+            &state_root,
+            "acct-a",
+            "gemini-4-neon-high",
+            Some("1.5.21"),
+            || t0 + 180,
+            |id, _email| {
+                fetched.lock().unwrap().push(id.to_string());
+                SlotModelsFetch {
+                    id: id.to_string(),
+                    ok: true,
+                    identity_mismatch: false,
+                    error: None,
+                    models: non_ultra.clone(),
+                    refreshed_creds: 0,
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(*fetched.lock().unwrap(), vec!["acct-a".to_string()]);
+        assert!(acct_known_missing_model(&c5["accounts"]["acct-a"], "agy/gemini-4-neon", "high", t0 + 180));
+        assert!(!acct_known_missing_model(&c5["accounts"]["acct-b"], "agy/gemini-4-neon", "high", t0 + 180));
+
+        // 6. Runtime invalidation when agy models FAILS (offline): preserves old catalog, records
+        // diagnostic error, AND records rejected model in unsupportedModels!
+        let c6 = invalidate_and_refresh_slot_model_catalog_in(
+            &root,
+            &state_root,
+            "acct-b",
+            "gemini-4-neon-high",
+            Some("1.5.21"),
+            || t0 + 240,
+            |id, _email| SlotModelsFetch::error_result(id, "agy models timed out after 10s".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            c6["accounts"]["acct-b"]["modelCatalog"].as_array().unwrap().len(),
+            27,
+            "old catalog must be preserved on fetch failure"
+        );
+        assert!(s(&c6["accounts"]["acct-b"], "modelCatalogLastError").contains("timed out"));
+        assert!(
+            acct_known_missing_model(&c6["accounts"]["acct-b"], "agy/gemini-4-neon", "high", t0 + 240),
+            "failed runtime re-fetch must still mark rejected model unsupported"
+        );
+    }
+
+    #[test]
+    fn fetch_models_for_slot_uses_clean_temp_home_and_writes_back_refreshed_token() {
+        let (base, root, real_home, _, _state) = setup_two_test_slots();
+        // Put a sentinel file in real_home to prove clean TempHome has NO symlinks to real HOME.
+        fs::write(real_home.join(".bashrc"), "# real home sentinel\n").unwrap();
+
+        let fake_agy = base.path.join("fake-agy-models.py");
+        let probe_log = base.path.join("models-home-check.json");
+        let fixture = include_str!("../../../tests/fixtures/agy-1.5.20/models.txt");
+        let script = format!(
+            "#!/usr/bin/env python3\n\
+             import json, os, sys\n\
+             from pathlib import Path\n\
+             home = Path(os.environ['HOME'])\n\
+             symlinks = [str(p) for p in home.rglob('*') if p.is_symlink()]\n\
+             tok_p = home / '.gemini/antigravity-cli/antigravity-oauth-token'\n\
+             doc = json.loads(tok_p.read_text())\n\
+             doc['token']['access_token'] = 'AT-MODELS-REFRESHED'\n\
+             doc['token']['expiry'] = '2099-12-31T23:59:59Z'\n\
+             tok_p.write_text(json.dumps(doc))\n\
+             Path({probe_log:?}).write_text(json.dumps({{'home': str(home), 'symlinks': symlinks, 'argv': sys.argv[1:]}}))\n\
+             sys.stderr.write('Fetching available models...\\n')\n\
+             sys.stdout.write({fixture:?})\n"
+        );
+        fs::write(&fake_agy, script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = fetch_models_for_slot(
+            &fake_agy,
+            &real_home,
+            &root,
+            "acct-a",
+            "a@example.test",
+            15,
+        );
+        assert!(res.ok, "fetch failed: {:?}", res.error);
+        assert!(!res.identity_mismatch);
+        assert_eq!(res.models.len(), 27);
+        assert_eq!(res.refreshed_creds, 1);
+
+        // Verify TempHome had ZERO symlinks, was NOT real_home, and was deleted after drop.
+        let check: Value = serde_json::from_str(&fs::read_to_string(&probe_log).unwrap()).unwrap();
+        assert_eq!(check["argv"], json!(["models"]));
+        assert_eq!(check["symlinks"], json!([]), "clean TempHome must not contain any symlinks");
+        let used_home = PathBuf::from(s(&check, "home"));
+        assert_ne!(used_home, real_home);
+        assert!(!used_home.exists(), "TempHome must be cleaned up on drop");
+
+        // Verify refreshed token was merged back into acct-a slot with 0600 permissions.
+        let slot_tok = slot_dir(&root, "acct-a").join("antigravity-cli-oauth-token");
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&slot_tok).unwrap()).unwrap();
+        assert_eq!(saved["token"]["access_token"], "AT-MODELS-REFRESHED");
+        assert_eq!(fs::metadata(&slot_tok).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn select_account_and_preflight_exclude_missing_and_reject_when_all_lack_model() {
+        let (_base, root, _state_root, _, mut state) = setup_two_test_slots();
+        let now_ep = iso_epoch("2026-11-29T12:00:00Z").unwrap();
+        let cfg = enabled_cfg();
+        let mut q = mk_pool_quota(now_ep, (95.0, 95.0), (80.0, 80.0), "2026-11-29T17:00:00Z");
+
+        // acct-a (higher quota, active) lacks Neon; acct-b has Neon.
+        q["accounts"]["acct-a"]["modelCatalog"] = json!([
+            {"id": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"},
+            {"id": "gemini-3.8-flash-high", "name": "Gemini 3.8 Flash (High)"}
+        ]);
+        q["accounts"]["acct-a"]["modelCatalogUpdatedEpoch"] = json!(now_ep - 180);
+        q["accounts"]["acct-a"]["modelCatalogUpdatedAt"] = json!("2026-11-29T11:57:00Z");
+        q["accounts"]["acct-b"]["modelCatalog"] = json!([
+            {"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+            {"id": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"}
+        ]);
+        q["accounts"]["acct-b"]["modelCatalogUpdatedEpoch"] = json!(now_ep - 180);
+        q["accounts"]["acct-b"]["modelCatalogUpdatedAt"] = json!("2026-11-29T11:57:00Z");
+
+        // Auto mode: excludes acct-a and picks acct-b even though acct-a is active with higher quota.
+        state["mode"] = json!("auto");
+        let dec = select_account_for_new_session_in(
+            &root,
+            &state,
+            &q,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            "agy/gemini-4-neon",
+            "high",
+            true,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(dec.selected_id.as_deref(), Some("acct-b"));
+        assert!(dec.switched.is_some());
+        assert!(dec.reason.contains("acct-a 不含 gemini-4-neon-high"));
+        assert!(preflight_agy_model_catalog_check_in(
+            &root,
+            &state,
+            &q,
+            "agy/gemini-4-neon",
+            "high",
+            None,
+            now_ep
+        )
+        .is_ok());
+
+        // Fixed mode on acct-a: rejects and tells user acct-b has it.
+        state["mode"] = json!("fixed");
+        state["active"] = json!("acct-a");
+        let fixed_err = preflight_agy_model_catalog_check_in(
+            &root,
+            &state,
+            &q,
+            "agy/gemini-4-neon",
+            "high",
+            None,
+            now_ep,
+        )
+        .unwrap_err();
+        assert!(fixed_err.contains("acct-a"), "err={fixed_err}");
+        assert!(fixed_err.contains("acct-b"), "err={fixed_err}");
+        assert!(fixed_err.contains("Gemini 4 Hydrogen"), "err={fixed_err}");
+
+        // When ALL accounts lack Neon: rejects in both auto and fixed mode, listing each account's catalog.
+        q["accounts"]["acct-b"]["modelCatalog"] = json!([
+            {"id": "claude-sonnet-5-5-high", "name": "Claude Sonnet 5.5 (High)"}
+        ]);
+        state["mode"] = json!("auto");
+        let all_err = preflight_agy_model_catalog_check_in(
+            &root,
+            &state,
+            &q,
+            "agy/gemini-4-neon",
+            "high",
+            None,
+            now_ep,
+        )
+        .unwrap_err();
+        assert!(all_err.contains("没有 agy 账号支持所选模型 gemini-4-neon-high"), "err={all_err}");
+        assert!(all_err.contains("acct-a") && all_err.contains("Gemini 4 Hydrogen"), "err={all_err}");
+        assert!(all_err.contains("acct-b") && all_err.contains("Claude Sonnet 5.5"), "err={all_err}");
+        let dec_none = select_account_for_new_session_in(
+            &root,
+            &state,
+            &q,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            "agy/gemini-4-neon",
+            "high",
+            true,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(dec_none.selected_id, None);
+    }
+
+    #[test]
+    fn resolve_agy_bin_bypasses_local_wrapper_but_honors_path_override() {
+        let base = TempHome::create().unwrap();
+        let fake_home = base.path.join("home");
+        let local_bin = fake_home.join(".local/bin");
+        let local_libexec = fake_home.join(".local/libexec");
+        let override_bin = base.path.join("override-bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&local_libexec).unwrap();
+        fs::create_dir_all(&override_bin).unwrap();
+
+        let wrapper = local_bin.join("agy");
+        let real_bin = local_libexec.join("agy");
+        let custom_bin = override_bin.join("agy");
+        fs::write(&wrapper, "#!/bin/sh\nexec \"$HOME/.local/libexec/agy\" \"$@\"\n").unwrap();
+        fs::write(&real_bin, "#!/bin/sh\necho real\n").unwrap();
+        fs::write(&custom_bin, "#!/bin/sh\necho custom\n").unwrap();
+        for p in [&wrapper, &real_bin, &custom_bin] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Default PATH hitting ~/.local/bin/agy wrapper -> resolves to ~/.local/libexec/agy.
+        let path_default = env::join_paths([&local_bin]).unwrap();
+        assert_eq!(
+            resolve_agy_bin_in(None, None, Some(&path_default), &fake_home).unwrap(),
+            real_bin
+        );
+
+        // PATH with an explicit custom agy ahead of ~/.local/bin -> honors custom agy.
+        let path_override = env::join_paths([&override_bin, &local_bin]).unwrap();
+        assert_eq!(
+            resolve_agy_bin_in(None, None, Some(&path_override), &fake_home).unwrap(),
+            custom_bin
+        );
+
+        // Empty PATH -> falls back to ~/.local/libexec/agy.
+        assert_eq!(
+            resolve_agy_bin_in(None, None, None, &fake_home).unwrap(),
+            real_bin
+        );
+    }
+
+    #[test]
+    fn pick_report_with_real_1520_catalog_handles_alias_thinking_and_bare_model() {
+        let (_base, root, _state_root, _, mut state) = setup_two_test_slots();
+        let now_ep = iso_epoch("2026-11-29T12:00:00Z").unwrap();
+        let cfg = enabled_cfg();
+        state["mode"] = json!("auto");
+        state["active"] = json!("acct-a");
+
+        // Resolve alias + thinking precedence (repo overrides user, alias thinking overrides top-level).
+        let user_cfg = json!({
+            "thinking": "medium",
+            "models": {
+                "neon": {"model": "agy/gemini-4-neon", "thinking": "high"},
+                "flash": "agy/gemini-3.8-flash",
+            }
+        });
+        let repo_cfg = json!({
+            "models": {
+                "neon": {"model": "agy/gemini-4-neon", "thinking": "xhigh"}
+            }
+        });
+        assert_eq!(
+            resolve_pick_model_alias_from_docs("neon", Some(&repo_cfg), Some(&user_cfg)),
+            ("agy/gemini-4-neon".to_string(), Some("xhigh".to_string()))
+        );
+        assert_eq!(
+            resolve_pick_model_alias_from_docs("neon", None, Some(&user_cfg)),
+            ("agy/gemini-4-neon".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            resolve_pick_model_alias_from_docs("flash", None, Some(&user_cfg)),
+            ("agy/gemini-3.8-flash".to_string(), Some("medium".to_string()))
+        );
+        assert_eq!(
+            resolve_pick_model_alias_from_docs("agy/gemini-4-neon", None, None),
+            ("agy/gemini-4-neon".to_string(), None)
+        );
+
+        // Populate acct-b with the REAL recorded agy 1.5.20 27-line fixture (effort-suffixed only,
+        // NO bare `gemini-4-neon`), and acct-a (higher quota, active) with a non-Ultra subset.
+        let real_ultra = parse_agy_models_output(include_str!("../../../tests/fixtures/agy-1.5.20/models.txt"));
+        assert!(!real_ultra.iter().any(|m| m.id == "gemini-4-neon"));
+        let non_ultra = parse_agy_models_output(concat!(
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n",
+            "gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n",
+            "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n",
+        ));
+
+        let mut q = mk_pool_quota(now_ep, (95.0, 95.0), (80.0, 80.0), "2026-11-29T17:00:00Z");
+        apply_model_catalog_success_to_acct(&mut q["accounts"]["acct-a"], &non_ultra, Some("1.5.20"), None, now_ep);
+        apply_model_catalog_success_to_acct(&mut q["accounts"]["acct-b"], &real_ultra, Some("1.5.20"), None, now_ep);
+
+        // 1. Explicit/alias thinking ("high") -> excludes acct-a, picks acct-b.
+        let rep_high = build_pick_report_with_thinking_in(
+            &root,
+            &state,
+            &q,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some("neon"),
+            Some("agy/gemini-4-neon"),
+            Some("high"),
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(rep_high["selected"], "acct-b");
+        assert_eq!(rep_high["thinking"], "high");
+        assert_eq!(rep_high["effectiveModel"], "gemini-4-neon-high");
+
+        // 2. Bare model without thinking ("agy/gemini-4-neon", None) -> matches effort variants on
+        //    acct-b and excludes acct-a (must NOT falsely return selected=null!).
+        let rep_bare = build_pick_report_with_thinking_in(
+            &root,
+            &state,
+            &q,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some("agy/gemini-4-neon"),
+            Some("agy/gemini-4-neon"),
+            None,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(rep_bare["selected"], "acct-b");
+
+        // 3. Explicit effort that truly does NOT exist in 1.5.20 (`gemini-3.8-flash` + `xhigh`)
+        //    still enforces exact matching -> selected=null.
+        let rep_exact_missing = build_pick_report_with_thinking_in(
+            &root,
+            &state,
+            &q,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some("agy/gemini-3.8-flash"),
+            Some("agy/gemini-3.8-flash"),
+            Some("xhigh"),
+            &cfg,
+            now_ep,
+        );
+        assert!(rep_exact_missing["selected"].is_null());
+
+        // 4. When acct-a also has the real 1.5.20 Ultra catalog -> keeps active acct-a (higher quota).
+        apply_model_catalog_success_to_acct(&mut q["accounts"]["acct-a"], &real_ultra, Some("1.5.20"), None, now_ep);
+        let rep_both = build_pick_report_with_thinking_in(
+            &root,
+            &state,
+            &q,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some("agy/gemini-4-neon"),
+            Some("agy/gemini-4-neon"),
+            None,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(rep_both["selected"], "acct-a");
+    }
+
+    #[test]
+    fn cached_version_with_tracks_explicit_bin_independently() {
+        let base = TempHome::create().unwrap();
+        let bin_a = base.path.join("agy-a");
+        let bin_b = base.path.join("agy-b");
+        let cache = base.path.join("ver-cache.json");
+        fs::write(&bin_a, "#!/bin/sh\necho 1.5.20\n").unwrap();
+        fs::write(&bin_b, "#!/bin/sh\necho 1.5.99\n").unwrap();
+        fs::set_permissions(&bin_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_b, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(crate::agy::cached_version_with(&bin_a, &cache).as_deref(), Some("1.5.20"));
+        assert_eq!(crate::agy::cached_version_with(&bin_b, &cache).as_deref(), Some("1.5.99"));
     }
 
     #[test]

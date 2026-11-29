@@ -552,6 +552,8 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             "if '--version' in argv:\n"
             "    print('1.6.0')\n"
             "    sys.exit(0)\n"
+            "if argv == ['models']:\n"
+            "    sys.exit(0)\n"
             f"counter = pathlib.Path({str(call_counter)!r})\n"
             "idx = int(counter.read_text()) + 1 if counter.exists() else 1\n"
             "counter.write_text(str(idx))\n"
