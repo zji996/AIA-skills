@@ -4638,7 +4638,43 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
             }
         }
     };
-    if scout_src.is_object() || !scout_run_id.is_empty() {
+    let map_source = {
+        let a = s(sum, "mapSource");
+        if !a.is_empty() {
+            a
+        } else {
+            let b_src = s(scout_src, "mapSource");
+            if !b_src.is_empty() {
+                b_src
+            } else {
+                s(meta, "mapSource")
+            }
+        }
+    };
+    let map_base_commit = {
+        let a = s(sum, "mapBaseCommit");
+        if !a.is_empty() {
+            a
+        } else {
+            let b_base = s(scout_src, "mapBaseCommit");
+            if !b_base.is_empty() {
+                b_base
+            } else {
+                s(meta, "mapBaseCommit")
+            }
+        }
+    };
+    let map_drifted_files = {
+        if sum["mapDriftedFiles"].is_array() {
+            strings(&sum["mapDriftedFiles"])
+        } else if scout_src["driftedPaths"].is_array() {
+            strings(&scout_src["driftedPaths"])
+        } else {
+            strings(&meta["mapDriftedFiles"])
+        }
+    };
+    let map_reused = b(scout_src, "reused") || !map_source.is_empty();
+    if scout_src.is_object() || !scout_run_id.is_empty() || map_reused {
         let map_status = {
             let v = s(sum, "scoutMapStatus");
             if !v.is_empty() {
@@ -4684,6 +4720,15 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
             "run": scout_run_id,
             "mapStatus": map_status,
         });
+        if map_reused {
+            scout_card["reused"] = json!(true);
+            scout_card["mapSource"] = json!(map_source);
+            if !map_base_commit.is_empty() {
+                scout_card["mapBaseCommit"] = json!(map_base_commit);
+            }
+            scout_card["driftedPaths"] = json!(&map_drifted_files);
+            scout_card["driftedCount"] = json!(map_drifted_files.len());
+        }
         if let Some(pt) = paths_total {
             scout_card["pathsTotal"] = json!(pt);
         }
@@ -4722,6 +4767,14 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
         card_doc["scout"] = scout_card;
         if !scout_run_id.is_empty() {
             card_doc["scoutRun"] = json!(scout_run_id);
+        }
+        if map_reused {
+            card_doc["mapSource"] = json!(map_source);
+            if !map_base_commit.is_empty() {
+                card_doc["mapBaseCommit"] = json!(map_base_commit);
+            }
+            card_doc["mapDriftedFiles"] = json!(&map_drifted_files);
+            card_doc["mapDriftedCount"] = json!(map_drifted_files.len());
         }
     }
     if let Some(appends) = crate::pending_reply::summary_json(run) {
@@ -4986,6 +5039,30 @@ pub fn render_card_human(card: &Value) -> String {
     }
     if card["scout"].is_object() {
         let sc = &card["scout"];
+        if b(sc, "reused") || !s(sc, "mapSource").is_empty() {
+            let map_src = {
+                let v = s(sc, "mapSource");
+                if !v.is_empty() {
+                    v
+                } else {
+                    s(card, "mapSource")
+                }
+            };
+            let drifted_count = sc["driftedPaths"]
+                .as_array()
+                .map(Vec::len)
+                .or_else(|| sc["driftedCount"].as_u64().map(|v| v as usize))
+                .or_else(|| card["mapDriftedFiles"].as_array().map(Vec::len))
+                .unwrap_or(0);
+            let mut segs = vec![
+                format!("地图复用自 {map_src}"),
+                format!("漂移文件 {drifted_count}"),
+            ];
+            if let Some(steps) = card["preEditSteps"].as_u64() {
+                segs.push(format!("首改前 {steps} 步"));
+            }
+            out.push(format!("探路：{}", segs.join(" · ")));
+        } else {
         let srun = s(sc, "run");
         let mstatus = s(sc, "mapStatus");
         let status_label = if mstatus == "dropped" {
@@ -5040,6 +5117,7 @@ pub fn render_card_human(card: &Value) -> String {
             segs.push(format!("首改前 {steps} 步"));
         }
         out.push(format!("探路：{}", segs.join(" · ")));
+        }
     } else if let Some(steps) = card["preEditSteps"].as_u64() {
         out.push(format!("首改前工具步数：{steps}"));
     }

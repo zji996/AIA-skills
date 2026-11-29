@@ -78,6 +78,7 @@ pub struct Options {
     pub no_remote: bool,
     pub no_brief_check: bool,
     pub no_scout: bool,
+    pub map: Option<String>,
     pub brief_checked: bool,
 }
 impl Options {
@@ -156,6 +157,7 @@ fn launch_valid_flags(reply: bool, collect: bool) -> Vec<&'static str> {
             "--provider",
             "--class",
             "--no-scout",
+            "--map",
             "--allow-parallel-writes",
         ]);
     }
@@ -196,6 +198,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--protect-reason",
                 "--retries",
                 "--provider",
+                "--map",
                 "--allow-parallel-writes",
             ]
             .contains(&key)
@@ -255,6 +258,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
             "--max",
             "--after",
             "--in",
+            "--map",
             "--over-limit",
             "--work",
         ]
@@ -323,6 +327,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                     return Err("--after was removed in 6.22.0: wait for the upstream run and start the next step directly".into())
                 }
                 "--in" => o.in_run = Some(v),
+                "--map" if !reply => o.map = Some(v),
                 "--over-limit" if reply => o.over_limit = Some(v),
                 "--work" => o.work = Some(v),
                 _ => {}
@@ -1867,6 +1872,162 @@ fn launch_scout_for_write(
     launch(scout_o, &scout_prompt, workdir, "read-only", &extra, None)
 }
 
+struct ResolvedMap {
+    source: String,
+    kind: &'static str,
+    base_commit: String,
+    text: String,
+    source_roots: Vec<String>,
+}
+
+fn resolve_reused_map(
+    raw_arg: &str,
+    workdir: &Path,
+    repo: Option<&Path>,
+) -> Res<ResolvedMap> {
+    let arg = raw_arg.trim();
+    if arg.is_empty() {
+        return Err("--map 不能为空：请指定侦察运行 id 或地图文件路径".into());
+    }
+    let direct = Path::new(arg);
+    let candidate_file = if direct.exists() {
+        Some(direct.to_path_buf())
+    } else if !direct.is_absolute() {
+        let rel = workdir.join(arg);
+        if rel.exists() {
+            Some(rel)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref path) = candidate_file {
+        if path.is_file() {
+            let text = fs::read_to_string(path)
+                .map_err(|e| format!("--map 文件不可读：{arg}（{e}）"))?;
+            if text.trim().is_empty() {
+                return Err(format!("--map 文件为空：{arg}"));
+            }
+            let base_commit = repo
+                .and_then(|top| git_text(top, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]).ok())
+                .unwrap_or_default();
+            return Ok(ResolvedMap {
+                source: arg.to_string(),
+                kind: "file",
+                base_commit,
+                text,
+                source_roots: Vec::new(),
+            });
+        }
+        if path.is_dir() && !path.join("meta.json").is_file() {
+            return Err(format!("--map 目标是目录而非地图文件或运行目录：{arg}"));
+        }
+    }
+
+    let run_dir = runs::resolve_head(arg).map_err(|e| {
+        format!("--map 找不到指定来源 {arg:?}（既不是可读文件，也无法解析为运行：{e}）")
+    })?;
+    let prior_meta = json(run_dir.join("meta.json"));
+    let run_id = {
+        let r = s(&prior_meta, "run");
+        if !r.is_empty() {
+            r.to_string()
+        } else if crate::archive::is_record(&run_dir) {
+            run_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            run_dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let st = runs::state(&run_dir);
+    if runs::active(&st) {
+        return Err(format!(
+            "--map 运行 {run_id} 尚未结束（当前状态：{st}），尚无最终结果"
+        ));
+    }
+    let archive_dir = resolve_upstream_archive_dir(&run_dir, &prior_meta);
+    let Some(result_path) =
+        find_upstream_record_file(&run_dir, archive_dir.as_deref(), "result.md")
+    else {
+        return Err(format!("--map 运行 {run_id} 没有最终结果（缺少 result.md）"));
+    };
+    let text = fs::read_to_string(&result_path).map_err(|e| {
+        format!(
+            "--map 无法读取运行 {run_id} 的结果文件 {}：{e}",
+            result_path.display()
+        )
+    })?;
+    if text.trim().is_empty() {
+        return Err(format!(
+            "--map 运行 {run_id} 的最终结果为空（result.md 为空）"
+        ));
+    }
+
+    let wt_base =
+        find_upstream_record_file(&run_dir, archive_dir.as_deref(), "worktree-base-commit")
+            .map(|p| read(&p).trim().to_string())
+            .unwrap_or_default();
+    let base_head = s(&prior_meta["base"], "head").to_string();
+    let net_base = s(&prior_meta, "netBase").to_string();
+    let candidates = [wt_base, base_head, net_base];
+    let base_commit = if let Some(top) = repo {
+        candidates
+            .iter()
+            .find(|sha| !sha.is_empty() && git_object_type(top, sha).as_deref() == Some("commit"))
+            .cloned()
+            .or_else(|| candidates.into_iter().find(|sha| !sha.is_empty()))
+            .unwrap_or_default()
+    } else {
+        candidates
+            .into_iter()
+            .find(|sha| !sha.is_empty())
+            .unwrap_or_default()
+    };
+
+    let mut source_roots: Vec<String> = Vec::new();
+    let mut push_root = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let owned = trimmed.to_string();
+        if !source_roots.contains(&owned) {
+            source_roots.push(owned);
+        }
+        let p = Path::new(trimmed);
+        if p.exists() {
+            if let Ok(canon) = fs::canonicalize(p) {
+                let cstr = canon.to_string_lossy().into_owned();
+                if !cstr.is_empty() && !source_roots.contains(&cstr) {
+                    source_roots.push(cstr);
+                }
+            }
+        }
+    };
+    push_root(s(&prior_meta["worktree"], "path"));
+    push_root(s(&prior_meta, "workdir"));
+    push_root(s(&prior_meta["worktree"], "source"));
+    push_root(s(&prior_meta, "top"));
+
+    Ok(ResolvedMap {
+        source: run_id,
+        kind: "run",
+        base_commit,
+        text,
+        source_roots,
+    })
+}
+
 pub fn start(mut o: Options) -> Res<PathBuf> {
     if let Some(e) = nesting_error() {
         return Err(e);
@@ -2194,7 +2355,17 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
         extra["promptProtectedPaths"] = json!(prompt_protected);
     }
     let mut scout_echo: Option<String> = None;
-    if !o.read_only && o.worktree {
+    if let Some(map_arg) = o.map.as_deref() {
+        let resolved = resolve_reused_map(map_arg, &workdir, repo.as_deref())?;
+        extra["reusedMap"] = json!({
+            "source": resolved.source,
+            "sourceKind": resolved.kind,
+            "baseCommit": resolved.base_commit,
+            "text": resolved.text,
+            "sourceRoots": resolved.source_roots,
+        });
+        scout_echo = Some(format!("探路：复用地图（{}）", resolved.source));
+    } else if !o.read_only && o.worktree {
         if o.no_scout {
             scout_echo = Some("探路：跳过（--no-scout）".to_string());
         } else if !crate::config::scout_first_enabled(&config.value) {
@@ -3613,6 +3784,16 @@ pub fn launch(
         if let Some(exp) = &cmd_out_experiment {
             provisional["cmdOutGroup"] = exp["group"].clone();
         }
+        if extra["reusedMap"].is_object() {
+            let ms = s(&extra["reusedMap"], "source");
+            if !ms.is_empty() {
+                provisional["mapSource"] = json!(ms);
+            }
+            let mb = s(&extra["reusedMap"], "baseCommit");
+            if !mb.is_empty() {
+                provisional["mapBaseCommit"] = json!(mb);
+            }
+        }
         let (queued_at, q_ahead, queued_ns) = if scout_first {
             touch(run.join(".scouting"));
             provisional["scoutFirst"] = json!(true);
@@ -3718,6 +3899,15 @@ pub fn launch(
         let _ = write(run.join("raw-brief.md"), raw_brief);
         let (composed, map_end) =
             crate::scout_first::build_writer_brief_with_end(raw_brief, note, Some(ctrl_reply));
+        scout_reply_map_end = Some(map_end);
+        Some(composed)
+    } else if extra["reusedMap"].is_object() {
+        let rm = &extra["reusedMap"];
+        let map_text = s(rm, "text");
+        let _ = write(run.join("scout-map.md"), map_text);
+        let _ = write(run.join("raw-brief.md"), prompt);
+        let (composed, map_end) =
+            crate::scout_first::build_writer_brief_with_end(prompt, map_text, None);
         scout_reply_map_end = Some(map_end);
         Some(composed)
     } else {
@@ -4272,6 +4462,37 @@ pub fn launch(
     if !s(extra, "scoutLaunchError").is_empty() {
         meta["scoutLaunchError"] = extra["scoutLaunchError"].clone();
     }
+    if extra["reusedMap"].is_object() {
+        let rm = &extra["reusedMap"];
+        let map_source = s(rm, "source");
+        let map_base = s(rm, "baseCommit");
+        let map_kind = s(rm, "sourceKind");
+        if !map_source.is_empty() {
+            meta["mapSource"] = json!(map_source);
+        }
+        if !map_base.is_empty() {
+            meta["mapBaseCommit"] = json!(map_base);
+        }
+        let map_abs = run
+            .join("scout-map.md")
+            .canonicalize()
+            .unwrap_or_else(|_| run.join("scout-map.md"));
+        let mut scout_doc = json!({
+            "status": "accepted",
+            "reused": true,
+            "mapSource": map_source,
+            "mapSourceKind": map_kind,
+            "mapPath": map_abs,
+        });
+        if !map_base.is_empty() {
+            scout_doc["mapBaseCommit"] = json!(map_base);
+        }
+        let source_roots = strings(&rm["sourceRoots"]);
+        if !source_roots.is_empty() {
+            scout_doc["sourceRoots"] = json!(source_roots);
+        }
+        meta["scout"] = scout_doc;
+    }
     if extra["scoutCarried"].is_object() {
         let mut carried = extra["scoutCarried"].clone();
         if run.join("scout-map.md").is_file() {
@@ -4718,6 +4939,87 @@ mod purpose_tests {
         assert_eq!(s(&sum2, "state"), "launch_failed");
         assert!(s(&sum2, "error").contains("boom before pid"));
         assert!(!reap_dead_launch(&run2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_launch_accepts_map_on_start_and_rejects_on_reply() {
+        let args: Vec<String> = vec![
+            "--worktree".into(),
+            "--map".into(),
+            "scout-run-1".into(),
+            "do work".into(),
+        ];
+        let o = parse_launch(&args, false, false).expect("start --map");
+        assert_eq!(o.map.as_deref(), Some("scout-run-1"));
+
+        let reply_args: Vec<String> = vec![
+            "run-1".into(),
+            "--map".into(),
+            "scout-run-1".into(),
+            "follow up".into(),
+        ];
+        assert!(parse_launch(&reply_args, true, false).is_err());
+    }
+
+    #[test]
+    fn resolve_reused_map_fail_closed_for_missing_empty_and_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-resolve-map-unit-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(resolve_reused_map("", &dir, None).is_err());
+        assert!(resolve_reused_map("nonexistent-map-or-run-xyz", &dir, None).is_err());
+
+        let empty_file = dir.join("empty.md");
+        fs::write(&empty_file, "   \n").unwrap();
+        assert!(resolve_reused_map(&empty_file.to_string_lossy(), &dir, None).is_err());
+
+        let plain_dir = dir.join("subdir");
+        fs::create_dir_all(&plain_dir).unwrap();
+        assert!(resolve_reused_map(&plain_dir.to_string_lossy(), &dir, None).is_err());
+
+        let valid_file = dir.join("map.md");
+        fs::write(&valid_file, "改 `src/a.rs`\n").unwrap();
+        let resolved = resolve_reused_map(&valid_file.to_string_lossy(), &dir, None).unwrap();
+        assert_eq!(resolved.kind, "file");
+        assert!(resolved.text.contains("src/a.rs"));
+        assert!(resolved.source_roots.is_empty());
+
+        let scout_wt = dir.join("scout-wt");
+        let scout_wd = dir.join("scout-wd");
+        let scout_run_dir = dir.join("20261129-120000-scout-root-test");
+        fs::create_dir_all(&scout_wt).unwrap();
+        fs::create_dir_all(&scout_wd).unwrap();
+        fs::create_dir_all(&scout_run_dir).unwrap();
+        write_json(
+            scout_run_dir.join("meta.json"),
+            &json!({
+                "run": "20261129-120000-scout-root-test",
+                "mode": "read-only",
+                "workdir": scout_wd,
+                "worktree": {"path": scout_wt, "source": dir},
+                "base": {"head": "deadbeef"},
+            }),
+        )
+        .unwrap();
+        write(scout_run_dir.join("result.md"), "看 [a.rs](file:///tmp/a.rs)\n").unwrap();
+        write(scout_run_dir.join("exit_code"), "0\n").unwrap();
+        write_json(scout_run_dir.join("summary.json"), &json!({"state": "answered"})).unwrap();
+        let resolved_run =
+            resolve_reused_map(&scout_run_dir.to_string_lossy(), &dir, None).unwrap();
+        assert_eq!(resolved_run.kind, "run");
+        assert!(resolved_run
+            .source_roots
+            .contains(&scout_wt.to_string_lossy().into_owned()));
+        assert!(resolved_run
+            .source_roots
+            .contains(&scout_wd.to_string_lossy().into_owned()));
 
         let _ = fs::remove_dir_all(&dir);
     }

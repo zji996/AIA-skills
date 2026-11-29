@@ -1348,6 +1348,16 @@ fn status_with_opts_and_work(
     if !s(&meta, "scoutRun").is_empty() {
         out["scoutRun"] = meta["scoutRun"].clone();
     }
+    if !s(&meta, "mapSource").is_empty() {
+        out["mapSource"] = meta["mapSource"].clone();
+    }
+    if !s(&meta, "mapBaseCommit").is_empty() {
+        out["mapBaseCommit"] = meta["mapBaseCommit"].clone();
+    }
+    if meta["mapDriftedFiles"].is_array() {
+        out["mapDriftedFiles"] = meta["mapDriftedFiles"].clone();
+        out["mapDriftedCount"] = json!(meta["mapDriftedFiles"].as_array().map(Vec::len).unwrap_or(0));
+    }
     if sum.is_object() {
         for key in [
             "finishedAt",
@@ -1396,6 +1406,9 @@ fn status_with_opts_and_work(
             "scoutAnchorsTotal",
             "scoutAdopted",
             "scoutAdoptedBy",
+            "mapSource",
+            "mapBaseCommit",
+            "mapDriftedFiles",
             "scout",
             "preEditSteps",
             "agyAccount",
@@ -1413,6 +1426,11 @@ fn status_with_opts_and_work(
             {
                 out[key] = v.clone();
             }
+        }
+        if sum["mapDriftedFiles"].is_array() {
+            out["mapDriftedFiles"] = sum["mapDriftedFiles"].clone();
+            out["mapDriftedCount"] =
+                json!(sum["mapDriftedFiles"].as_array().map(Vec::len).unwrap_or(0));
         }
         if !s(&out, "scoutAdoptedBy").is_empty()
             || b(&out, "scoutAdopted")

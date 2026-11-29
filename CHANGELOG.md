@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：新增 `delegate start --map <run-id|文件>`（`queue add` 同透传），把既有侦察/审查运行结果或本地地图文件按现有 scout-first 格式直接注入写手首轮提示词并跳过自起侦察（失败关闭：来源缺失、未结束、空结果或不可读时拒绝启动不留运行）；`meta.json` 记 `mapSource`/`mapBaseCommit`，开工对比 `mapBaseCommit..` 写手基线并在提及文件有变动时于地图下方追加漂移文件与提交摘要提示（无漂移不加）；`card`/`status`/`show` 显示「地图复用自 `<来源>`」与漂移文件数，`usage --by scout` 区分「复用地图 / 自带侦察 / 无侦察」汇总返工率与 token 成本。
+
 - `delegate`：修复两步派发侦察阶段执行 `delegate reply --now` 误停父运行并丢轮的问题——`--now` 停当前轮前先做只读可续跑预检（确认工作区与会话可续接；已归档、会话丢失或工作区未就绪时直接拒绝并给出原因与下一步，不改运行状态）；侦察阶段收到 `reply` 或 `reply --now` 时不打断探路，排入写手首轮提示词并与探路笔记（含探路失败/丢弃路径与附图）一并交付，回显「侦察中，追加内容会在写手开工时一并交给它。」。
 - `delegate`：将 `crates/delegate` Rust 单元测试纳入 `scripts/verify.sh` 门禁并隔离全部测试目录（收口 `common::config_dir()`、测试期默认落入临时目录并加防真实用户目录误写守卫）；修复 `LockGuard::drop` 未先 `flock(LOCK_UN)` 导致并发子进程窗口锁延迟释放、`hook_check` 未向 `work::load_readonly_in_at` 透传评估时间及过时单测。
 

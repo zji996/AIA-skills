@@ -23,6 +23,7 @@ const LAUNCH: &[(&str, &str)] = &[
     ("--no-remote", "Disable SSH remote execution for this run and its replies (same as DELEGATE_REMOTE=0)."),
     ("--no-brief-check", "Skip the read-only static brief preflight check on backtick paths and symbols (also configurable via .delegate.json briefCheck: false)."),
     ("--no-scout", "Skip the default read-only scout-first map pass for worktree write tasks (also configurable via .delegate.json scoutFirst: false)."),
+    ("--map RUN|FILE", "Reuse an existing scout/review run's result or a local map file as the writer's scout handoff note (implies --no-scout; fail-closed if missing, unfinished, unreadable, or empty). Records mapSource/mapBaseCommit and appends a drift warning below the map if mentioned files changed before writer start. Use when multiple writers edit the same area; avoid when writers touch unrelated areas or an earlier writer will heavily rewrite code a later writer edits (separate scouts are more accurate)."),
     ("--evidence-timeout DURATION", "Evidence command limit excluding queue time (default: 30m)."),
     ("--max-answer CHARS", "Ask for this answer length; failed compression displays a bounded excerpt and preserves the full result."),
     ("--timeout DURATION", "Optional limit for each attempt; no default. Stall guards remain active."),
@@ -563,9 +564,9 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
         "completion" => ("bash", "Print a thin bash completion script powered by `delegate __complete`. Add `eval \"$(delegate completion bash)\"` to ~/.bashrc to enable Tab completion for commands and agy account IDs.", &[
             ("bash", "Print the bash completion script to stdout."),
         ]),
-        "usage" => ("[--since DURATION|all] [--by account|day|run|repo|cmd-out|quota-rate] [--account ID] [--repo PATH] [--all] [--json]", "Summarize local token usage (default: agy runs over the last 24h) grouped by account slot id, local calendar day, run, repository, cmdOut A/B group, or daily quota rate (`quota-rate`, weighted tokens per 1% quota drop with agyVersion, default --since 7d). Splits author and reviewer tokens, folds in live-reported agy cumulative usage, and lists running runs without live usage separately as 运行中未计.", &[
+        "usage" => ("[--since DURATION|all] [--by account|day|run|repo|cmd-out|scout|quota-rate] [--account ID] [--repo PATH] [--all] [--json]", "Summarize local token usage (default: agy runs over the last 24h) grouped by account slot id, local calendar day, run, repository, cmdOut A/B group, scout mode (`scout`: reused-map vs self-scout vs no-scout with rework rate and cost), or daily quota rate (`quota-rate`, weighted tokens per 1% quota drop with agyVersion, default --since 7d). Splits author and reviewer tokens, folds in live-reported agy cumulative usage, and lists running runs without live usage separately as 运行中未计.", &[
             ("--since DURATION|all", "Time window to include (default: 24h, or 7d with --by quota-rate; e.g. 5h, 24h, 7d, 30d, all)."),
-            ("--by account|day|run|repo|cmd-out|quota-rate", "Grouping key (default: account). `cmd-out` summarizes A/B metrics; `quota-rate` shows daily weighted-token/1% rate per account and pool with agyVersion."),
+            ("--by account|day|run|repo|cmd-out|scout|quota-rate", "Grouping key (default: account). `cmd-out` summarizes A/B metrics; `scout` compares reused-map (`--map`), self-scout, and no-scout runs (rework rate, first-pass rate, avg tokens); `quota-rate` shows daily weighted-token/1% rate per account and pool with agyVersion."),
             ("--account ID", "Filter to one agy account slot id."),
             ("--repo PATH", "Filter to one repository path or basename."),
             ("--all", "Include non-agy (Pi) runs in addition to agy runs."),

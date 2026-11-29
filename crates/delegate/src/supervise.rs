@@ -1922,7 +1922,10 @@ fn prepare_run_in_supervisor(run: &Path, meta: &mut Value) -> Res<()> {
             let source = PathBuf::from(s(&meta["worktree"], "source"));
             meta["sourceStatusBaseline"] = crate::source_watch::baseline(&source)?;
             let refresh_net_base = s(meta, "netBase").is_empty()
-                || (is_new_tree && (b(meta, "scoutFirst") || b(meta, "scoutReply")));
+                || (is_new_tree
+                    && (b(meta, "scoutFirst")
+                        || b(meta, "scoutReply")
+                        || !s(meta, "mapSource").is_empty()));
             if refresh_net_base {
                 if let Ok(head) = git_text(&source, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]) {
                     if !head.is_empty() {
@@ -1934,7 +1937,91 @@ fn prepare_run_in_supervisor(run: &Path, meta: &mut Value) -> Res<()> {
 
         // Compare scout-recorded file blobs against the writer's freshly snapped baseline tree.
         // Never drop the map on drift; append one factual line to the end of the scout note in prompt.md.
-        if meta["scout"].is_object() && s(&meta["scout"], "status") == "accepted" {
+        // Reused scout map (`--map <run|file>`): compare `mapBaseCommit..` writer baseline
+        // on paths mentioned in the map, and append a drift warning below the map only if drifted.
+        if !s(meta, "mapSource").is_empty() {
+            let map_text = read(run.join("scout-map.md"));
+            let map_base = s(meta, "mapBaseCommit").to_string();
+            let writer_tree = s(&meta["base"], "tree").to_string();
+            let source_root = {
+                let src = s(&meta["worktree"], "source");
+                if !src.is_empty() {
+                    PathBuf::from(src)
+                } else {
+                    let wd = PathBuf::from(s(meta, "workdir"));
+                    git_top_fast(&wd).unwrap_or(wd)
+                }
+            };
+            let writer_head = {
+                let bh = s(&meta["base"], "head");
+                if !bh.is_empty() {
+                    bh.to_string()
+                } else {
+                    let nb = s(meta, "netBase");
+                    if !nb.is_empty() {
+                        nb.to_string()
+                    } else {
+                        git_text(&source_root, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+                            .unwrap_or_default()
+                    }
+                }
+            };
+            let mut root_bufs: Vec<PathBuf> = Vec::new();
+            let wd_buf = PathBuf::from(s(meta, "workdir"));
+            let mut candidate_roots: Vec<PathBuf> = vec![source_root.clone(), wd_buf];
+            for sr in strings(&meta["scout"]["sourceRoots"]) {
+                if !sr.is_empty() {
+                    candidate_roots.push(PathBuf::from(sr));
+                }
+            }
+            for p in &candidate_roots {
+                if !p.as_os_str().is_empty() {
+                    if !root_bufs.contains(p) {
+                        root_bufs.push(p.clone());
+                    }
+                    if let Ok(canon) = fs::canonicalize(p) {
+                        if !root_bufs.contains(&canon) {
+                            root_bufs.push(canon);
+                        }
+                    }
+                }
+            }
+            let strip_roots: Vec<&Path> = root_bufs.iter().map(PathBuf::as_path).collect();
+            let drift = crate::scout_first::detect_map_drift(
+                &source_root,
+                &map_text,
+                &strip_roots,
+                &map_base,
+                &writer_tree,
+                &writer_head,
+            );
+            meta["mapDriftedFiles"] = json!(&drift.drifted_files);
+            if meta["scout"].is_object() {
+                meta["scout"]["pathsTotal"] = json!(drift.mentioned_paths.len());
+                meta["scout"]["driftedPaths"] = json!(&drift.drifted_files);
+                if !drift.commits.is_empty() {
+                    meta["scout"]["driftedCommits"] = json!(&drift.commits);
+                }
+            }
+            if let Some(drift_note) =
+                crate::scout_first::format_map_drift_note(&drift.drifted_files, &drift.commits)
+            {
+                let prompt_path = run.join("prompt.md");
+                let prompt_text = read(&prompt_path);
+                let map_end = meta["scoutMapEnd"].as_u64().map(|v| v as usize);
+                let (updated, delta) =
+                    crate::scout_first::insert_note_at(&prompt_text, map_end, &drift_note);
+                if delta > 0 {
+                    write(&prompt_path, &updated)?;
+                    if let Some(end) = map_end {
+                        meta["scoutMapEnd"] = json!(end + delta);
+                    }
+                    if let Some(ulen) = meta["userPromptLen"].as_u64() {
+                        meta["userPromptLen"] = json!(ulen + delta as u64);
+                    }
+                }
+            }
+        } else if meta["scout"].is_object() && s(&meta["scout"], "status") == "accepted" {
             let scout_blobs: std::collections::BTreeMap<String, String> = meta["scout"]["blobs"]
                 .as_object()
                 .map(|obj| {
@@ -2132,6 +2219,17 @@ fn emit_scout_map_dropped(
 }
 
 fn apply_scout_summary(meta: &Value, sum: &mut Value) {
+    let map_source = s(meta, "mapSource");
+    if !map_source.is_empty() {
+        sum["mapSource"] = json!(map_source);
+    }
+    let map_base = s(meta, "mapBaseCommit");
+    if !map_base.is_empty() {
+        sum["mapBaseCommit"] = json!(map_base);
+    }
+    if meta["mapDriftedFiles"].is_array() {
+        sum["mapDriftedFiles"] = meta["mapDriftedFiles"].clone();
+    }
     let scout = &meta["scout"];
     if !scout.is_object() {
         let sr = s(meta, "scoutRun");

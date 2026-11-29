@@ -730,6 +730,7 @@ fn add_cmd(args: &[String]) -> Res<i32> {
         "--class",
         "--overflow",
         "--in",
+        "--map",
         "--work",
     ];
     let bool_start_flags = [

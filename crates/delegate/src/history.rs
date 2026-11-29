@@ -56,6 +56,9 @@ pub struct HistoryEntry {
     pub archive: String,
     pub cleaned: bool,
     pub source_root: String,
+    pub map_source: String,
+    pub map_base_commit: String,
+    pub map_drifted_files: Vec<String>,
 }
 
 impl HistoryEntry {
@@ -174,6 +177,13 @@ impl HistoryEntry {
         }
         if !self.source_root.is_empty() {
             obj.insert("sourceRoot".into(), json!(self.source_root));
+        }
+        if !self.map_source.is_empty() {
+            obj.insert("mapSource".into(), json!(self.map_source));
+            if !self.map_base_commit.is_empty() {
+                obj.insert("mapBaseCommit".into(), json!(self.map_base_commit));
+            }
+            obj.insert("mapDriftedFiles".into(), json!(self.map_drifted_files));
         }
         Value::Object(obj)
     }
@@ -675,6 +685,39 @@ fn build_finish_record(run: &Path) -> Option<(String, Value)> {
     if !scout_run.is_empty() {
         rec.insert("scoutRun".into(), json!(scout_run));
     }
+    let map_source = {
+        let v = s(&sum, "mapSource");
+        if !v.is_empty() {
+            v
+        } else {
+            let m = s(&meta, "mapSource");
+            if !m.is_empty() {
+                m
+            } else {
+                s(&meta["scout"], "mapSource")
+            }
+        }
+    };
+    if !map_source.is_empty() {
+        rec.insert("mapSource".into(), json!(map_source));
+        let map_base = {
+            let v = s(&sum, "mapBaseCommit");
+            if !v.is_empty() {
+                v
+            } else {
+                s(&meta, "mapBaseCommit")
+            }
+        };
+        if !map_base.is_empty() {
+            rec.insert("mapBaseCommit".into(), json!(map_base));
+        }
+        let drifted = if sum["mapDriftedFiles"].is_array() {
+            strings(&sum["mapDriftedFiles"])
+        } else {
+            strings(&meta["mapDriftedFiles"])
+        };
+        rec.insert("mapDriftedFiles".into(), json!(drifted));
+    }
     if !first_line.is_empty() {
         rec.insert("promptFirstLine".into(), json!(first_line));
     }
@@ -987,6 +1030,15 @@ fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
                 }
                 if b(&v, "cleaned") {
                     entry.cleaned = true;
+                }
+                if !s(&v, "mapSource").is_empty() {
+                    entry.map_source = s(&v, "mapSource").to_string();
+                }
+                if !s(&v, "mapBaseCommit").is_empty() {
+                    entry.map_base_commit = s(&v, "mapBaseCommit").to_string();
+                }
+                if v["mapDriftedFiles"].is_array() {
+                    entry.map_drifted_files = strings(&v["mapDriftedFiles"]);
                 }
                 if !s(&v, "sourceRoot").is_empty() {
                     entry.source_root = s(&v, "sourceRoot").to_string();
@@ -1986,29 +2038,77 @@ pub fn show_command(args: &[String]) -> Res<i32> {
     }
 
     let original_expired = disk_dir.is_none();
-    let (wt_info, interrupted_by_now, reply_now, agy_account_switch, review_agy_account_switch) =
-        if let Some(ref dir) = disk_dir {
-            let meta = json(dir.join("meta.json"));
-            let sum = json(dir.join("summary.json"));
-            let pick_switch = |key: &str| {
-                if meta[key].is_object() {
-                    meta[key].clone()
-                } else if sum[key].is_object() {
-                    sum[key].clone()
-                } else {
-                    Value::Null
-                }
-            };
-            (
-                crate::worktree::display_info(dir, &meta),
-                b(&sum, "interruptedByNow"),
-                b(&meta, "replyNow"),
-                pick_switch("agyAccountSwitch"),
-                pick_switch("reviewAgyAccountSwitch"),
-            )
-        } else {
-            (None, false, false, Value::Null, Value::Null)
+    let (
+        wt_info,
+        interrupted_by_now,
+        reply_now,
+        agy_account_switch,
+        review_agy_account_switch,
+        map_source,
+        map_base_commit,
+        map_drifted_files,
+    ) = if let Some(ref dir) = disk_dir {
+        let meta = json(dir.join("meta.json"));
+        let sum = json(dir.join("summary.json"));
+        let pick_switch = |key: &str| {
+            if meta[key].is_object() {
+                meta[key].clone()
+            } else if sum[key].is_object() {
+                sum[key].clone()
+            } else {
+                Value::Null
+            }
         };
+        let ms = {
+            let v = s(&sum, "mapSource");
+            if !v.is_empty() {
+                v.to_string()
+            } else {
+                let m = s(&meta, "mapSource");
+                if !m.is_empty() {
+                    m.to_string()
+                } else {
+                    s(&meta["scout"], "mapSource").to_string()
+                }
+            }
+        };
+        let mb = {
+            let v = s(&sum, "mapBaseCommit");
+            if !v.is_empty() {
+                v.to_string()
+            } else {
+                s(&meta, "mapBaseCommit").to_string()
+            }
+        };
+        let md = if sum["mapDriftedFiles"].is_array() {
+            strings(&sum["mapDriftedFiles"])
+        } else if meta["mapDriftedFiles"].is_array() {
+            strings(&meta["mapDriftedFiles"])
+        } else {
+            strings(&meta["scout"]["driftedPaths"])
+        };
+        (
+            crate::worktree::display_info(dir, &meta),
+            b(&sum, "interruptedByNow"),
+            b(&meta, "replyNow"),
+            pick_switch("agyAccountSwitch"),
+            pick_switch("reviewAgyAccountSwitch"),
+            ms,
+            mb,
+            md,
+        )
+    } else {
+        (
+            None,
+            false,
+            false,
+            Value::Null,
+            Value::Null,
+            hist.as_ref().map(|h| h.map_source.clone()).unwrap_or_default(),
+            hist.as_ref().map(|h| h.map_base_commit.clone()).unwrap_or_default(),
+            hist.as_ref().map(|h| h.map_drifted_files.clone()).unwrap_or_default(),
+        )
+    };
 
     // Gather unified fields from disk_dir (authoritative when present) + history fallback.
     let (
@@ -2338,6 +2438,14 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         if tokens_delta.as_object().is_some_and(|o| !o.is_empty()) {
             out["tokensDelta"] = tokens_delta;
         }
+        if !map_source.is_empty() {
+            out["mapSource"] = json!(map_source);
+            if !map_base_commit.is_empty() {
+                out["mapBaseCommit"] = json!(map_base_commit);
+            }
+            out["mapDriftedFiles"] = json!(map_drifted_files);
+            out["mapDriftedCount"] = json!(map_drifted_files.len());
+        }
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return Ok(0);
     }
@@ -2394,6 +2502,32 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         crate::agy_accounts::format_account_switch_line(&review_agy_account_switch, true)
     {
         println!("换号：{line}");
+    }
+    if !map_source.is_empty() {
+        let base_note = if map_base_commit.len() >= 7 {
+            format!("（基线 {}）", &map_base_commit[..7])
+        } else if !map_base_commit.is_empty() {
+            format!("（基线 {map_base_commit}）")
+        } else {
+            String::new()
+        };
+        let drift_note = if map_drifted_files.is_empty() {
+            "漂移文件 0".to_string()
+        } else {
+            let preview: Vec<String> = map_drifted_files.iter().take(8).cloned().collect();
+            let more = if map_drifted_files.len() > 8 {
+                format!(" 等共 {} 个", map_drifted_files.len())
+            } else {
+                String::new()
+            };
+            format!(
+                "漂移文件 {}（{}{}）",
+                map_drifted_files.len(),
+                preview.join(", "),
+                more
+            )
+        };
+        println!("探路：地图复用自 {map_source}{base_note} · {drift_note}");
     }
 
     if !started_at.is_empty() || !finished_at.is_empty() {

@@ -6,7 +6,7 @@
 use crate::brief_check::{self, PathMention};
 use crate::common::{git_command, s};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -229,6 +229,159 @@ pub fn format_changed_paths_note(changed: &[String]) -> Option<String> {
     Some(format!(
         "注：探路后以下文件在当前基线中已变动，行号可能偏移：{body}"
     ))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapDrift {
+    pub mentioned_paths: Vec<String>,
+    pub drifted_files: Vec<String>,
+    pub commits: Vec<String>,
+}
+
+/// Detect whether any repo-relative paths mentioned in a reused scout map changed between
+/// `map_base_commit` and the writer's baseline (`writer_base_tree` / `writer_base_head`).
+/// Uses the unified `brief_check::scan_path_mentions` scanner to extract paths, `git diff`
+/// against the writer's snapshot tree/commit to find drifted files, and `git log --oneline`
+/// against `writer_base_head` to collect concise commit summaries.
+pub fn detect_map_drift(
+    repo: &Path,
+    map_text: &str,
+    strip_roots: &[&Path],
+    map_base_commit: &str,
+    writer_base_tree: &str,
+    writer_base_head: &str,
+) -> MapDrift {
+    let mentions = brief_check::scan_path_mentions(map_text, strip_roots);
+    let mut mentioned_set: BTreeSet<String> = BTreeSet::new();
+    for m in mentions {
+        let p = m.path.trim_end_matches('/').to_string();
+        if p.is_empty() || p.starts_with('/') || p.split('/').any(|c| c == "..") {
+            continue;
+        }
+        mentioned_set.insert(p);
+    }
+    let mentioned_paths: Vec<String> = mentioned_set.into_iter().collect();
+    let target = if !writer_base_tree.is_empty() {
+        writer_base_tree
+    } else {
+        writer_base_head
+    };
+    if mentioned_paths.is_empty()
+        || map_base_commit.is_empty()
+        || target.is_empty()
+        || map_base_commit == target
+        || !repo.is_dir()
+    {
+        return MapDrift {
+            mentioned_paths,
+            drifted_files: Vec::new(),
+            commits: Vec::new(),
+        };
+    }
+
+    let mut drifted_set: BTreeSet<String> = BTreeSet::new();
+    for chunk in mentioned_paths.chunks(200) {
+        let mut cmd = git_command();
+        cmd.arg("-C")
+            .arg(repo)
+            .args(["diff", "--name-only", "-z", map_base_commit, target, "--"]);
+        for p in chunk {
+            cmd.arg(p);
+        }
+        let Ok(out) = cmd.output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        for rec in out.stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let path = String::from_utf8_lossy(rec).trim().to_string();
+            if !path.is_empty() {
+                drifted_set.insert(path);
+            }
+        }
+    }
+    let drifted_files: Vec<String> = drifted_set.into_iter().collect();
+    if drifted_files.is_empty() {
+        return MapDrift {
+            mentioned_paths,
+            drifted_files,
+            commits: Vec::new(),
+        };
+    }
+
+    let mut commits: Vec<String> = Vec::new();
+    if !writer_base_head.is_empty() && map_base_commit != writer_base_head {
+        let range = format!("{map_base_commit}..{writer_base_head}");
+        let mut cmd = git_command();
+        cmd.arg("-C")
+            .arg(repo)
+            .args(["log", "--oneline", "--no-decorate", "-n", "20", &range, "--"]);
+        for p in drifted_files.iter().take(200) {
+            cmd.arg(p);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        commits.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    MapDrift {
+        mentioned_paths,
+        drifted_files,
+        commits,
+    }
+}
+
+pub fn format_map_drift_note(drifted_files: &[String], commits: &[String]) -> Option<String> {
+    if drifted_files.is_empty() {
+        return None;
+    }
+    const MAX_FILES: usize = 20;
+    const MAX_COMMITS: usize = 15;
+    let files_body = if drifted_files.len() <= MAX_FILES {
+        drifted_files
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join("、")
+    } else {
+        format!(
+            "{} 等共 {} 个",
+            drifted_files[..MAX_FILES]
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join("、"),
+            drifted_files.len()
+        )
+    };
+    let mut lines = vec![
+        "### 地图基线漂移提示".to_string(),
+        "这些文件在地图之后改过，先核对再用；其余照用：".to_string(),
+        format!("- 变动文件：{files_body}"),
+    ];
+    if !commits.is_empty() {
+        lines.push("- 改动提交摘要：".to_string());
+        for c in commits.iter().take(MAX_COMMITS) {
+            lines.push(format!("  - {c}"));
+        }
+        if commits.len() > MAX_COMMITS {
+            lines.push(format!("  - 等共 {} 条提交", commits.len()));
+        }
+    } else {
+        lines.push("- 改动来源：工作区未提交改动".to_string());
+    }
+    Some(lines.join("\n"))
 }
 
 /// Insert a factual note line at `map_end` (the exact end of the scout handoff note in `prompt.md`).
@@ -777,5 +930,81 @@ mod tests {
             json!({"e":"write","path":"c.rs"}),
         ];
         assert_eq!(compute_pre_edit_steps(&evs), 3);
+    }
+
+    fn git_ok(repo: &Path, args: &[&str]) -> String {
+        let out = git_command()
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn detect_map_drift_tracks_only_mentioned_files_and_synthetic_worktree_base() {
+        let repo = temp_dir("map-drift");
+        git_ok(&repo, &["init", "-q"]);
+        write_files(&repo, &["src/alpha.rs", "src/beta.rs", "src/other.rs"]);
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(&repo, &["commit", "-qm", "init base"]);
+        let c1 = git_ok(&repo, &["rev-parse", "HEAD"]);
+        let c1_tree = git_ok(&repo, &["rev-parse", "HEAD^{tree}"]);
+        // Simulate a scout run's synthetic worktree-base-commit (same tree, parent = c1).
+        let scout_wt_base = git_ok(
+            &repo,
+            &["commit-tree", &c1_tree, "-p", &c1, "-m", "delegate: working tree"],
+        );
+
+        let map_text = "查看 [src/alpha.rs](src/alpha.rs#L1-L3) 与 `src/beta.rs`。";
+
+        // 1. No drift at same commit
+        let d0 = detect_map_drift(&repo, map_text, &[&repo], &scout_wt_base, &c1_tree, &c1);
+        assert!(d0.drifted_files.is_empty());
+        assert!(d0.commits.is_empty());
+        assert!(format_map_drift_note(&d0.drifted_files, &d0.commits).is_none());
+
+        // 2. Unrelated file changes -> still no drift
+        fs::write(repo.join("src/other.rs"), "// touched other\n").unwrap();
+        git_ok(&repo, &["commit", "-qam", "touch unrelated other.rs"]);
+        let c2 = git_ok(&repo, &["rev-parse", "HEAD"]);
+        let c2_tree = git_ok(&repo, &["rev-parse", "HEAD^{tree}"]);
+        let d1 = detect_map_drift(&repo, map_text, &[&repo], &scout_wt_base, &c2_tree, &c2);
+        assert!(d1.drifted_files.is_empty());
+
+        // 3. Mentioned file changes -> drift detected with commit summary (no synthetic commit)
+        fs::write(repo.join("src/alpha.rs"), "// updated alpha\n").unwrap();
+        git_ok(&repo, &["commit", "-qam", "update alpha implementation"]);
+        let c3 = git_ok(&repo, &["rev-parse", "HEAD"]);
+        let c3_tree = git_ok(&repo, &["rev-parse", "HEAD^{tree}"]);
+        let d2 = detect_map_drift(&repo, map_text, &[&repo], &scout_wt_base, &c3_tree, &c3);
+        assert_eq!(d2.drifted_files, vec!["src/alpha.rs".to_string()]);
+        assert_eq!(d2.commits.len(), 1);
+        assert!(d2.commits[0].contains("update alpha implementation"));
+        assert!(!d2.commits[0].contains("delegate: working tree"));
+
+        let note = format_map_drift_note(&d2.drifted_files, &d2.commits).unwrap();
+        assert!(note.contains("这些文件在地图之后改过，先核对再用；其余照用"));
+        assert!(note.contains("`src/alpha.rs`"));
+        assert!(note.contains("update alpha implementation"));
+
+        let (composed, map_end) = build_writer_brief_with_end("任务说明", map_text, None);
+        let full = format!("{composed}\n\n---\n合同\n");
+        let (updated, delta) = insert_note_at(&full, Some(map_end), &note);
+        assert!(delta > 0);
+        let idx_map = updated.find("src/beta.rs").unwrap();
+        let idx_note = updated.find("这些文件在地图之后改过，先核对再用；其余照用").unwrap();
+        let idx_sep = updated.find("\n\n---\n合同").unwrap();
+        assert!(idx_map < idx_note && idx_note < idx_sep);
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }

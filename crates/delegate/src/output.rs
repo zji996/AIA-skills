@@ -795,6 +795,23 @@ pub fn human_line_with_repo(
             .join(", ");
         parts.push(format!("快照对象已丢失（{list}，可能被 git prune 清理）"));
     }
+    let map_source = {
+        let v = s(status, "mapSource");
+        if !v.is_empty() {
+            v
+        } else {
+            s(&status["scout"], "mapSource")
+        }
+    };
+    if !map_source.is_empty() {
+        let drifted = status["mapDriftedFiles"]
+            .as_array()
+            .map(Vec::len)
+            .or_else(|| status["scout"]["driftedPaths"].as_array().map(Vec::len))
+            .or_else(|| status["mapDriftedCount"].as_u64().map(|v| v as usize))
+            .unwrap_or(0);
+        parts.push(format!("地图复用自 {map_source}（漂移文件 {drifted}）"));
+    }
     let pending_notes = n(status, "pendingNotes");
     if pending_notes > 0 {
         parts.push(format!("待办 {pending_notes}"));
@@ -955,6 +972,21 @@ pub fn human_detail(run: &Path, status: &Value) -> String {
         lines.push("  中断：本轮被 delegate reply --now 打断".to_string());
     } else if b(status, "replyNow") {
         lines.push("  续做来源：由 delegate reply --now 打断上一轮后在同会话发起".to_string());
+    }
+    let drifted_files = {
+        let direct = strings(&status["mapDriftedFiles"]);
+        if !direct.is_empty() {
+            direct
+        } else {
+            strings(&status["scout"]["driftedPaths"])
+        }
+    };
+    if !drifted_files.is_empty() {
+        lines.push(format!(
+            "  地图漂移文件（{}）：{}",
+            drifted_files.len(),
+            drifted_files.join(", ")
+        ));
     }
     let wt_path = s(status, "worktree");
     if !wt_path.is_empty() {

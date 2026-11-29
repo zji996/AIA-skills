@@ -1595,7 +1595,338 @@ fn collect_cmd_out_run_info(state: &Path) -> HashMap<String, CmdOutRunInfo> {
     map
 }
 
-/// CLI entrypoint: `delegate usage [--since 24h|7d|all] [--by account|day|run|repo|cmd-out] [--account ID] [--repo PATH] [--all] [--json]`
+#[derive(Debug, Clone)]
+struct RawScoutRun {
+    parent: String,
+    mode: String,
+    scout_for_write: bool,
+    reused_map: bool,
+    self_scout: bool,
+    is_rework: bool,
+    rework_recorded: bool,
+    has_accept: bool,
+    accept_first_pass: bool,
+    pre_edit_steps: Option<u64>,
+    drifted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ScoutRunInfo {
+    group: String,
+    root_run: String,
+    is_write_chain: bool,
+    has_rework: bool,
+    has_accept: bool,
+    accept_first_pass: bool,
+    pre_edit_steps: Option<u64>,
+    drifted: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ScoutGroupMetrics {
+    runs: u64,
+    rework_runs: u64,
+    accept_total: u64,
+    accept_first_pass: u64,
+    drifted_runs: u64,
+    pre_edit_steps_sum: u64,
+    pre_edit_steps_count: u64,
+    total_tokens: i64,
+}
+
+impl ScoutGroupMetrics {
+    fn label(group: &str) -> &'static str {
+        match group {
+            "reused-map" => "复用地图",
+            "self-scout" => "自带侦察",
+            "no-scout" => "无侦察",
+            "read-only" => "只读",
+            _ => "其他",
+        }
+    }
+
+    fn sort_rank(group: &str) -> u8 {
+        match group {
+            "reused-map" => 0,
+            "self-scout" => 1,
+            "no-scout" => 2,
+            "read-only" => 3,
+            _ => 4,
+        }
+    }
+
+    fn to_json(&self, group: &str) -> Value {
+        let rework_rate = if self.runs > 0 {
+            Some(round2((self.rework_runs as f64) / (self.runs as f64)))
+        } else {
+            None
+        };
+        let accept_rate = if self.accept_total > 0 {
+            Some(round2((self.accept_first_pass as f64) / (self.accept_total as f64)))
+        } else {
+            None
+        };
+        let avg_tokens = if self.runs > 0 {
+            Some(self.total_tokens / (self.runs as i64))
+        } else {
+            None
+        };
+        let avg_pre_edit = if self.pre_edit_steps_count > 0 {
+            Some(round2(
+                (self.pre_edit_steps_sum as f64) / (self.pre_edit_steps_count as f64),
+            ))
+        } else {
+            None
+        };
+        json!({
+            "label": Self::label(group),
+            "runs": self.runs,
+            "reworkRuns": self.rework_runs,
+            "reworkRate": rework_rate,
+            "acceptTotal": self.accept_total,
+            "acceptFirstPass": self.accept_first_pass,
+            "acceptFirstPassRate": accept_rate,
+            "driftedRuns": self.drifted_runs,
+            "totalTokens": self.total_tokens,
+            "avgTotalTokens": avg_tokens,
+            "avgPreEditSteps": avg_pre_edit,
+        })
+    }
+}
+
+fn inspect_scout_run(rdir: &Path) -> Option<(String, RawScoutRun)> {
+    let meta_path = rdir.join("meta.json");
+    if !meta_path.is_file() {
+        return None;
+    }
+    let meta = json(&meta_path);
+    if !meta.is_object() {
+        return None;
+    }
+    let sum = json(rdir.join("summary.json"));
+    let run_id = {
+        let r = s(&meta, "run");
+        if !r.is_empty() {
+            r.to_string()
+        } else if rdir.file_name().and_then(|n| n.to_str()) == Some("record") {
+            rdir.parent()
+                .and_then(|p| p.file_name())
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            rdir.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    if run_id.is_empty() {
+        return None;
+    }
+    let parent = s(&meta, "parent").to_string();
+    let mode = s(&meta, "mode").to_string();
+    let scout_for_write = b(&meta, "scoutForWrite");
+    let reused_map = !s(&meta, "mapSource").is_empty()
+        || !s(&sum, "mapSource").is_empty()
+        || b(&meta["scout"], "reused")
+        || b(&sum["scout"], "reused");
+    let self_scout = !reused_map
+        && (b(&meta, "scoutFirst")
+            || !s(&meta, "scoutRun").is_empty()
+            || !s(&sum, "scoutRun").is_empty()
+            || (meta["scout"].is_object() && !b(&meta["scout"], "reused"))
+            || (sum["scout"].is_object() && !b(&sum["scout"], "reused")));
+    let is_rework = s(&meta["rework"], "kind") == "rework";
+    let rework_recorded = meta["rework"]["used"].as_u64().unwrap_or(0) > 0
+        || sum["review"]["reworkRounds"].as_u64().unwrap_or(0) > 0;
+    let is_first_round = parent.is_empty() && meta["rework"].is_null();
+    let has_accept =
+        is_first_round && sum["accept"].is_object() && !b(&sum["accept"], "notExecuted");
+    let accept_first_pass = has_accept
+        && b(&sum["accept"], "ok")
+        && sum["review"]["reworkRounds"].as_u64().unwrap_or(0) == 0;
+    let pre_edit_steps = sum["preEditSteps"].as_u64();
+    let drifted = sum["mapDriftedFiles"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+        || meta["mapDriftedFiles"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        || meta["scout"]["driftedPaths"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+    Some((
+        run_id,
+        RawScoutRun {
+            parent,
+            mode,
+            scout_for_write,
+            reused_map,
+            self_scout,
+            is_rework,
+            rework_recorded,
+            has_accept,
+            accept_first_pass,
+            pre_edit_steps,
+            drifted,
+        },
+    ))
+}
+
+fn resolve_scout_run_map(raw_map: HashMap<String, RawScoutRun>) -> HashMap<String, ScoutRunInfo> {
+    let mut root_of: HashMap<String, String> = HashMap::new();
+    let mut root_rework: HashSet<String> = HashSet::new();
+    for (id, raw) in &raw_map {
+        let mut cur = id.as_str();
+        for _ in 0..32 {
+            let Some(item) = raw_map.get(cur) else {
+                break;
+            };
+            if item.parent.is_empty() || !raw_map.contains_key(&item.parent) {
+                break;
+            }
+            cur = item.parent.as_str();
+        }
+        let root_id = cur.to_string();
+        if raw.is_rework || raw.rework_recorded {
+            root_rework.insert(root_id.clone());
+        }
+        root_of.insert(id.clone(), root_id);
+    }
+
+    let mut out = HashMap::new();
+    for (id, raw) in &raw_map {
+        if raw.scout_for_write {
+            out.insert(
+                id.clone(),
+                ScoutRunInfo {
+                    group: "self-scout".to_string(),
+                    root_run: String::new(),
+                    is_write_chain: false,
+                    has_rework: false,
+                    has_accept: false,
+                    accept_first_pass: false,
+                    pre_edit_steps: None,
+                    drifted: false,
+                },
+            );
+            continue;
+        }
+        let root_id = root_of.get(id).cloned().unwrap_or_else(|| id.clone());
+        let root = raw_map.get(&root_id).unwrap_or(raw);
+        let group = if root.reused_map {
+            "reused-map"
+        } else if root.self_scout {
+            "self-scout"
+        } else if root.mode == "read-only" {
+            "read-only"
+        } else {
+            "no-scout"
+        };
+        let is_write_chain = group != "read-only";
+        out.insert(
+            id.clone(),
+            ScoutRunInfo {
+                group: group.to_string(),
+                root_run: root_id.clone(),
+                is_write_chain,
+                has_rework: root_rework.contains(&root_id),
+                has_accept: root.has_accept,
+                accept_first_pass: root.accept_first_pass,
+                pre_edit_steps: root.pre_edit_steps,
+                drifted: root.drifted,
+            },
+        );
+    }
+    out
+}
+
+fn collect_scout_run_info(state: &Path) -> HashMap<String, ScoutRunInfo> {
+    let mut raw_map: HashMap<String, RawScoutRun> = HashMap::new();
+    for rdir in runs::all_runs() {
+        if let Some((id, info)) = inspect_scout_run(&rdir) {
+            raw_map.entry(id).or_insert(info);
+        }
+    }
+    let repos = crate::index::discover_snapshot_repos(state, &[], None);
+    for (_, runs_dir) in repos {
+        for rdir in runs::all_runs_in(&runs_dir) {
+            if let Some((id, info)) = inspect_scout_run(&rdir) {
+                raw_map.entry(id).or_insert(info);
+            }
+        }
+    }
+    let arch_root = cache_dir().join("archive");
+    if let Ok(rd) = fs::read_dir(&arch_root) {
+        for ent in rd.flatten() {
+            let rec = ent.path().join("record");
+            if rec.is_dir() {
+                if let Some((id, info)) = inspect_scout_run(&rec) {
+                    raw_map.entry(id).or_insert(info);
+                }
+            }
+        }
+    }
+    resolve_scout_run_map(raw_map)
+}
+
+fn format_scout_comparison_human(groups: &BTreeMap<String, ScoutGroupMetrics>) -> String {
+    if groups.is_empty() {
+        return String::new();
+    }
+    let mut ordered: Vec<(&String, &ScoutGroupMetrics)> = groups.iter().collect();
+    ordered.sort_by(|a, b| {
+        ScoutGroupMetrics::sort_rank(a.0)
+            .cmp(&ScoutGroupMetrics::sort_rank(b.0))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let mut out = String::from("\n侦察方式对比（复用地图 vs 自带侦察）:\n");
+    out.push_str(&format!(
+        "  {:<22}  {:<5}  {:<14}  {:<14}  {:<12}  {:<10}\n",
+        "分组", "Runs", "返工率", "验收一次通过率", "平均总tokens", "平均首改前步"
+    ));
+    for (group, m) in ordered {
+        let label = format!("{} ({group})", ScoutGroupMetrics::label(group));
+        let rework_str = if m.runs > 0 {
+            let pct = (m.rework_runs as f64) * 100.0 / (m.runs as f64);
+            format!("{pct:.0}% ({}/{})", m.rework_runs, m.runs)
+        } else {
+            "-".to_string()
+        };
+        let acc_str = if m.accept_total > 0 {
+            let pct = (m.accept_first_pass as f64) * 100.0 / (m.accept_total as f64);
+            format!("{pct:.0}% ({}/{})", m.accept_first_pass, m.accept_total)
+        } else {
+            "-".to_string()
+        };
+        let avg_tok = if m.runs > 0 {
+            format_token_compact(m.total_tokens / (m.runs as i64))
+        } else {
+            "-".to_string()
+        };
+        let avg_steps = if m.pre_edit_steps_count > 0 {
+            format!(
+                "{:.1}",
+                (m.pre_edit_steps_sum as f64) / (m.pre_edit_steps_count as f64)
+            )
+        } else {
+            "-".to_string()
+        };
+        let drift_suffix = if group == "reused-map" && m.drifted_runs > 0 {
+            format!("  (漂移 {})", m.drifted_runs)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "  {:<22}  {:<5}  {:<14}  {:<14}  {:<12}  {:<10}{}\n",
+            label, m.runs, rework_str, acc_str, avg_tok, avg_steps, drift_suffix
+        ));
+    }
+    out
+}
+
+/// CLI entrypoint: `delegate usage [--since 24h|7d|all] [--by account|day|run|repo|cmd-out|scout|quota-rate] [--account ID] [--repo PATH] [--all] [--json]`
 pub fn command(args: &[String]) -> Res<i32> {
     let (pos, flags, kv) = parse_simple(
         "usage",
@@ -1613,9 +1944,12 @@ pub fn command(args: &[String]) -> Res<i32> {
     let json_out = has(&flags, "--json");
     let include_non_agy = has(&flags, "--all");
     let by = value(&kv, "--by").unwrap_or("account");
-    if !matches!(by, "account" | "day" | "run" | "repo" | "cmd-out" | "quota-rate") {
+    if !matches!(
+        by,
+        "account" | "day" | "run" | "repo" | "cmd-out" | "scout" | "quota-rate"
+    ) {
         return Err(format!(
-            "--by must be one of account|day|run|repo|cmd-out|quota-rate, got {by:?}"
+            "--by must be one of account|day|run|repo|cmd-out|scout|quota-rate, got {by:?}"
         ));
     }
     let since_str = value(&kv, "--since").unwrap_or(if by == "quota-rate" { "7d" } else { "24h" });
@@ -1683,6 +2017,11 @@ pub fn command(args: &[String]) -> Res<i32> {
     } else {
         HashMap::new()
     };
+    let scout_info = if by == "scout" {
+        collect_scout_run_info(&state_dir())
+    } else {
+        HashMap::new()
+    };
 
     let mut grand = BucketStats::default();
     let mut buckets: BTreeMap<String, BucketStats> = BTreeMap::new();
@@ -1705,9 +2044,70 @@ pub fn command(args: &[String]) -> Res<i32> {
                 .get(&e.run)
                 .map(|i| i.group.clone())
                 .unwrap_or_else(|| "(none)".to_string()),
+            "scout" => scout_info
+                .get(&e.run)
+                .map(|i| i.group.clone())
+                .unwrap_or_else(|| {
+                    if e.mode == "read-only" {
+                        "read-only".to_string()
+                    } else {
+                        "no-scout".to_string()
+                    }
+                }),
             _ => unreachable!(),
         };
         buckets.entry(key).or_default().add_entry(e);
+    }
+
+    let mut scout_comparison: BTreeMap<String, ScoutGroupMetrics> = BTreeMap::new();
+    if by == "scout" {
+        let mut seen_roots: HashSet<String> = HashSet::new();
+        for e in &entries {
+            let group = scout_info
+                .get(&e.run)
+                .map(|i| i.group.clone())
+                .unwrap_or_else(|| {
+                    if e.mode == "read-only" {
+                        "read-only".to_string()
+                    } else {
+                        "no-scout".to_string()
+                    }
+                });
+            if group == "read-only" {
+                continue;
+            }
+            let m = scout_comparison.entry(group).or_default();
+            m.total_tokens = m.total_tokens.saturating_add(e.tokens.total());
+            if let Some(info) = scout_info.get(&e.run) {
+                if info.is_write_chain
+                    && !info.root_run.is_empty()
+                    && seen_roots.insert(info.root_run.clone())
+                {
+                    m.runs += 1;
+                    if info.has_rework || e.rework {
+                        m.rework_runs += 1;
+                    }
+                    if info.has_accept {
+                        m.accept_total += 1;
+                        if info.accept_first_pass {
+                            m.accept_first_pass += 1;
+                        }
+                    }
+                    if info.drifted {
+                        m.drifted_runs += 1;
+                    }
+                    if let Some(steps) = info.pre_edit_steps {
+                        m.pre_edit_steps_sum = m.pre_edit_steps_sum.saturating_add(steps);
+                        m.pre_edit_steps_count += 1;
+                    }
+                }
+            } else if e.mode != "read-only" && seen_roots.insert(e.run.clone()) {
+                m.runs += 1;
+                if e.rework {
+                    m.rework_runs += 1;
+                }
+            }
+        }
     }
 
     let mut cmd_out_ab: BTreeMap<String, crate::cmd_out::CmdOutGroupMetrics> = BTreeMap::new();
@@ -1742,6 +2142,11 @@ pub fn command(args: &[String]) -> Res<i32> {
     let mut rows: Vec<(String, BucketStats)> = buckets.into_iter().collect();
     match by {
         "day" | "cmd-out" => rows.sort_by(|a, b| a.0.cmp(&b.0)),
+        "scout" => rows.sort_by(|a, b| {
+            ScoutGroupMetrics::sort_rank(&a.0)
+                .cmp(&ScoutGroupMetrics::sort_rank(&b.0))
+                .then_with(|| a.0.cmp(&b.0))
+        }),
         "run" => rows.sort_by(|a, b| {
             b.1.latest_epoch
                 .cmp(&a.1.latest_epoch)
@@ -1778,6 +2183,10 @@ pub fn command(args: &[String]) -> Res<i32> {
                 } else if by == "cmd-out" {
                     if let Some(m) = cmd_out_ab.get(k) {
                         obj["cmdOut"] = m.to_json();
+                    }
+                } else if by == "scout" {
+                    if let Some(m) = scout_comparison.get(k) {
+                        obj["scout"] = m.to_json(k);
                     }
                 }
                 obj
@@ -1831,6 +2240,12 @@ pub fn command(args: &[String]) -> Res<i32> {
                 .map(|(k, v)| (k.clone(), v.to_json()))
                 .collect();
             out_doc["cmdOutAb"] = Value::Object(ab_map);
+        } else if by == "scout" {
+            let sc_map: Map<String, Value> = scout_comparison
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_json(k)))
+                .collect();
+            out_doc["scoutComparison"] = Value::Object(sc_map);
         }
         println!("{}", out_doc);
         return Ok(0);
@@ -1849,6 +2264,7 @@ pub fn command(args: &[String]) -> Res<i32> {
             "run" => "Run",
             "repo" => "仓库",
             "cmd-out" => "cmdOut分组",
+            "scout" => "侦察方式",
             _ => "分组",
         };
         let key_w = rows
@@ -1892,6 +2308,8 @@ pub fn command(args: &[String]) -> Res<i32> {
     }
     if by == "cmd-out" && !cmd_out_ab.is_empty() {
         print!("{}", crate::cmd_out::format_ab_summary_human(&cmd_out_ab));
+    } else if by == "scout" && !scout_comparison.is_empty() {
+        print!("{}", format_scout_comparison_human(&scout_comparison));
     }
 
     if !uncounted_running.is_empty() {
@@ -2930,5 +3348,117 @@ mod tests {
         assert_eq!(deliveries[0]["cleaned"], true);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_scout_run_map_distinguishes_reused_map_self_scout_and_rework() {
+        let mut raw = HashMap::new();
+        raw.insert(
+            "scout-sub".to_string(),
+            RawScoutRun {
+                parent: String::new(),
+                mode: "read-only".to_string(),
+                scout_for_write: true,
+                reused_map: false,
+                self_scout: false,
+                is_rework: false,
+                rework_recorded: false,
+                has_accept: false,
+                accept_first_pass: false,
+                pre_edit_steps: None,
+                drifted: false,
+            },
+        );
+        raw.insert(
+            "writer-self".to_string(),
+            RawScoutRun {
+                parent: String::new(),
+                mode: "write".to_string(),
+                scout_for_write: false,
+                reused_map: false,
+                self_scout: true,
+                is_rework: false,
+                rework_recorded: false,
+                has_accept: true,
+                accept_first_pass: true,
+                pre_edit_steps: Some(4),
+                drifted: false,
+            },
+        );
+        raw.insert(
+            "writer-map".to_string(),
+            RawScoutRun {
+                parent: String::new(),
+                mode: "write".to_string(),
+                scout_for_write: false,
+                reused_map: true,
+                self_scout: false,
+                is_rework: false,
+                rework_recorded: false,
+                has_accept: true,
+                accept_first_pass: false,
+                pre_edit_steps: Some(2),
+                drifted: true,
+            },
+        );
+        raw.insert(
+            "writer-map-rework".to_string(),
+            RawScoutRun {
+                parent: "writer-map".to_string(),
+                mode: "write".to_string(),
+                scout_for_write: false,
+                reused_map: false,
+                self_scout: false,
+                is_rework: true,
+                rework_recorded: true,
+                has_accept: false,
+                accept_first_pass: false,
+                pre_edit_steps: None,
+                drifted: false,
+            },
+        );
+        let resolved = resolve_scout_run_map(raw);
+        assert_eq!(resolved["scout-sub"].group, "self-scout");
+        assert!(!resolved["scout-sub"].is_write_chain);
+        assert_eq!(resolved["writer-self"].group, "self-scout");
+        assert!(resolved["writer-self"].is_write_chain);
+        assert!(!resolved["writer-self"].has_rework);
+        assert_eq!(resolved["writer-map"].group, "reused-map");
+        assert!(resolved["writer-map"].has_rework);
+        assert!(resolved["writer-map"].drifted);
+        assert_eq!(resolved["writer-map-rework"].group, "reused-map");
+        assert_eq!(resolved["writer-map-rework"].root_run, "writer-map");
+
+        let mut cmp = BTreeMap::new();
+        cmp.insert(
+            "reused-map".to_string(),
+            ScoutGroupMetrics {
+                runs: 2,
+                rework_runs: 1,
+                accept_total: 2,
+                accept_first_pass: 1,
+                drifted_runs: 1,
+                pre_edit_steps_sum: 4,
+                pre_edit_steps_count: 2,
+                total_tokens: 12000,
+            },
+        );
+        cmp.insert(
+            "self-scout".to_string(),
+            ScoutGroupMetrics {
+                runs: 1,
+                rework_runs: 0,
+                accept_total: 1,
+                accept_first_pass: 1,
+                drifted_runs: 0,
+                pre_edit_steps_sum: 5,
+                pre_edit_steps_count: 1,
+                total_tokens: 20000,
+            },
+        );
+        let human = format_scout_comparison_human(&cmp);
+        assert!(human.contains("复用地图 (reused-map)"));
+        assert!(human.contains("自带侦察 (self-scout)"));
+        assert!(human.contains("50% (1/2)"));
     }
 }
