@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：修复工作项状态与合入不同步并新增 `work reopen`——已合入未结项的工作项不再退回 `ready`，统一保持 `verify` 并展示「已合入待结项」，Stop hook 提示 `delegate work close <W> --evidence "…"` 且 `UnreadEvent` 的 `events --since` 游标改为指向当前事件（`seq - 1`）而非旧全局游标；`apply --merge` 留下冲突标记时不自动关闭工作项、不误解锁下游且不写 `applied` 事件/历史，工作项落 `attention` 标「合入中（有冲突）」并提示解冲突后 `work close` 或撤销后 `reply --sync=agent`；新增 `delegate work reopen <W> --reason "…"` 恢复误关项并记录原因。
+
 - `delegate`：修复在 `.gitignore` 忽略或未跟踪空子目录下执行 `delegate start` 时映射到 worktree 子目录不存在导致 1 秒内以裸 `No such file or directory` 失败的问题——启动期预判目标子目录不会出现在工作区时（并由 supervisor 在 `worktree::prepare` 后兜底）自动退回工作区根目录，记录 `meta["workdirFallback"]`（同步写入历史记录），并在启动输出与 `delegate show` 显示「工作目录 `<相对路径>` 在工作区里不存在（未纳入 git），已改在工作区根目录启动」；同时为 agent/supervisor 进程启动与关键文件读写报错补上缺失的具体路径，避免 `summary.json["error"]` 出现裸 `os error 2`。
 
 - `delegate`：新增 `delegate start --map <run-id|文件>`（`queue add` 同透传），把既有侦察/审查运行结果或本地地图文件按现有 scout-first 格式直接注入写手首轮提示词并跳过自起侦察（失败关闭：来源缺失、未结束、空结果或不可读时拒绝启动不留运行）；`meta.json` 记 `mapSource`/`mapBaseCommit`，开工对比 `mapBaseCommit..` 写手基线并在提及文件有变动时于地图下方追加漂移文件与提交摘要提示（无漂移不加）；`card`/`status`/`show` 显示「地图复用自 `<来源>`」与漂移文件数，`usage --by scout` 区分「复用地图 / 自带侦察 / 无侦察」汇总返工率与 token 成本。

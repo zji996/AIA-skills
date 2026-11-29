@@ -2275,7 +2275,7 @@ fn is_alert_event_stale(
             return true;
         }
         if kind == "work_ready" {
-            return w.state != "ready";
+            return w.state != "ready" || w.applied;
         }
         if w.state == "done" {
             return true;
@@ -2723,6 +2723,13 @@ enum TemplateKind {
         title: String,
         wait_secs: i64,
         blocked_downstream: Vec<String>,
+        applied: bool,
+    },
+    WorkApplyConflict {
+        wid: String,
+        title: String,
+        run: Option<String>,
+        files: Vec<String>,
     },
     UnreadEvent {
         preview: String,
@@ -2832,6 +2839,19 @@ impl PendingItem {
             TemplateKind::WorkVerify { wid, .. } => {
                 format!("`delegate work close {wid} --evidence \"…\"`")
             }
+            TemplateKind::WorkApplyConflict { wid, run, .. } => {
+                let close_cmd = format!("delegate work close {wid} --evidence \"…\"");
+                if let Some(r) = run.as_deref().filter(|s| !s.is_empty()) {
+                    let reply_cmd = repo_prefix_cmd(
+                        self.repo_root.as_deref(),
+                        self.is_current,
+                        &format!("delegate reply {r} --sync=agent \"…\""),
+                    );
+                    format!("解冲突后 `{close_cmd}`，或撤销后 `{reply_cmd}`")
+                } else {
+                    format!("解冲突后 `{close_cmd}`")
+                }
+            }
             TemplateKind::UnreadEvent { cursor_seq, .. } => {
                 format!("`delegate events --since {cursor_seq}`")
             }
@@ -2923,11 +2943,17 @@ impl PendingItem {
                 title,
                 wait_secs,
                 blocked_downstream,
+                applied,
             } => {
                 let t = clip_title(title, TITLE_MAX_CHARS);
+                let label = if *applied { "已合入待结项" } else { "待闭环" };
                 if blocked_downstream.is_empty() {
                     let h = (*wait_secs).max(0) / 3600;
-                    format!("[{wid}] {t} 待闭环 {h} 小时。下一步：{next}{more}")
+                    if *applied && h == 0 {
+                        format!("[{wid}] {t} {label}。下一步：{next}{more}")
+                    } else {
+                        format!("[{wid}] {t} {label} {h} 小时。下一步：{next}{more}")
+                    }
                 } else {
                     let preview = format_downstream_preview(blocked_downstream);
                     let dur = if *wait_secs < 3600 {
@@ -2936,10 +2962,26 @@ impl PendingItem {
                         format!("{} 小时", (*wait_secs).max(0) / 3600)
                     };
                     format!(
-                        "[{wid}] {t} 待闭环 {dur}（挡 {} 个下游：{preview}）。下一步：{next}{more}",
+                        "[{wid}] {t} {label} {dur}（挡 {} 个下游：{preview}）。下一步：{next}{more}",
                         blocked_downstream.len()
                     )
                 }
+            }
+            TemplateKind::WorkApplyConflict {
+                wid, title, files, ..
+            } => {
+                let t = clip_title(title, TITLE_MAX_CHARS);
+                let files_tag = if files.is_empty() {
+                    String::new()
+                } else {
+                    let shown: Vec<&str> = files.iter().take(3).map(String::as_str).collect();
+                    if files.len() > 3 {
+                        format!("（{} 等 {} 个文件）", shown.join("、"), files.len())
+                    } else {
+                        format!("（{}）", shown.join("、"))
+                    }
+                };
+                format!("[{wid}] {t} 合入中（有冲突）{files_tag}。下一步：{next}{more}")
             }
             TemplateKind::UnreadEvent { preview, .. } => {
                 format!("{preview}。下一步：{next}{more}")
@@ -2983,7 +3025,8 @@ impl PendingItem {
         let obj = match &self.template {
             TemplateKind::WorkReady { wid, title, .. }
             | TemplateKind::WorkMissingBrief { wid, title }
-            | TemplateKind::WorkVerify { wid, title, .. } => {
+            | TemplateKind::WorkVerify { wid, title, .. }
+            | TemplateKind::WorkApplyConflict { wid, title, .. } => {
                 format!("[{wid}] {}", clip_title(title, TITLE_MAX_CHARS))
             }
             _ => self.display_name.clone(),
@@ -3031,7 +3074,8 @@ impl PendingItem {
             }),
             TemplateKind::WorkReady { wid, .. }
             | TemplateKind::WorkMissingBrief { wid, .. }
-            | TemplateKind::WorkVerify { wid, .. } => json!({
+            | TemplateKind::WorkVerify { wid, .. }
+            | TemplateKind::WorkApplyConflict { wid, .. } => json!({
                 "hook": self.hook_kind,
                 "runs": wid,
                 "workIds": [wid],
@@ -3957,7 +4001,14 @@ fn evaluate_core(
         if item.active_claim_for_latest_or_item(now).is_some() {
             continue;
         }
-        if !matches!(item.state.as_str(), "ready" | "verify") {
+        let is_apply_conflict = item.state == "attention" && !item.apply_conflicts.is_empty();
+        if !is_apply_conflict && !matches!(item.state.as_str(), "ready" | "verify") {
+            continue;
+        }
+        if out_items
+            .iter()
+            .any(|p| p.work_id_for_cooldown.as_deref() == Some(item.id.as_str()))
+        {
             continue;
         }
         let item_repo_norm = norm_path_str(&item.repo);
@@ -3983,7 +4034,7 @@ fn evaluate_core(
         };
         let created_age_secs = iso_epoch(created_raw).map_or(0, |ts| (now - ts).max(0));
 
-        if mode == EvalMode::Check {
+        if mode == EvalMode::Check && !is_apply_conflict {
             if let Some(&last_rem) = remind_map.get(&item.id).and_then(|m| m.get(caller_key)) {
                 if (now - last_rem) < cooldown_secs {
                     continue;
@@ -3997,6 +4048,59 @@ fn evaluate_core(
         } else {
             item.title.replace(['\n', '\r'], " ").trim().to_string()
         };
+
+        if is_apply_conflict {
+            let blocked_downstream =
+                work::blocked_downstream_in(&work_items, &[], std::slice::from_ref(&item.id));
+            let is_blocking = !blocked_downstream.is_empty();
+            if !is_blocking && current_only && !current_repo_str.is_empty() && !item_is_current {
+                continue;
+            }
+            let caller_dead = !item_caller.is_empty() && !liveness.is_alive(item_caller);
+            let mut is_orphan = false;
+            if item_caller.is_empty() && !allow_cross_session {
+                continue;
+            }
+            if !item_caller.is_empty() && item_caller != caller_id {
+                if !allow_cross_session {
+                    continue;
+                }
+                let penetrates = is_blocking && (caller_dead || age_secs >= stall_penetrate_secs);
+                if penetrates {
+                    is_orphan = caller_dead;
+                } else if liveness.can_takeover(item_caller, since_ts) {
+                    is_orphan = true;
+                } else {
+                    continue;
+                }
+            }
+            let priority_tier = if is_blocking { 2 } else { 3 };
+            let stall_score = (blocked_downstream.len() as u64).saturating_mul(wait_mins);
+            let files_preview = item.apply_conflicts.join("、");
+            out_items.push(PendingItem {
+                priority_tier,
+                stall_score,
+                blocked_downstream,
+                wait_secs: age_secs,
+                is_orphan,
+                hook_kind: "work",
+                category: "work_apply_conflict",
+                category_label: "合入中（有冲突）",
+                target_id: item.id.clone(),
+                display_name: title_raw.clone(),
+                repo_root: item_repo_path,
+                is_current: item_is_current,
+                status_text: format!("合入中（有冲突）：{files_preview}"),
+                work_id_for_cooldown: Some(item.id.clone()),
+                template: TemplateKind::WorkApplyConflict {
+                    wid: item.id.clone(),
+                    title: title_raw,
+                    run: item.latest_run_id().map(str::to_string),
+                    files: item.apply_conflicts.clone(),
+                },
+            });
+            continue;
+        }
 
         if item.state == "verify" {
             let blocked_downstream =
@@ -4031,6 +4135,8 @@ fn evaluate_core(
                     continue;
                 }
             }
+            let is_applied = item.applied && item.apply_conflicts.is_empty();
+            let verify_label = if is_applied { "已合入待结项" } else { "待闭环" };
             let stall_score = (blocked_downstream.len() as u64).saturating_mul(wait_mins);
             let (priority_tier, category, category_label, status_text) = if is_blocking {
                 let preview = format_downstream_preview(&blocked_downstream);
@@ -4039,18 +4145,19 @@ fn evaluate_core(
                     "stall_verify",
                     "卡链待闭环",
                     format!(
-                        "待闭环 {} 分钟（挡 {} 个下游：{preview}）",
+                        "{verify_label} {} 分钟（挡 {} 个下游：{preview}）",
                         wait_mins,
                         blocked_downstream.len()
                     ),
                 )
             } else {
-                (
-                    7,
-                    "work_verify",
-                    "待闭环",
-                    format!("待闭环 {} 小时", age_secs / 3600),
-                )
+                let hours = age_secs / 3600;
+                let st_text = if is_applied && hours == 0 {
+                    "已合入待结项".to_string()
+                } else {
+                    format!("{verify_label} {hours} 小时")
+                };
+                (7, "work_verify", verify_label, st_text)
             };
             out_items.push(PendingItem {
                 priority_tier,
@@ -4072,6 +4179,7 @@ fn evaluate_core(
                     title: title_raw,
                     wait_secs: age_secs,
                     blocked_downstream,
+                    applied: is_applied,
                 },
             });
             continue;
@@ -4631,6 +4739,57 @@ fn collect_unread_events(
 
         // Other alert events (`work_ready`, `queue_paused`, `needs_attention`, `review_verdict`, ...)
         let wid = s(pl, "workId").trim();
+        if matches!(kind, "work_stale" | "work_defer_expired") && !wid.is_empty() {
+            if let Some(w) = work_by_id.get(wid) {
+                if w.state == "verify" && w.applied && w.apply_conflicts.is_empty() {
+                    let dedup_key = format!("work_verify:{wid}");
+                    if !seen_event_keys.insert(dedup_key) {
+                        continue;
+                    }
+                    let title_raw = if w.title.trim().is_empty() {
+                        w.id.clone()
+                    } else {
+                        w.title.replace(['\n', '\r'], " ").trim().to_string()
+                    };
+                    let since_raw = if !w.state_since.trim().is_empty() {
+                        w.state_since.trim()
+                    } else {
+                        w.created_at.trim()
+                    };
+                    let age_secs = iso_epoch(since_raw).map_or(wait_secs, |ts| (now - ts).max(0));
+                    let hours = age_secs / 3600;
+                    let status_text = if hours == 0 {
+                        "已合入待结项".to_string()
+                    } else {
+                        format!("已合入待结项 {hours} 小时")
+                    };
+                    out_items.push(PendingItem {
+                        priority_tier: 3,
+                        stall_score: 0,
+                        blocked_downstream: Vec::new(),
+                        wait_secs: age_secs,
+                        is_orphan,
+                        hook_kind: "work",
+                        category: "work_verify",
+                        category_label: "已合入待结项",
+                        target_id: w.id.clone(),
+                        display_name: title_raw.clone(),
+                        repo_root: ev_repo_path,
+                        is_current: ev_is_current,
+                        status_text,
+                        work_id_for_cooldown: Some(w.id.clone()),
+                        template: TemplateKind::WorkVerify {
+                            wid: w.id.clone(),
+                            title: title_raw,
+                            wait_secs: age_secs,
+                            blocked_downstream: Vec::new(),
+                            applied: true,
+                        },
+                    });
+                    continue;
+                }
+            }
+        }
         let label = if !wid.is_empty() {
             format!("{wid}:{}", raw_name.replace(['\n', '\r'], " "))
         } else {
@@ -4666,7 +4825,7 @@ fn collect_unread_events(
             work_id_for_cooldown: None,
             template: TemplateKind::UnreadEvent {
                 preview,
-                cursor_seq,
+                cursor_seq: seq.saturating_sub(1),
             },
         });
     }
@@ -5205,6 +5364,7 @@ mod tests {
             title: "真机验过".into(),
             wait_secs: 5 * 3600,
             blocked_downstream: Vec::new(),
+            applied: false,
         });
         assert_eq!(
             t7.format_block_reason(0, HookFormat::Claude),
@@ -5751,6 +5911,162 @@ mod tests {
             out_expired.items.iter().any(|i| i.target_id == rq_id && i.category == "question"),
             "expired deferred question must re-surface: {:?}",
             out_expired.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applied_verify_conflict_and_event_cursor_precision() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-hook-w307-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let caller = "claude:sess-w307";
+        let now = iso_epoch("2026-11-30T10:00:00Z").unwrap();
+
+        // Seed 5 old unrelated events (seq 1..5), a stale `work_ready` for applied W292 (seq 6),
+        // and a genuinely ready `work_ready` for W308 (seq 7). Caller cursor stays at 0!
+        let mut ev_lines = Vec::new();
+        for seq in 1..=5u64 {
+            ev_lines.push(
+                json!({
+                    "seq": seq,
+                    "at": "2026-11-29T00:00:00Z",
+                    "run": format!("20261129-00000{seq}-old-unrelated"),
+                    "repo": repo_str,
+                    "kind": "applied",
+                    "payload": {"name": "old-unrelated"},
+                })
+                .to_string(),
+            );
+        }
+        ev_lines.push(
+            json!({
+                "seq": 6,
+                "at": "2026-11-30T04:00:00Z",
+                "run": "",
+                "repo": repo_str,
+                "kind": "work_ready",
+                "payload": {"workId": "W292", "name": "已合入待结项工作"},
+            })
+            .to_string(),
+        );
+        ev_lines.push(
+            json!({
+                "seq": 7,
+                "at": "2026-11-30T09:55:00Z",
+                "run": "",
+                "repo": repo_str,
+                "kind": "work_ready",
+                "payload": {"workId": "W308", "name": "真正就绪工作"},
+            })
+            .to_string(),
+        );
+        fs::write(state.join("events.jsonl"), format!("{}\n", ev_lines.join("\n"))).unwrap();
+        write_json(
+            state.join("cursors.json"),
+            &json!({"callers": {caller: {"seq": 0}}}),
+        )
+        .unwrap();
+
+        let w292 = json!({
+            "id": "W292",
+            "title": "已合入待结项工作",
+            "repo": repo_str,
+            "state": "ready",
+            "applied": true,
+            "cleaned": true,
+            "caller": caller,
+            "createdAt": "2026-11-30T04:00:00Z",
+            "updatedAt": "2026-11-30T04:00:00Z",
+            "stateSince": "2026-11-30T04:00:00Z",
+        });
+        let w308 = json!({
+            "id": "W308",
+            "title": "真正就绪工作",
+            "repo": repo_str,
+            "state": "ready",
+            "brief": "docs/w308.md",
+            "caller": caller,
+            "createdAt": "2026-11-30T09:50:00Z",
+            "updatedAt": "2026-11-30T09:50:00Z",
+            "stateSince": "2026-11-30T09:55:00Z",
+        });
+        let w305 = json!({
+            "id": "W305",
+            "title": "冲突待解项",
+            "repo": repo_str,
+            "state": "attention",
+            "runs": ["20261130-090000-w305-run"],
+            "applyConflicts": ["shared.txt"],
+            "caller": caller,
+            "createdAt": "2026-11-30T09:00:00Z",
+            "updatedAt": "2026-11-30T09:10:00Z",
+            "stateSince": "2026-11-30T09:10:00Z",
+        });
+        fs::write(
+            state.join("work.jsonl"),
+            format!("{w292}\n{w308}\n{w305}\n"),
+        )
+        .unwrap();
+
+        let payload = json!({"cwd": repo_str, "session_id": caller});
+        let out = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Pending);
+
+        // W292's stale `work_ready` event (seq 6) MUST be suppressed; W292 surfaces as `已合入待结项`!
+        assert!(
+            !out.items.iter().any(|i| i.category == "unread_event" && i.target_id == "W292"),
+            "applied W292 must never surface as work_ready unread_event"
+        );
+        let w292_item = out
+            .items
+            .iter()
+            .find(|i| i.target_id == "W292")
+            .expect("aged applied W292 must surface in verify");
+        let w292_msg = w292_item.format_block_reason(0, HookFormat::Claude);
+        assert!(w292_msg.contains("已合入待结项"), "got: {w292_msg}");
+        assert!(
+            w292_msg.contains("delegate work close W292 --evidence"),
+            "got: {w292_msg}"
+        );
+        assert!(!w292_msg.contains("delegate start"), "got: {w292_msg}");
+
+        // W308's `work_ready` event (seq 7) MUST point cursor to `seq - 1 = 6`, NOT old `0`!
+        let w308_ev = out
+            .items
+            .iter()
+            .find(|i| i.category == "unread_event" && i.target_id == "W308")
+            .expect("W308 work_ready event must surface");
+        let w308_msg = w308_ev.format_block_reason(0, HookFormat::Claude);
+        assert!(
+            w308_msg.contains("delegate events --since 6"),
+            "cursor must point to seq-1=6, not old cursor 0: {w308_msg}"
+        );
+
+        // W305's apply conflict MUST surface with `合入中（有冲突）`, `work close`, and `reply --sync=agent`!
+        let w305_item = out
+            .items
+            .iter()
+            .find(|i| i.target_id == "W305" && i.category == "work_apply_conflict")
+            .expect("W305 conflict item must surface");
+        let w305_msg = w305_item.format_block_reason(0, HookFormat::Claude);
+        assert!(w305_msg.contains("合入中（有冲突）"), "got: {w305_msg}");
+        assert!(
+            w305_msg.contains("delegate work close W305 --evidence"),
+            "got: {w305_msg}"
+        );
+        assert!(
+            w305_msg.contains("delegate reply 20261130-090000-w305-run --sync=agent"),
+            "got: {w305_msg}"
         );
 
         let _ = fs::remove_dir_all(&dir);

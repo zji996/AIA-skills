@@ -5,7 +5,7 @@
 ## 1. 7 态状态机与预留字段
 
 - **静默三态（不打扰）**：`blocked`（等 `wait_on`）、`active`（运行/排队中，无卡住告警）、`deferred`（显式暂缓且未到 `deferUntil`）。
-- **行动三态（按优先级排序）**：`attention`（提问/失败/NEEDS_CONTROLLER/待合入/卡住/未读答复）> `ready`（前置满足待派）> `verify`（已合入或已产出，但带 `--needs-verify`、`verify_on`、`artifacts[]`、未勾 `followups[]`、仍有活跃/提问子 run、合入被拒 run 或 `apply --keep-open` 尚未闭环）。
+- **行动三态（按优先级排序）**：`attention`（提问/失败/NEEDS_CONTROLLER/待合入/合入中（有冲突）/卡住/未读答复）> `ready`（前置满足待派）> `verify`（已合入待结项，或已产出但带 `--needs-verify`、`verify_on`、`artifacts[]`、未勾 `followups[]`、仍有活跃/提问子 run、合入被拒 run 或 `apply --keep-open` 尚未闭环；已合入未关项永不退回 `ready`）。
 - **终态**：`done`（显式 `close --evidence`、`drop --reason`、或 `apply` 成功后默认自动关闭，文本 `doneWhen` 仅作验收说明不再阻断自动关项）。
 - 预留字段：`artifacts[]` 与 `followups[]` 在 6.31 已落盘并支持手动登记与 `note` 映射，供后续自动捕获直接写入。
 
@@ -30,7 +30,8 @@
 - `delegate work import-dag <FILE> [--dry-run] [--repo <目录>] [--json]`：读 `{"items":[{"key","title","class","brief","doneWhen","after":[key…],"files":[前缀…],"tier","model","thinking"}]}` 批量建项（`after` 转 `work_closed:`、`files` 存前缀并附 `--auto`）；`--dry-run` 仅预览；重 key、成环或 brief 缺失整批拒绝。
 - `delegate fill stats [--since 24h] [--repo <目录>] [--all] [--json]`：按 `fill.target` 报冲突率（`>10%`）、返工率（`>28.3%`）、未合入峰值（`>5`）、lane 排队占比（`>15%`）、每 10 交付 agy 周额度与只读占比；越线仅提醒不降档，放开节奏见 [容量](capacity.md)。
 - `delegate start --work <Wxx> …`：将 run 绑定到工作项；`delegate reply` 自动继承父 run 的 `workId`。
-- `delegate work close <Wxx|Qxx|Dxxx|run> --evidence "<SHA/测试/所有者结论>"` / `delegate apply --closes <Wxx> <run>`：带证据关闭（支持完整 run id、`R:` 引用与唯一前缀；关闭所有者事项自动解锁等它的 `owner:Qxx` 下游）。
+- `delegate work close <Wxx|Qxx|Dxxx|run> --evidence "<SHA/测试/所有者结论>"` / `delegate apply --closes <Wxx> <run>`：带证据关闭（支持完整 run id、`R:` 引用与唯一前缀；关闭所有者事项自动解锁等它的 `owner:Qxx` 下游；`apply --merge` 留下冲突标记时不自动关闭，工作项进入 `attention` 标「合入中（有冲突）」并提示解冲突后 `work close` 或撤销后 `reply --sync=agent`）。
+- `delegate work reopen <Wxx|Qxx|Dxxx> --reason "<重开原因>"`：将误关闭或误放弃的 `done` 工作项重新打开（记录 `reopenReason`/`reopenedAt`，清理关联 run 的 `workClosed*` 标记并按现场重算状态）。
 - `delegate work drop <Wxx|Qxx|Dxxx> --reason "<放弃/否决理由>"`：留痕放弃/否决（不自动解锁下游，TUI 按 `x` 可查「已否」）。
 - `delegate work defer <Wxx|run> --reason "<原因>" --until <4h|24h|YYYY-MM-DD|ISO>`：暂缓工作项或 run（支持完整 run id、`R:` 引用与唯一前缀，自动升格为暂缓项，必须提供理由与到期时间，取代旧 `deferred.tsv`）；已暂缓的 run 在 `status`/TUI 显示「暂缓至 HH:MM：`<原因>`」、不计入待合入且 Stop hook（含提问项）不再催促，到期照旧浮出；同一项连续暂缓 3 次在工作表标「反复暂缓」（只显示不拦截）。
 - `delegate work claim <run|Wxx> --note "<在做什么>" [--until <2h|4h|ISO>]` / `delegate work unclaim <run|Wxx>`：标记主控正在亲自处理（支持完整 run id、`R:` 引用与唯一前缀；默认 2h 到期重新浮出提醒，不设硬上限）；`status`/`work`/TUI/Stop hook 统一显示「主控处理中：`<note>`（已 N 分钟）」，不计入待合入/未通过/需处理计数、Stop hook 不催；执行 `apply`、`reply`、`stop`、`clean` 或 `work close/drop/defer` 时自动清除，也可 `work unclaim` 手动清除。

@@ -592,6 +592,9 @@ pub struct WorkItem {
     pub note_root: String,
     pub applied: bool,
     pub cleaned: bool,
+    pub apply_conflicts: Vec<String>,
+    pub reopen_reason: String,
+    pub reopened_at: String,
 }
 
 impl WorkItem {
@@ -867,6 +870,9 @@ impl WorkItem {
             note_root: s(v, "noteRoot").to_string(),
             applied: b(v, "applied"),
             cleaned: b(v, "cleaned"),
+            apply_conflicts: strings(&v["applyConflicts"]),
+            reopen_reason: s(v, "reopenReason").to_string(),
+            reopened_at: s(v, "reopenedAt").to_string(),
         })
     }
 
@@ -975,6 +981,15 @@ impl WorkItem {
         }
         if self.cleaned {
             obj["cleaned"] = json!(true);
+        }
+        if !self.apply_conflicts.is_empty() {
+            obj["applyConflicts"] = json!(self.apply_conflicts);
+        }
+        if !self.reopen_reason.is_empty() {
+            obj["reopenReason"] = json!(self.reopen_reason);
+        }
+        if !self.reopened_at.is_empty() {
+            obj["reopenedAt"] = json!(self.reopened_at);
         }
         obj
     }
@@ -2185,9 +2200,21 @@ pub(crate) fn is_replied_auto_closed(w: &WorkItem) -> bool {
     replied_auto_close_target(w).is_some()
 }
 
+fn run_conflict_markers_from_summary(sum: &Value) -> Vec<String> {
+    strings(&sum["conflictMarkers"])
+}
+
+fn run_conflict_markers(dir: &Path) -> Vec<String> {
+    run_conflict_markers_from_summary(&json(dir.join("summary.json")))
+}
+
+fn run_has_conflict_markers(dir: &Path) -> bool {
+    !run_conflict_markers(dir).is_empty()
+}
+
 fn is_single_run_dir_applied(dir: &Path) -> bool {
     let meta = json(dir.join("meta.json"));
-    if is_meta_replied(&meta) || is_applied_marker_superseded(dir) {
+    if is_meta_replied(&meta) || is_applied_marker_superseded(dir) || run_has_conflict_markers(dir) {
         return false;
     }
     if dir.join(".applied").exists() || dir.join(".applied-cleaned").exists() {
@@ -2501,7 +2528,10 @@ pub fn is_run_applied(run_ref: &str, state: &Path, repo_hint: Option<&str>) -> b
         } => {
             if let Some(arch) = find_archived_record(&run_id) {
                 let meta = json(arch.join("meta.json"));
-                if is_meta_replied(&meta) || is_applied_marker_superseded(&arch) {
+                if is_meta_replied(&meta)
+                    || is_applied_marker_superseded(&arch)
+                    || run_has_conflict_markers(&arch)
+                {
                     return false;
                 }
                 if arch.join(".applied").exists() || arch.join(".applied-cleaned").exists() {
@@ -3821,7 +3851,10 @@ fn reconcile_all_locked_full_at(
                         }
                     };
                     let is_replied = !s(&meta, "repliedAt").trim().is_empty() || replied_by.is_some();
+                    let conflict_markers = run_conflict_markers_from_summary(&sum);
+                    let has_conflict_markers = !conflict_markers.is_empty();
                     let is_applied = !is_replied
+                        && !has_conflict_markers
                         && !is_applied_marker_superseded(&rdir)
                         && (rdir.join(".applied").exists() || rdir.join(".applied-cleaned").exists());
 
@@ -3870,7 +3903,17 @@ fn reconcile_all_locked_full_at(
                                 s(&sum["review"], "verdict").to_string()
                             }
                         };
-                        if is_question
+                        if !is_replied && has_conflict_markers {
+                            if item.applied {
+                                item.applied = false;
+                                out.changed = true;
+                            }
+                            if item.apply_conflicts != conflict_markers {
+                                item.apply_conflicts = conflict_markers;
+                                out.changed = true;
+                            }
+                            live_state = Some("attention".into());
+                        } else if is_question
                             || b(&sum, "policyRefused")
                             || review_verdict == "NEEDS_CONTROLLER"
                             || matches!(
@@ -3897,15 +3940,22 @@ fn reconcile_all_locked_full_at(
                             && s(&meta, "resultReadAt").is_empty()
                         {
                             live_state = Some("attention".into());
-                        } else if is_applied && !item.applied {
-                            item.applied = true;
-                            any_auto_closed = true;
-                            out.changed = true;
+                        } else if is_applied {
+                            if !item.applied {
+                                item.applied = true;
+                                any_auto_closed = true;
+                                out.changed = true;
+                            }
+                            if !item.apply_conflicts.is_empty() {
+                                item.apply_conflicts.clear();
+                                out.changed = true;
+                            }
                         }
                     }
                 }
             } else if item.origin == "materialize"
                 && item.cleaned
+                && item.apply_conflicts.is_empty()
                 && item.owner.is_none()
                 && !item.has_open_closure()
                 && item.wait_on.is_empty()
@@ -3924,6 +3974,10 @@ fn reconcile_all_locked_full_at(
 
             if auto_closed_this_item {
                 continue;
+            }
+
+            if live_state.is_none() && !item.apply_conflicts.is_empty() {
+                live_state = Some("attention".into());
             }
 
             if let Some(target_st) = live_state {
@@ -3961,6 +4015,10 @@ fn reconcile_all_locked_full_at(
                             out.changed = true;
                         }
                         out.unlocked_ready.push(item.clone());
+                    } else if item.applied && item.apply_conflicts.is_empty() {
+                        if item.set_state("verify", &now_iso) {
+                            out.changed = true;
+                        }
                     } else if item
                         .auto_dispatch
                         .as_ref()
@@ -4009,8 +4067,9 @@ fn reconcile_all_locked_full_at(
             if matches!(item.state.as_str(), "deferred" | "active" | "attention") {
                 let next_st = if live_zero_change_delivered
                     || item.enters_verify_without_runs()
+                    || (item.applied && item.apply_conflicts.is_empty())
                     || (item.has_open_closure()
-                        && (item.applied || item.cleaned || !item.runs.is_empty()))
+                        && (item.cleaned || !item.runs.is_empty()))
                 {
                     "verify"
                 } else {
@@ -4019,6 +4078,13 @@ fn reconcile_all_locked_full_at(
                 if item.set_state(next_st, &now_iso) {
                     out.changed = true;
                 }
+            } else if item.state == "ready" && item.applied && item.apply_conflicts.is_empty() {
+                item.state = "verify".to_string();
+                item.updated_at = now_iso.clone();
+                if item.state_since.is_empty() {
+                    item.state_since = now_iso.clone();
+                }
+                out.changed = true;
             } else if item.state == "ready"
                 && item.enters_verify_without_runs()
                 && item.set_state("verify", &now_iso)
@@ -4661,6 +4727,7 @@ pub fn on_run_started(work_id: &str, run: &Path, meta: &Value) {
             w.caller = c;
         }
         w.cleaned = false;
+        w.apply_conflicts.clear();
         w.defer_streak = 0;
         w.set_state("active", &now_iso);
         if let Err(err) = save_raw(&state, &items) {
@@ -5130,6 +5197,8 @@ pub struct ApplyWorkOptions {
     pub committed_runs: HashSet<String>,
     /// Run IDs whose post-apply verification failed.
     pub verify_failed_runs: HashSet<String>,
+    /// Run IDs whose `apply --merge` left conflict markers (run_id -> marked file paths).
+    pub conflict_marker_runs: HashMap<String, Vec<String>>,
 }
 
 fn format_apply_evidence(rid: &str, head: &str, committed: bool) -> String {
@@ -5268,6 +5337,7 @@ pub fn on_runs_applied_with_options(
         chain_ids: Vec<String>,
         committed: bool,
         verify_failed: bool,
+        conflict_markers: Vec<String>,
     }
 
     // Expand merged source runs and parent chains so leaf applies match root-linked work items.
@@ -5292,6 +5362,17 @@ pub fn on_runs_applied_with_options(
         let committed = opts.committed_runs.contains(&rid)
             || matches!(s(applied_json, "appliedBy"), "detected" | "manual");
         let verify_failed = opts.verify_failed_runs.contains(&rid);
+        let superseded_by = s(applied_json, "supersededBy");
+        let conflict_markers = opts
+            .conflict_marker_runs
+            .get(&rid)
+            .or_else(|| {
+                (!superseded_by.is_empty())
+                    .then(|| opts.conflict_marker_runs.get(superseded_by))
+                    .flatten()
+            })
+            .cloned()
+            .unwrap_or_else(|| run_conflict_markers(run_dir));
         effective_runs.push(EffectiveRun {
             rid: rid.clone(),
             wid,
@@ -5300,6 +5381,7 @@ pub fn on_runs_applied_with_options(
             chain_ids,
             committed,
             verify_failed,
+            conflict_markers: conflict_markers.clone(),
         });
 
         if b(meta, "isMerge") {
@@ -5325,6 +5407,19 @@ pub fn on_runs_applied_with_options(
                     all_applied_ids.insert(cid.clone());
                 }
                 all_applied_ids.insert(src_id.to_string());
+                let src_conflicts = opts
+                    .conflict_marker_runs
+                    .get(src_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if !conflict_markers.is_empty() {
+                            conflict_markers.clone()
+                        } else if src_dir.is_dir() {
+                            run_conflict_markers(&src_dir)
+                        } else {
+                            Vec::new()
+                        }
+                    });
                 effective_runs.push(EffectiveRun {
                     rid: src_id.to_string(),
                     wid: src_wid,
@@ -5333,13 +5428,14 @@ pub fn on_runs_applied_with_options(
                     chain_ids: src_chain,
                     committed,
                     verify_failed,
+                    conflict_markers: src_conflicts,
                 });
             }
         }
     }
 
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
-    let (outcome, verify_stays, auto_closed) = {
+    let (outcome, verify_stays, conflict_stays, auto_closed) = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return hints;
         };
@@ -5350,6 +5446,7 @@ pub fn on_runs_applied_with_options(
         let mut changed = migrate_legacy_locked(&state, &mut items);
         let now_iso = iso();
         let mut stays: Vec<(WorkItem, Vec<String>)> = Vec::new();
+        let mut conflict_stays: Vec<(WorkItem, String, Vec<String>)> = Vec::new();
         let mut closed: Vec<WorkItem> = Vec::new();
         let mut handled_work_ids: HashSet<String> = HashSet::new();
 
@@ -5361,7 +5458,32 @@ pub fn on_runs_applied_with_options(
                 continue;
             };
             let w = &mut items[pos];
+            if !er.conflict_markers.is_empty() {
+                w.applied = false;
+                w.apply_conflicts = er.conflict_markers.clone();
+                w.defer_streak = 0;
+                w.run_defers.remove(&er.rid);
+                w.clear_claims_for_run(&er.rid);
+                for cid in &er.chain_ids {
+                    w.run_defers.remove(cid);
+                    w.clear_claims_for_run(cid);
+                }
+                w.clear_claim();
+                if let Some(dir) = &er.rdir {
+                    w.add_run(&er.rid, Some(dir), None);
+                }
+                changed = true;
+                if !handled_work_ids.insert(w.id.clone()) {
+                    continue;
+                }
+                if w.owner.is_none() {
+                    w.set_state("attention", &now_iso);
+                }
+                conflict_stays.push((w.clone(), er.rid.clone(), er.conflict_markers.clone()));
+                continue;
+            }
             w.applied = true;
+            w.apply_conflicts.clear();
             w.defer_streak = 0;
             w.run_defers.remove(&er.rid);
             w.clear_claims_for_run(&er.rid);
@@ -5427,8 +5549,9 @@ pub fn on_runs_applied_with_options(
         }
 
         // Handle explicit `--closes <Wxx>` even if the applied run wasn't pre-linked to Wxx
+        let any_conflict = effective_runs.iter().any(|e| !e.conflict_markers.is_empty());
         if let Some(cid) = &closes_norm {
-            if !closed.iter().any(|w| w.id == *cid) {
+            if !any_conflict && !closed.iter().any(|w| w.id == *cid) {
                 if let Some(w) = items.iter_mut().find(|w| w.id == *cid) {
                     let first_rid = effective_runs
                         .first()
@@ -5442,6 +5565,7 @@ pub fn on_runs_applied_with_options(
                         .first()
                         .is_some_and(|e| e.committed);
                     w.applied = true;
+                    w.apply_conflicts.clear();
                     w.defer_streak = 0;
                     w.clear_all_claims();
                     w.closed_kind = "closed".into();
@@ -5469,10 +5593,19 @@ pub fn on_runs_applied_with_options(
         if changed || rec.changed {
             let _ = save_raw(&state, &items);
         }
-        (rec, final_stays, closed)
+        (rec, final_stays, conflict_stays, closed)
     };
 
     let dispatched = emit_reconcile_events_and_dispatch(&state, &outcome);
+
+    // 0. Conflict-marker merges (never auto-closed)
+    for (w, rid, files) in conflict_stays.iter().take(2) {
+        let files_str = clip_chars(&files.join("、"), 36);
+        hints.push(format!(
+            "工作项 [{}] 合入中（有冲突）（{}）· 解冲突后：delegate work close {} --evidence \"…\"，或撤销后：delegate reply {} --sync=agent \"…\"（卡片：delegate work show {}）",
+            w.id, files_str, w.id, rid, w.id
+        ));
+    }
 
     // 1. Unlocked (ready) downstream items
     for w in outcome.unlocked_ready.iter().take(3) {
@@ -5516,7 +5649,7 @@ pub fn on_runs_applied_with_options(
         let why = reasons.join("；");
         if w.state == "verify" {
             hints.push(format!(
-                "工作项 [{}] 留在 verify（{}）· 闭环：delegate work close {} --evidence \"…\"（卡片：delegate work show {}）",
+                "工作项 [{}] 留在 verify（已合入待结项：{}）· 闭环：delegate work close {} --evidence \"…\"（卡片：delegate work show {}）",
                 w.id, why, w.id, w.id
             ));
         } else {
@@ -5887,7 +6020,9 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
         };
         let mut items = load_raw(&state);
         let now_iso = iso();
+        let has_conflict_markers = run_has_conflict_markers(run);
         let is_applied = !is_meta_replied(meta)
+            && !has_conflict_markers
             && !is_applied_marker_superseded(run)
             && (run.join(".applied").exists()
                 || run.join(".applied-cleaned").exists()
@@ -6055,6 +6190,7 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
                 if !child_id.is_empty() {
                     w.add_run(&child_id, Some(child), (!repo.is_empty()).then_some(repo.as_str()));
                     w.applied = false;
+                    w.apply_conflicts.clear();
                     item_changed = true;
                 }
                 if w.state == "deferred" {
@@ -6606,6 +6742,9 @@ fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, no
             }
         }
         "attention" => {
+            if !item.apply_conflicts.is_empty() {
+                return format!("合入中（有冲突）{}f", item.apply_conflicts.len());
+            }
             if let Some((rid, rdir)) = latest_live_run(item, state) {
                 let st = runs::state(&rdir);
                 let meta = json(rdir.join("meta.json"));
@@ -6613,6 +6752,12 @@ fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, no
                 let is_replied = !s(&meta, "repliedAt").trim().is_empty();
                 let is_adopted =
                     !s(&meta, "scoutAdoptedBy").trim().is_empty() || b(&sum, "scoutAdopted");
+                if !is_replied {
+                    let cm = run_conflict_markers_from_summary(&sum);
+                    if !cm.is_empty() {
+                        return format!("合入中（有冲突）{}f", cm.len());
+                    }
+                }
                 if rdir.join("stall-warning.json").is_file() {
                     return format!("run {} 卡住提醒", short_run_id(&rid));
                 }
@@ -6689,11 +6834,19 @@ fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, no
         }
         "verify" => {
             if let Some(art) = item.artifacts.first() {
-                return format!("未接线 {}", clip_chars(&art.path, 22));
+                return if item.applied {
+                    format!("已合入待结项 · 未接线 {}", clip_chars(&art.path, 18))
+                } else {
+                    format!("未接线 {}", clip_chars(&art.path, 22))
+                };
             }
             let pending = item.pending_followups();
             if pending > 0 {
-                return format!("待办 {pending} 条");
+                return if item.applied {
+                    format!("已合入待结项 · 待办 {pending} 条")
+                } else {
+                    format!("待办 {pending} 条")
+                };
             }
             if let Some((_, rdir)) = latest_live_run(item, state) {
                 let meta = json(rdir.join("meta.json"));
@@ -6709,7 +6862,17 @@ fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, no
                 }
             }
             let age = format_age(&item.state_since, now_epoch);
-            if !item.done_when.is_empty() {
+            if item.applied {
+                if !item.done_when.is_empty() {
+                    format!("已合入待结项 · 待验({})", clip_chars(&item.done_when, 12))
+                } else if let Some(human) = item.first_human_verify() {
+                    format!("已合入待结项 · 待验({})", clip_chars(human, 12))
+                } else if !age.is_empty() {
+                    format!("已合入待结项 {age}")
+                } else {
+                    "已合入待结项".into()
+                }
+            } else if !item.done_when.is_empty() {
                 format!("待验({})", clip_chars(&item.done_when, 16))
             } else if let Some(human) = item.first_human_verify() {
                 format!("待验({})", clip_chars(human, 16))
@@ -6756,14 +6919,35 @@ fn next_action_for(item: &WorkItem, _all_items: &[WorkItem], state: &Path) -> St
     }
     match item.state.as_str() {
         "attention" => {
+            if !item.apply_conflicts.is_empty() {
+                if let Some((rid, _)) = latest_live_run(item, state) {
+                    return format!(
+                        "解冲突后 work close {} --evidence \"…\"，或撤销后 reply {} --sync=agent \"…\"",
+                        item.id, rid
+                    );
+                }
+                if let Some(rid) = item.latest_run_id() {
+                    return format!(
+                        "解冲突后 work close {} --evidence \"…\"，或撤销后 reply {} --sync=agent \"…\"",
+                        item.id, rid
+                    );
+                }
+                return format!("解冲突后 work close {} --evidence \"…\"", item.id);
+            }
             if let Some((rid, rdir)) = latest_live_run(item, state) {
                 let st = runs::state(&rdir);
+                let meta = json(rdir.join("meta.json"));
                 let sum = json(rdir.join("summary.json"));
+                if !is_meta_replied(&meta) && !run_conflict_markers_from_summary(&sum).is_empty() {
+                    return format!(
+                        "解冲突后 work close {} --evidence \"…\"，或撤销后 reply {} --sync=agent \"…\"",
+                        item.id, rid
+                    );
+                }
                 if b(&sum, "question") {
                     return format!("reply {rid} \"…\"");
                 }
                 if st == "delivered" {
-                    let meta = json(rdir.join("meta.json"));
                     if delivered_pending_files(&rdir, &meta, &sum) == 0 {
                         return format!("result {rid}");
                     }
@@ -6979,7 +7163,10 @@ fn ephemeral_run_rows_with_info(
             }
             let st = runs::state(r);
             let sum = json(r.join("summary.json"));
-            let is_applied = r.join(".applied").exists() || r.join(".applied-cleaned").exists();
+            let conflict_markers = run_conflict_markers_from_summary(&sum);
+            let has_conflict_markers = !conflict_markers.is_empty();
+            let is_applied = !has_conflict_markers
+                && (r.join(".applied").exists() || r.join(".applied-cleaned").exists());
             let is_replied = !s(meta, "repliedAt").trim().is_empty() || parents.contains(rid);
             let is_adopted_scout = is_adopted_scout_run(
                 rid,
@@ -7016,6 +7203,14 @@ fn ephemeral_run_rows_with_info(
                         format!("wait {cmd_ref}"),
                     )
                 }
+            } else if !is_replied && has_conflict_markers {
+                (
+                    "attention".to_string(),
+                    format!("合入中（有冲突）{}f", conflict_markers.len()),
+                    format!(
+                        "解冲突后 work close {cmd_ref} --evidence \"…\"，或撤销后 reply {cmd_ref} --sync=agent \"…\""
+                    ),
+                )
             } else if is_applied || is_adopted_scout {
                 continue;
             } else if is_question {
@@ -7378,12 +7573,19 @@ fn render_card_with_eta(
     } else {
         format!("（已停留 {age}）")
     };
+    let state_disp = if item.state == "verify" && item.applied && item.apply_conflicts.is_empty() {
+        format!("{}（已合入待结项）", item.state)
+    } else if item.state == "attention" && !item.apply_conflicts.is_empty() {
+        format!("{}（合入中（有冲突））", item.state)
+    } else {
+        item.state.clone()
+    };
     lines.push(format!(
         "[{}] {} · [{}] · 状态：{}{}",
         item.id,
         item.title,
         item.repo_label(),
-        item.state,
+        state_disp,
         age_str
     ));
     if item.owner.is_none() && item.state != "done" {
@@ -7566,6 +7768,8 @@ fn render_card_with_eta(
                 let sum = json(rdir.join("summary.json"));
                 let applied_tag = if is_meta_replied(&meta) || is_applied_marker_superseded(&rdir) {
                     " · 已续作"
+                } else if !run_conflict_markers_from_summary(&sum).is_empty() {
+                    " · 合入中（有冲突）"
                 } else if rdir.join(".applied").exists() || rdir.join(".applied-cleaned").exists() {
                     " · 已合入"
                 } else if is_zero_change_delivered(&rdir, &meta, &sum) {
@@ -7679,6 +7883,23 @@ fn render_card_with_eta(
                 }
             ));
         }
+    }
+    if !item.apply_conflicts.is_empty() {
+        lines.push(format!(
+            "合入冲突文件（{}）：{}",
+            item.apply_conflicts.len(),
+            item.apply_conflicts.join("、")
+        ));
+        let next_hint = next_action_for(item, all_items, state);
+        lines.push(format!("下一步：{next_hint}"));
+    }
+    if !item.reopen_reason.is_empty() {
+        let at_tag = if item.reopened_at.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", item.reopened_at)
+        };
+        lines.push(format!("重开原因：{}{at_tag}", item.reopen_reason));
     }
     if item.state == "done" {
         if item.closed_kind == "dropped" {
@@ -8161,6 +8382,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         "add" | "new" => add_cmd(rest),
         "wait" => wait_cmd(rest),
         "close" => close_cmd(rest),
+        "reopen" => reopen_cmd(rest),
         "drop" => drop_cmd(rest),
         "defer" => defer_cmd(rest),
         "claim" => claim_cmd(rest),
@@ -8169,7 +8391,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         "import-md" => import_md_cmd(rest),
         "import-dag" => import_dag_cmd(rest),
         other => Err(format!(
-            "unknown work subcommand: '{other}' (expected: list, show, add, wait, close, drop, defer, claim, unclaim, ack-drop, import-md, import-dag)"
+            "unknown work subcommand: '{other}' (expected: list, show, add, wait, close, reopen, drop, defer, claim, unclaim, ack-drop, import-md, import-dag)"
         )),
     }
 }
@@ -10317,6 +10539,7 @@ fn close_cmd(args: &[String]) -> Res<i32> {
         };
         items[pos].closed_kind = "closed".into();
         items[pos].close_evidence = ev;
+        items[pos].apply_conflicts.clear();
         items[pos].defer_streak = 0;
         items[pos].clear_all_claims();
         items[pos].set_state("done", &now_iso);
@@ -10362,6 +10585,171 @@ fn close_cmd(args: &[String]) -> Res<i32> {
                 );
             }
         }
+    }
+    Ok(0)
+}
+
+fn unmark_work_closed_runs(state: &Path, item: &WorkItem) {
+    let empty_dirs = BTreeMap::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for rid in &item.runs {
+        if let Some(rdir) = find_run_dir(rid, &empty_dirs, state) {
+            if !rdir.is_dir() || crate::archive::is_record(&rdir) || !seen.insert(rdir.clone()) {
+                continue;
+            }
+            let meta_path = rdir.join("meta.json");
+            if meta_path.is_file() {
+                let mut meta = json(&meta_path);
+                if let Some(obj) = meta.as_object_mut() {
+                    let mut touched = false;
+                    for key in ["workClosedAt", "workClosedId", "workClosedKind"] {
+                        if obj.remove(key).is_some() {
+                            touched = true;
+                        }
+                    }
+                    if touched {
+                        let _ = write_json(&meta_path, &meta);
+                        crate::index::upsert_run(&rdir);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reopen_cmd(args: &[String]) -> Res<i32> {
+    let mut id_raw: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut json_mode = crate::output::json_enabled();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let (key, inline) = a
+            .split_once('=')
+            .map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+        match key {
+            "--reason" => {
+                reason = Some(match inline {
+                    Some(v) => v.to_string(),
+                    None => {
+                        i += 1;
+                        args.get(i)
+                            .cloned()
+                            .ok_or("argument --reason: expected one argument")?
+                    }
+                });
+            }
+            "--json" => json_mode = true,
+            other if other.starts_with('-') => {
+                return Err(unrecognized_arg(
+                    a,
+                    &["--reason", "--json"],
+                    "delegate work reopen <Wxx|Qxx|Dxxx> --reason \"<text>\" [--json]",
+                ));
+            }
+            other => {
+                if id_raw.is_none() {
+                    id_raw = Some(other.to_string());
+                } else if reason.is_none() {
+                    reason = Some(other.to_string());
+                } else {
+                    return Err(format!("unexpected positional argument: {other}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw = id_raw.ok_or("usage: delegate work reopen <Wxx> --reason \"<重开原因>\"")?;
+    let norm = normalize_work_id(&raw)
+        .ok_or_else(|| format!("invalid work id '{raw}' (expected W001...)"))?;
+    let r = reason
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("work reopen requires --reason \"<重开原因>\" (e.g. delegate work reopen {norm} --reason \"误关闭，实际未合入\")")
+        })?;
+
+    let state = state_dir();
+    let now_iso = iso();
+    let prefetch = prefetch_reconcile_for_state(&state, &[]);
+    let (reopened_item, all_items, outcome) = {
+        let _guard = crate::locks::acquire_state(&state).map_err(|e| e.to_string())?;
+        let mut items = load_raw(&state);
+        let _ = migrate_legacy_locked(&state, &mut items);
+        let Some(pos) = items.iter().position(|w| w.id == norm) else {
+            return Err(format!(
+                "work item '{norm}' not found (list with: delegate work --all)"
+            ));
+        };
+        if items[pos].state != "done" {
+            return Err(format!(
+                "work item '{norm}' is already open (state: {})",
+                items[pos].state
+            ));
+        }
+        let latest_live = latest_live_run(&items[pos], &state);
+        let latest_has_conflicts = latest_live
+            .as_ref()
+            .is_some_and(|(_, rdir)| run_has_conflict_markers(rdir));
+        if latest_has_conflicts {
+            items[pos].applied = false;
+        } else if let Some((_, ref rdir)) = latest_live {
+            if !is_single_run_dir_applied(rdir) {
+                items[pos].applied = false;
+            }
+        }
+        if items[pos].origin == "materialize" {
+            items[pos].origin.clear();
+        }
+        items[pos].closed_kind.clear();
+        items[pos].close_evidence.clear();
+        items[pos].close_reason.clear();
+        items[pos].apply_conflicts.clear();
+        items[pos].reopen_reason = r;
+        items[pos].reopened_at = now_iso.clone();
+        items[pos].defer_reason.clear();
+        items[pos].defer_until.clear();
+        items[pos].defer_streak = 0;
+        items[pos].clear_all_claims();
+        if !items[pos].verify_on.is_empty() {
+            items[pos].needs_verify = true;
+        }
+        let init_state = if let Some(ow) = &items[pos].owner {
+            if ow.kind == "direction" {
+                "active"
+            } else {
+                "attention"
+            }
+        } else if items[pos].applied {
+            "verify"
+        } else {
+            "ready"
+        };
+        items[pos].set_state(init_state, &now_iso);
+        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let snap = items[pos].clone();
+        let all_snap = items.clone();
+        save_raw(&state, &items)?;
+        (snap, all_snap, rec)
+    };
+
+    unmark_work_closed_runs(&state, &reopened_item);
+    let _ = emit_reconcile_events_and_dispatch(&state, &outcome);
+    if json_mode {
+        println!("{}", reopened_item.to_json());
+    } else {
+        let focus = focus_for_item(&reopened_item, &all_items, &state, epoch() as i64);
+        println!(
+            "已重开 [{}] {} · {}（{} · 原因：{} · 卡片：delegate work show {}）",
+            reopened_item.id,
+            reopened_item.title,
+            reopened_item.state,
+            focus,
+            reopened_item.reopen_reason,
+            reopened_item.id
+        );
     }
     Ok(0)
 }
@@ -10431,6 +10819,7 @@ fn drop_cmd(args: &[String]) -> Res<i32> {
         };
         items[pos].closed_kind = "dropped".into();
         items[pos].close_reason = r;
+        items[pos].apply_conflicts.clear();
         items[pos].defer_streak = 0;
         items[pos].clear_all_claims();
         items[pos].set_state("done", &now_iso);
@@ -14734,6 +15123,124 @@ mod tests {
             !is_run_applied("wrapper", &state, Some(&repo_key)),
             "short name/suffix must resolve to latest unapplied run, not stale applied run"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applied_unclosed_stays_verify_and_conflict_markers_stay_attention() {
+        let dir = temp_dir("applied-verify-and-conflict-attention");
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+        let repo_key = fs::canonicalize(&repo).unwrap().to_string_lossy().into_owned();
+        let ts = "2026-11-30T00:00:00Z";
+
+        // 1. Applied work item with no structural open closure must reconcile from
+        //    `ready`/`attention`/`deferred` into `verify` (已合入待结项), NEVER `ready`.
+        let mut items = vec![
+            WorkItem {
+                id: "W292".into(),
+                title: "已合入待结项回归".into(),
+                repo: repo_key.clone(),
+                state: "ready".into(),
+                applied: true,
+                cleaned: true,
+                created_at: ts.into(),
+                updated_at: ts.into(),
+                state_since: ts.into(),
+                ..Default::default()
+            },
+            WorkItem {
+                id: "W293".into(),
+                title: "暂缓到期但已合入".into(),
+                repo: repo_key.clone(),
+                state: "deferred".into(),
+                defer_until: "2026-11-29T00:00:00Z".into(),
+                applied: true,
+                cleaned: true,
+                created_at: ts.into(),
+                updated_at: ts.into(),
+                state_since: ts.into(),
+                ..Default::default()
+            },
+            WorkItem {
+                id: "W294".into(),
+                title: "前置解锁但已合入".into(),
+                repo: repo_key.clone(),
+                state: "blocked".into(),
+                wait_on: vec!["after_time:2026-11-29T00:00:00Z".into()],
+                applied: true,
+                cleaned: true,
+                created_at: ts.into(),
+                updated_at: ts.into(),
+                state_since: ts.into(),
+                ..Default::default()
+            },
+        ];
+        let now_ep = parse_iso_or_date_epoch("2026-11-30T01:00:00Z").unwrap();
+        let rec = reconcile_all_locked_full_at(&state, &mut items, None, None, false, now_ep);
+        assert!(rec.changed);
+        for w in &items {
+            assert_eq!(w.state, "verify", "{} must reconcile to verify, not ready", w.id);
+            let focus = focus_for_item(w, &items, &state, now_ep);
+            assert!(focus.contains("已合入待结项"), "{}: got focus={focus}", w.id);
+            let next = next_action_for(w, &items, &state);
+            assert!(next.starts_with(&format!("work close {}", w.id)), "{}: got next={next}", w.id);
+        }
+        assert!(
+            rec.unlocked_ready.is_empty(),
+            "already-applied blocked item must not emit work_ready"
+        );
+
+        // 2. Run with `.applied` + `summary.json["conflictMarkers"]` is NOT treated as applied
+        //    and reconciles work item to `attention` with `合入中（有冲突）`.
+        let r_conf_id = "20261130-001000-merge-conflict";
+        let r_conf = runs_dir.join(r_conf_id);
+        fs::create_dir_all(&r_conf).unwrap();
+        write_json(
+            r_conf.join("meta.json"),
+            &json!({"run": r_conf_id, "mode": "write", "workId": "W305", "appliedAt": ts}),
+        )
+        .unwrap();
+        write_json(
+            r_conf.join("summary.json"),
+            &json!({"state": "delivered", "conflictMarkers": ["src/app.rs"]}),
+        )
+        .unwrap();
+        write_json(r_conf.join(".applied"), &json!({"at": ts, "head": "aa962f7"})).unwrap();
+        fs::write(r_conf.join("exit_code"), "0\n").unwrap();
+        assert!(
+            !is_single_run_dir_applied(&r_conf),
+            "run with conflictMarkers must not count as cleanly applied"
+        );
+
+        let mut w305 = WorkItem {
+            id: "W305".into(),
+            title: "合入冲突项".into(),
+            repo: repo_key,
+            state: "active".into(),
+            runs: vec![r_conf_id.into()],
+            applied: true,
+            created_at: ts.into(),
+            updated_at: ts.into(),
+            state_since: ts.into(),
+            ..Default::default()
+        };
+        w305.run_dirs
+            .insert(r_conf_id.into(), r_conf.to_string_lossy().into_owned());
+        let mut conf_items = vec![w305];
+        let _ = reconcile_all_locked_full_at(&state, &mut conf_items, None, None, false, now_ep);
+        assert_eq!(conf_items[0].state, "attention");
+        assert!(!conf_items[0].applied);
+        assert_eq!(conf_items[0].apply_conflicts, vec!["src/app.rs".to_string()]);
+        let cfocus = focus_for_item(&conf_items[0], &conf_items, &state, now_ep);
+        assert!(cfocus.contains("合入中（有冲突）"), "got focus={cfocus}");
+        let cnext = next_action_for(&conf_items[0], &conf_items, &state);
+        assert!(cnext.contains("work close W305"), "got next={cnext}");
+        assert!(cnext.contains("--sync=agent"), "got next={cnext}");
 
         let _ = fs::remove_dir_all(&dir);
     }

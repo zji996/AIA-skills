@@ -2685,7 +2685,10 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
             }
             let applied_json = json(run.join(".applied"));
             let run_meta = json(run.join("meta.json"));
-            if b(&run_meta, "isMerge") {
+            let has_conflict_markers = outcome.conclusion["apply"]["conflictMarkers"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty());
+            if b(&run_meta, "isMerge") && !has_conflict_markers {
                 merge::mark_merge_run_applied(run, s(&applied_json, "head"));
             }
             let path = s(&run_meta["worktree"], "path").to_string();
@@ -3254,6 +3257,15 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
     if !dry {
         let apply_finished_at = iso();
         let apply_elapsed_ms = apply_t0.elapsed().as_millis() as u64;
+        let mut conflict_marker_runs: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for d in &done {
+            let marked = strings(&d.conclusion["apply"]["conflictMarkers"]);
+            if !marked.is_empty() {
+                let dm = json(d.run.join("meta.json"));
+                conflict_marker_runs.insert(events::run_id_for(&d.run, &dm), marked);
+            }
+        }
         let mut applied_records: Vec<(PathBuf, Value, Value)> = Vec::new();
         for run in &applied_runs {
             let applied = json(run.join(".applied"));
@@ -3261,78 +3273,102 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                 continue;
             }
             let meta = json(run.join("meta.json"));
-            let arch = archive::status(run).map(|m| PathBuf::from(s(&m, "path")));
-            let by = s(&applied, "appliedBy");
-            history::record_apply(
-                run,
-                &meta,
-                s(&applied, "at"),
-                s(&applied, "head"),
-                if by.is_empty() { "delegate" } else { by },
-                arch.as_deref(),
-            );
             let run_id_ev = events::run_id_for(run, &meta);
-            let done_item = done.iter().find(|d| d.run == *run);
-            let run_started = done_item
-                .map(|d| s(&d.conclusion, "startedAt"))
-                .filter(|v| !v.is_empty())
-                .unwrap_or(&apply_started_at);
-            let run_finished = done_item
-                .map(|d| s(&d.conclusion, "finishedAt"))
-                .filter(|v| !v.is_empty())
-                .unwrap_or(&apply_finished_at);
-            let run_elapsed_ms = done_item
-                .and_then(|d| d.conclusion["elapsedMs"].as_u64())
-                .unwrap_or(apply_elapsed_ms);
-            let mut ev_payload = json!({
-                "name": s(&meta, "name"),
-                "head": s(&applied, "head"),
-                "appliedBy": if by.is_empty() { "delegate" } else { by },
-                "startedAt": run_started,
-                "finishedAt": run_finished,
-                "elapsedMs": run_elapsed_ms,
-            });
             let superseded_by = s(&applied, "supersededBy");
-            if !superseded_by.is_empty() {
-                ev_payload["supersededBy"] = json!(superseded_by);
+            let has_conflicts = if conflict_marker_runs.contains_key(&run_id_ev) {
+                true
+            } else if !superseded_by.is_empty()
+                && conflict_marker_runs.contains_key(superseded_by)
+            {
+                if let Some(m) = conflict_marker_runs.get(superseded_by).cloned() {
+                    conflict_marker_runs.insert(run_id_ev.clone(), m);
+                }
+                true
+            } else {
+                let sum = json(run.join("summary.json"));
+                let marked = strings(&sum["conflictMarkers"]);
+                if !marked.is_empty() {
+                    conflict_marker_runs.insert(run_id_ev.clone(), marked);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !has_conflicts {
+                let arch = archive::status(run).map(|m| PathBuf::from(s(&m, "path")));
+                let by = s(&applied, "appliedBy");
+                history::record_apply(
+                    run,
+                    &meta,
+                    s(&applied, "at"),
+                    s(&applied, "head"),
+                    if by.is_empty() { "delegate" } else { by },
+                    arch.as_deref(),
+                );
+                let done_item = done.iter().find(|d| d.run == *run);
+                let run_started = done_item
+                    .map(|d| s(&d.conclusion, "startedAt"))
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(&apply_started_at);
+                let run_finished = done_item
+                    .map(|d| s(&d.conclusion, "finishedAt"))
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(&apply_finished_at);
+                let run_elapsed_ms = done_item
+                    .and_then(|d| d.conclusion["elapsedMs"].as_u64())
+                    .unwrap_or(apply_elapsed_ms);
+                let mut ev_payload = json!({
+                    "name": s(&meta, "name"),
+                    "head": s(&applied, "head"),
+                    "appliedBy": if by.is_empty() { "delegate" } else { by },
+                    "startedAt": run_started,
+                    "finishedAt": run_finished,
+                    "elapsedMs": run_elapsed_ms,
+                });
+                if !superseded_by.is_empty() {
+                    ev_payload["supersededBy"] = json!(superseded_by);
+                }
+                if let Some(d) = done_item {
+                    if d.conclusion["fastForward"].is_object() {
+                        ev_payload["fastForward"] = json!(b(&d.conclusion["fastForward"], "hit"));
+                    }
+                    if let Some(gms) = d.conclusion["applyTiming"]["generateMs"].as_u64() {
+                        ev_payload["generateMs"] = json!(gms);
+                    }
+                    if b(&d.conclusion["applyTiming"], "regenerateTargetIsolated") {
+                        ev_payload["regenerateTargetIsolated"] = json!(true);
+                    }
+                }
+                events::emit(
+                    &run_id_ev,
+                    &events::repo_for_meta(&meta),
+                    "applied",
+                    ev_payload,
+                );
+                eta::record_calibration_applied(run, &meta, s(&applied, "at"));
+                events::mark_run_read(&run_id_ev);
             }
-            if let Some(d) = done_item {
-                if d.conclusion["fastForward"].is_object() {
-                    ev_payload["fastForward"] = json!(b(&d.conclusion["fastForward"], "hit"));
-                }
-                if let Some(gms) = d.conclusion["applyTiming"]["generateMs"].as_u64() {
-                    ev_payload["generateMs"] = json!(gms);
-                }
-                if b(&d.conclusion["applyTiming"], "regenerateTargetIsolated") {
-                    ev_payload["regenerateTargetIsolated"] = json!(true);
-                }
-            }
-            events::emit(
-                &run_id_ev,
-                &events::repo_for_meta(&meta),
-                "applied",
-                ev_payload,
-            );
-            eta::record_calibration_applied(run, &meta, s(&applied, "at"));
-            events::mark_run_read(&run_id_ev);
             index::upsert_run(run);
             board::refresh_for_run(run);
             applied_records.push((run.clone(), meta, applied));
         }
         if !applied_records.is_empty() {
-            let applied_ids: Vec<String> = applied_records
+            let clean_applied_ids: Vec<String> = applied_records
                 .iter()
                 .map(|(r, m, _)| events::run_id_for(r, m))
+                .filter(|rid| !conflict_marker_runs.contains_key(rid))
                 .collect();
-            hook::record_action_timed(
-                "apply",
-                &applied_ids,
-                None,
-                false,
-                &apply_started_at,
-                &apply_finished_at,
-                apply_elapsed_ms,
-            );
+            if !clean_applied_ids.is_empty() {
+                hook::record_action_timed(
+                    "apply",
+                    &clean_applied_ids,
+                    None,
+                    false,
+                    &apply_started_at,
+                    &apply_finished_at,
+                    apply_elapsed_ms,
+                );
+            }
             let work_records: Vec<(PathBuf, Value, Value)> = if commit_failed_sources.is_empty() {
                 applied_records
             } else {
@@ -3370,8 +3406,9 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                         verify_failed_runs.insert(rid);
                     }
                 }
+                let no_conflicts = conflict_marker_runs.is_empty();
                 let work_opts = work::ApplyWorkOptions {
-                    closes_work_id: if commit_failed_sources.is_empty() {
+                    closes_work_id: if commit_failed_sources.is_empty() && no_conflicts {
                         closes_work.clone()
                     } else {
                         None
@@ -3380,10 +3417,11 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                     forced: force_apply,
                     committed_runs,
                     verify_failed_runs,
+                    conflict_marker_runs,
                 };
                 let work_hints = work::on_runs_applied_with_options(&work_records, &work_opts);
                 work::check_stale_and_expired();
-                if commit_failed_sources.is_empty() {
+                if commit_failed_sources.is_empty() && no_conflicts {
                     dag_queue::advance();
                 }
                 if !output::json_enabled() {

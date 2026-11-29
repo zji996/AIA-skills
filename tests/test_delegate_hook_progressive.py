@@ -878,7 +878,7 @@ class DelegateHookProgressiveTests(unittest.TestCase):
             },
         )
         self.assertIsNotNone(blk_verify)
-        self.assertIn("[W071] 已合入待真机验 待闭环 35 分钟（挡 1 个下游：W064）", blk_verify["reason"])
+        self.assertIn("[W071] 已合入待真机验 已合入待结项 35 分钟（挡 1 个下游：W064）", blk_verify["reason"])
         self.assertIn("delegate work close W071", blk_verify["reason"])
         self.assertNotIn("W072", blk_verify["reason"])
         self.assertNotIn("另有", blk_verify["reason"])
