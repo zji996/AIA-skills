@@ -273,8 +273,8 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         self.assertIn("* alpha", list_fixed)
         self.assertIn("  auto", list_fixed)
         st_fixed = self._run_raw("agy", "account", "status").stdout
-        self.assertTrue(st_fixed.splitlines()[0].startswith("委派选号：固定 alpha"), st_fixed)
-        self.assertIn("本机实盘：alpha", st_fixed)
+        self.assertTrue(st_fixed.splitlines()[0].startswith("委派选号：alpha（固定）"), st_fixed)
+        self.assertIn("本机登录：alpha", st_fixed)
 
         # 2. Switch to `use auto` -> keeps live ~/.gemini on alpha, marks `* auto` in list/status!
         live_tok_path = self.fake_home / ".gemini/antigravity-cli/antigravity-oauth-token"
@@ -287,7 +287,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
             list_auto.splitlines()[0].startswith("委派选号：auto · Gemini → beta · Claude/GPT → alpha"),
             list_auto,
         )
-        self.assertIn("本机实盘：alpha（只给手动运行的 agy 用，auto 不改它）", list_auto)
+        self.assertIn("本机登录：alpha", list_auto)
         self.assertIn("* auto", list_auto)
         self.assertIn("Gemini→beta(绿)", list_auto)
         st_auto = self._run_raw("agy", "account", "status").stdout
@@ -295,7 +295,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
             st_auto.splitlines()[0].startswith("委派选号：auto · Gemini → beta · Claude/GPT → alpha"),
             st_auto,
         )
-        self.assertIn("本机实盘：alpha（只给手动运行的 agy 用，auto 不改它）", st_auto)
+        self.assertIn("本机登录：alpha", st_auto)
 
         # JSON pick for Gemini alias `neon` in auto mode -> picks beta (without calling /usage or creating runs)
         r_json = self._run_raw("agy", "account", "pick", "--model", "neon", "--json")
@@ -392,24 +392,24 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         self.assertEqual(meta3.get("agyAccountSwitch", {}).get("from"), "beta")
         self.assertEqual(meta3.get("agyAccountSwitch", {}).get("to"), "alpha")
 
-        # Switch to fixed `use beta` -> turns OFF auto-switch! Even when beta is 10% Yellow & alpha is 95% Green,
-        # a new session MUST stay fixed on beta!
+        # Switch to fixed `use beta` -> turns OFF auto-switch WITHOUT touching live ~/.gemini (still alpha)!
+        # Even when beta is 10% Yellow & alpha is 95% Green, a new session MUST stay fixed on beta!
         self._write_quota_cache(alpha_gem=(95.0, 95.0), beta_gem=(10.0, 80.0))
         self.assertEqual(self.cli("agy", "account", "use", "beta").returncode, 0)
-        self.assertIn("AT-BETA", live_tok_path.read_text(encoding="utf-8"))
+        self.assertIn("AT-ALPHA", live_tok_path.read_text(encoding="utf-8"))
         run4, dir4 = self._start_and_wait(repo, "start fixed on beta", "--no-scout")
         meta4 = json.loads((dir4 / "meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta4.get("agyAccount"), "beta")
         self.assertNotIn("agyAccountSwitch", meta4)
 
-        # Switch back to `use auto` -> live ~/.gemini stays on beta, and new session upgrades from Yellow beta to Green alpha!
+        # Switch back to `use auto` -> live ~/.gemini stays on alpha, and new session upgrades from Yellow beta to Green alpha!
         self._enable_auto_mode()
-        self.assertIn("AT-BETA", live_tok_path.read_text(encoding="utf-8"))
+        self.assertIn("AT-ALPHA", live_tok_path.read_text(encoding="utf-8"))
         run5, dir5 = self._start_and_wait(repo, "start after re-entering auto", "--no-scout")
         meta5 = json.loads((dir5 / "meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta5.get("agyAccount"), "alpha")
         self.assertEqual(meta5.get("agyAccountSwitch", {}).get("kind"), "auto")
-        self.assertIn("AT-BETA", live_tok_path.read_text(encoding="utf-8"))
+        self.assertIn("AT-ALPHA", live_tok_path.read_text(encoding="utf-8"))
 
         calls = self._read_calls()
         self.assertEqual([c["account"] for c in calls], ["beta", "beta", "alpha", "beta", "alpha"])
@@ -989,7 +989,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         )
         self.assertEqual(
             lines[1],
-            "本机实盘：alpha（只给手动运行的 agy 用，auto 不改它）",
+            "本机登录：alpha",
             st.stdout,
         )
         self.assertIn("alpha 的实时额度（agy -p /usage，", st.stdout)
@@ -1004,7 +1004,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         )
         self.assertEqual(
             list_lines[1],
-            "本机实盘：alpha（只给手动运行的 agy 用，auto 不改它）",
+            "本机登录：alpha",
             lst.stdout,
         )
 

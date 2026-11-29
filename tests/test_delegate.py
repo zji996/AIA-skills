@@ -219,6 +219,38 @@ REGISTERED_MODELS = {"main": "p/m", "scout": "p/scout-m", "review": "p/review-m"
                      "ds": "p/ds-m", "gpt": "p/gpt-m", "named": "x/named", "env": "q/env-m"}
 
 
+def seed_test_agy_slot(xdg_config_home: Path, slot_id: str = "test-slot") -> None:
+    """Seed a minimal hermetic agy-accounts slot under an isolated XDG_CONFIG_HOME."""
+    agy_root = Path(xdg_config_home) / "delegate/agy-accounts"
+    agy_slot = agy_root / slot_id
+    agy_slot.mkdir(parents=True, exist_ok=True)
+    agy_root.chmod(0o700)
+    agy_slot.chmod(0o700)
+    email = f"{slot_id}@example.test"
+    tok_file = agy_slot / "antigravity-cli-oauth-token"
+    tok_file.write_text(json.dumps({
+        "auth_method": "consumer",
+        "id_token_email": email,
+        "token": {
+            "access_token": f"TEST-{slot_id}-ACCESS",
+            "refresh_token": f"TEST-{slot_id}-REFRESH",
+            "expiry": "2099-01-01T00:00:00Z",
+            "token_type": "Bearer",
+        },
+    }), encoding="utf-8")
+    tok_file.chmod(0o600)
+    meta_file = agy_root / "accounts.json"
+    meta_file.write_text(json.dumps({
+        "schemaVersion": 1,
+        "active": slot_id,
+        "mode": "fixed",
+        "accounts": {
+            slot_id: {"id": slot_id, "email": email, "loginGen": 1}
+        },
+    }), encoding="utf-8")
+    meta_file.chmod(0o600)
+
+
 class DelegateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="delegate-")
@@ -253,6 +285,7 @@ class DelegateTests(unittest.TestCase):
                         # All tiers equal: tests opt into per-purpose routing.
                         DELEGATE_SCOUT_MODEL="p/m", DELEGATE_REVIEW_MODEL="p/m", DELEGATE_WRITE_MODEL="p/m")
         DelegateTests.user_config(self, {"models": REGISTERED_MODELS})
+        seed_test_agy_slot(self.work / "config")
         # Cleanup tests must never contact the host's Docker daemon or user systemd manager; the stubs
         # report nothing, so leftover-cleanup stays hermetic and does not enumerate host units.
         for stub in ("docker", "systemctl"):

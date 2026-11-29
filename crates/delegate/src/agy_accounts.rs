@@ -19,8 +19,8 @@
 //!   each delegate-launched `agy` process runs with a private credential overlay `HOME`
 //!   (`0700` temp HOME with slot credentials copied `0600` and all other `$HOME` / `~/.gemini` /
 //!   `~/.config` entries symlinked to the real directories). On exit, any refreshed token is
-//!   validated and saved back under `.lock` to that process's own slot without touching another
-//!   account's live `~/.gemini`.
+//!   validated and saved back under `.lock` to that process's own slot only; delegate runs never
+//!   read credentials from or write credentials to real `~/.gemini`.
 
 use crate::common::*;
 use crate::config::{load_agy_auto_switch_config, AgyAutoSwitchConfig};
@@ -41,6 +41,42 @@ use std::time::{Duration, Instant};
 pub const SCHEMA_VERSION: u64 = 1;
 pub const AUTO_ACCOUNT_ID: &str = "auto";
 pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 1;
+
+pub(crate) struct SubcommandEntry {
+    pub(crate) name: &'static str,
+    pub(crate) aliases: &'static [&'static str],
+    pub(crate) handler: fn(&[String]) -> Res<i32>,
+}
+
+pub(crate) const AGY_DISPATCH: &[SubcommandEntry] = &[
+    SubcommandEntry {
+        name: "account",
+        aliases: &["accounts"],
+        handler: cmd_account_dispatch,
+    },
+    SubcommandEntry {
+        name: "login",
+        aliases: &[],
+        handler: cmd_login_dispatch,
+    },
+    SubcommandEntry {
+        name: "quota-rate",
+        aliases: &[],
+        handler: crate::quota_rate::command,
+    },
+];
+
+pub(crate) const AGY_ACCOUNT_DISPATCH: &[SubcommandEntry] = &[
+    SubcommandEntry { name: "list", aliases: &["ls"], handler: cmd_list },
+    SubcommandEntry { name: "status", aliases: &[], handler: cmd_status },
+    SubcommandEntry { name: "pick", aliases: &[], handler: cmd_pick },
+    SubcommandEntry { name: "add", aliases: &[], handler: cmd_add },
+    SubcommandEntry { name: "use", aliases: &[], handler: cmd_use },
+    SubcommandEntry { name: "note", aliases: &[], handler: cmd_note },
+    SubcommandEntry { name: "remove", aliases: &["rm"], handler: cmd_remove },
+    SubcommandEntry { name: "import-agy-swap", aliases: &[], handler: cmd_import_agy_swap },
+    SubcommandEntry { name: "restore-entry", aliases: &[], handler: cmd_restore_entry },
+];
 const QUOTA_HISTORY_LIMIT: usize = 700;
 const QUOTA_HISTORY_RETENTION_SECS: i64 = 7 * 86400;
 const DEFAULT_QUOTA_TIMEOUT_SECS: u64 = 30;
@@ -122,7 +158,58 @@ pub struct RunningAgy {
     pub role: Option<String>, // "author" | "reviewer"
     pub round: Option<String>,
     pub account: Option<String>,
+    pub is_overlay: bool,
+    pub started_epoch: Option<i64>,
     pub cmdline: String,
+}
+
+/// Mask an email address for display (e.g. `alice@example.test` -> `al***@example.test`).
+pub fn mask_email(email: &str) -> String {
+    let trimmed = email.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        if !domain.is_empty() {
+            let prefix: String = local.chars().take(2).collect();
+            return format!("{prefix}***@{domain}");
+        }
+    }
+    let prefix: String = trimmed.chars().take(2).collect();
+    format!("{prefix}***")
+}
+
+fn slot_login_gen(state: &Value, id: &str) -> u64 {
+    state["accounts"][id]["loginGen"].as_u64().unwrap_or(0)
+}
+
+/// Fast, lock-free slot ID listing for shell completion (reads directory entries only;
+/// never hits the network, never invokes `agy`, and returns empty on any error).
+pub fn list_slot_ids_for_completion(root: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || name.eq_ignore_ascii_case(AUTO_ACCOUNT_ID) {
+            continue;
+        }
+        if validate_id(name).is_ok() {
+            ids.push(name.to_string());
+        }
+    }
+    ids.sort();
+    ids
 }
 
 pub fn config_dir() -> PathBuf {
@@ -444,6 +531,31 @@ fn is_agy_argv(argv: &[String], exe: Option<&Path>) -> bool {
     false
 }
 
+fn read_system_btime() -> Option<i64> {
+    let raw = fs::read_to_string("/proc/stat").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("btime ") {
+            if let Ok(v) = rest.trim().parse::<i64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn proc_clk_tck() -> i64 {
+    let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if v > 0 { v as i64 } else { 100 }
+}
+
+fn parse_proc_start_epoch(stat: &str, btime: Option<i64>, clk_tck: i64) -> Option<i64> {
+    let btime = btime?;
+    let (_, tail) = stat.rsplit_once(") ")?;
+    // Field 3 is index 0 (`state`); field 22 (`starttime`) is index 19.
+    let ticks = tail.split_whitespace().nth(19)?.parse::<i64>().ok()?;
+    Some(btime + ticks / clk_tck.max(1))
+}
+
 /// Detect running `agy` processes owned by the current UID that share the current `HOME`.
 /// Pure `/proc` read (zero locks, zero subprocesses).
 pub fn detect_running_agy_for_home(target_home: &Path) -> Vec<RunningAgy> {
@@ -455,6 +567,8 @@ pub fn detect_running_agy_for_home(target_home: &Path) -> Vec<RunningAgy> {
         return Vec::new();
     };
     let target_canon = fs::canonicalize(target_home).unwrap_or_else(|_| target_home.to_path_buf());
+    let btime = read_system_btime();
+    let clk_tck = proc_clk_tck();
     let mut found = Vec::new();
 
     for entry in entries.flatten() {
@@ -490,6 +604,12 @@ pub fn detect_running_agy_for_home(target_home: &Path) -> Vec<RunningAgy> {
                 continue;
             }
         }
+        let started_epoch = parse_proc_start_epoch(&stat, btime, clk_tck).or_else(|| {
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+        });
         let argv: Vec<String> = raw_cmd
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
@@ -505,11 +625,15 @@ pub fn detect_running_agy_for_home(target_home: &Path) -> Vec<RunningAgy> {
 
         // Scope by HOME (or DELEGATE_AGY_REAL_HOME for delegate's per-process credential overlays)
         // so isolated temp HOMEs (e.g. `agy account add`, quota probes, or other-HOME tests) do not collide.
+        // Mark `is_overlay = true` ONLY when the process runs under an overlay HOME different from `target_home`
+        // (with `DELEGATE_AGY_REAL_HOME` pointing to `target_home`). Bare processes whose `HOME == target_home`
+        // directly have `is_overlay = false`.
         let mut delegate_run: Option<String> = None;
         let mut run_name: Option<String> = None;
         let mut role: Option<String> = None;
         let mut round: Option<String> = None;
         let mut account: Option<String> = None;
+        let mut is_overlay = false;
         if let Ok(raw_env) = fs::read(proc_dir.join("environ")) {
             let mut proc_home: Option<PathBuf> = None;
             let mut delegate_real_home: Option<PathBuf> = None;
@@ -543,11 +667,20 @@ pub fn detect_running_agy_for_home(target_home: &Path) -> Vec<RunningAgy> {
                     round = detected_round;
                 }
             }
-            if let Some(ph) = delegate_real_home.or(proc_home) {
-                let ph_canon = fs::canonicalize(&ph).unwrap_or(ph);
-                if ph_canon != target_canon {
+            let proc_home_canon = proc_home
+                .as_ref()
+                .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+            if let Some(ref drh) = delegate_real_home {
+                let drh_canon = fs::canonicalize(drh).unwrap_or_else(|_| drh.clone());
+                if drh_canon != target_canon {
                     continue;
                 }
+                is_overlay = proc_home_canon.as_deref() != Some(target_canon.as_path());
+            } else if let Some(ref ph_canon) = proc_home_canon {
+                if *ph_canon != target_canon {
+                    continue;
+                }
+                is_overlay = false;
             }
         }
 
@@ -558,6 +691,8 @@ pub fn detect_running_agy_for_home(target_home: &Path) -> Vec<RunningAgy> {
             role,
             round,
             account,
+            is_overlay,
+            started_epoch,
             cmdline: clip(&argv.join(" "), 120),
         });
     }
@@ -1191,6 +1326,7 @@ fn fetch_quota_for_slot(
             "slot missing core OAuth credentials".to_string(),
         );
     }
+    let start_login_gen = slot_login_gen(&load_state(root), id);
 
     let temp_home = match TempHome::create() {
         Ok(t) => t,
@@ -1262,20 +1398,25 @@ fn fetch_quota_for_slot(
     let mut refreshed_creds = 0usize;
     if !refreshed.is_empty() {
         if let Ok(_lock) = acquire_accounts_lock(root) {
-            let _ = ensure_dir_mode(&sdir, 0o700);
-            for (cf, bytes) in &refreshed {
-                let dst = sdir.join(cf.slot_name);
-                if should_update_slot_file(&dst, bytes) && write_secret_0600(&dst, bytes, true).is_ok()
-                {
-                    refreshed_creds += 1;
+            let mut st = load_state(root);
+            if st["accounts"].get(id).is_some() && slot_login_gen(&st, id) == start_login_gen {
+                let _ = ensure_dir_mode(&sdir, 0o700);
+                for (cf, bytes) in &refreshed {
+                    let dst = sdir.join(cf.slot_name);
+                    if let Some(merged) =
+                        prepare_slot_file_writeback(cf, &dst, bytes, &expected_email)
+                    {
+                        if write_secret_0600(&dst, &merged, true).is_ok() {
+                            refreshed_creds += 1;
+                        }
+                    }
                 }
-            }
-            if refreshed_creds > 0 {
-                let mut st = load_state(root);
-                if let Some(obj) = st["accounts"][id].as_object_mut() {
-                    obj.insert("lastSyncedAt".into(), json!(iso()));
+                if refreshed_creds > 0 {
+                    if let Some(obj) = st["accounts"][id].as_object_mut() {
+                        obj.insert("lastSyncedAt".into(), json!(iso()));
+                    }
+                    let _ = save_state(root, &st);
                 }
-                let _ = save_state(root, &st);
             }
         }
     }
@@ -1844,6 +1985,10 @@ pub fn detect_running_agy_from_known_runs(state_root: &Path) -> Vec<RunningAgy> 
                     delegate_run.as_deref().unwrap_or("unknown")
                 )
             });
+        let btime = read_system_btime();
+        let clk_tck = proc_clk_tck();
+        let started_epoch =
+            parse_proc_start_epoch(&read(format!("/proc/{pid}/stat")), btime, clk_tck);
         found.push(RunningAgy {
             pid,
             delegate_run,
@@ -1851,6 +1996,8 @@ pub fn detect_running_agy_from_known_runs(state_root: &Path) -> Vec<RunningAgy> 
             role: Some("author".to_string()),
             round: None,
             account,
+            is_overlay: true,
+            started_epoch,
             cmdline,
         });
     }
@@ -3623,7 +3770,6 @@ fn snapshot_json_opts(
     }
 
     let mut items: Vec<Value> = Vec::new();
-    let mut active_email = String::new();
     if let Some(map) = state["accounts"].as_object() {
         let mut keys: Vec<&String> = map.keys().collect();
         keys.sort();
@@ -3639,9 +3785,6 @@ fn snapshot_json_opts(
                 }
             };
             let is_active = active_id.as_deref() == Some(id.as_str());
-            if is_active {
-                active_email = email.clone();
-            }
             let files = slot_present_files(&sdir);
             let token_expiry = slot_token_expiry(&sdir).unwrap_or_default();
             let usage_view = usage_snap.as_ref().and_then(|u| u.per_account.get(id));
@@ -3691,9 +3834,14 @@ fn snapshot_json_opts(
 
     let dup_groups = find_duplicate_quota_slot_groups(&items);
 
-    let live_drifted = !live.is_empty()
-        && (active_id.is_none()
-            || (!active_email.is_empty() && !active_email.eq_ignore_ascii_case(&live)));
+    let live_slot_id = find_slot_by_email(&state, &live);
+    let live_email_masked = if live.is_empty() {
+        String::new()
+    } else {
+        mask_email(&live)
+    };
+    // Delegation selection and local ~/.gemini login are decoupled; differing is normal, not drift.
+    let live_drifted = false;
 
     let running_json: Vec<Value> = running.iter().map(running_agy_to_json).collect();
 
@@ -3721,7 +3869,9 @@ fn snapshot_json_opts(
         "active": active_id,
         "mode": if auto_mode { "auto" } else { "fixed" },
         "selected": selected_str,
+        "liveSlot": live_slot_id,
         "liveEmail": live,
+        "liveEmailMasked": live_email_masked,
         "liveDrifted": live_drifted,
         "runningAgy": running_json,
         "accounts": items,
@@ -3775,8 +3925,12 @@ fn running_agy_to_json(p: &RunningAgy) -> Value {
     let mut obj = json!({
         "pid": p.pid,
         "run": p.delegate_run,
+        "isOverlay": p.is_overlay,
         "cmdline": p.cmdline,
     });
+    if let Some(ts) = p.started_epoch {
+        obj["startedEpoch"] = json!(ts);
+    }
     if let Some(ref name) = p.run_name {
         obj["runName"] = json!(name);
     }
@@ -3833,6 +3987,30 @@ fn extract_token_expiry_epoch(bytes: &[u8]) -> Option<i64> {
     None
 }
 
+fn extract_core_token_field<'a>(cf: &CredFile, v: &'a Value, field: &str) -> Option<&'a str> {
+    let raw = if cf.slot_name == "oauth_creds.json" {
+        v.get(field).and_then(Value::as_str)
+    } else {
+        v.get("token")
+            .and_then(|t| t.get(field))
+            .and_then(Value::as_str)
+    };
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn set_core_token_field(cf: &CredFile, v: &mut Value, field: &str, val: &str) -> bool {
+    if cf.slot_name == "oauth_creds.json" {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(field.to_string(), json!(val));
+            return true;
+        }
+    } else if let Some(tok) = v.get_mut("token").and_then(Value::as_object_mut) {
+        tok.insert(field.to_string(), json!(val));
+        return true;
+    }
+    false
+}
+
 fn should_update_slot_file(existing_slot_path: &Path, new_bytes: &[u8]) -> bool {
     let Ok(existing_bytes) = fs::read(existing_slot_path) else {
         return true;
@@ -3840,15 +4018,54 @@ fn should_update_slot_file(existing_slot_path: &Path, new_bytes: &[u8]) -> bool 
     if existing_bytes == new_bytes {
         return false;
     }
-    if let (Some(old_exp), Some(new_exp)) = (
-        extract_token_expiry_epoch(&existing_bytes),
-        extract_token_expiry_epoch(new_bytes),
-    ) {
-        if old_exp > new_exp {
-            return false;
-        }
+    let old_exp = extract_token_expiry_epoch(&existing_bytes);
+    let new_exp = extract_token_expiry_epoch(new_bytes);
+    match (old_exp, new_exp) {
+        (Some(old_e), Some(new_e)) => new_e > old_e,
+        (Some(_), None) => false,
+        _ => true,
     }
-    true
+}
+
+/// Validate and merge a candidate credential file before writing back to a slot:
+/// - Rejects empty/malformed/wrong-email files.
+/// - For core token files, requires non-empty `access_token` and `refresh_token`; if the
+///   refreshed candidate omits `refresh_token`, preserves the existing slot's `refresh_token`.
+/// - For files with token expiry, requires strictly newer expiry (`new_exp > old_exp`).
+/// - For files without expiry, requires actual byte change (and email match).
+fn prepare_slot_file_writeback(
+    cf: &CredFile,
+    existing_slot_path: &Path,
+    new_bytes: &[u8],
+    expected_email: &str,
+) -> Option<Vec<u8>> {
+    if !cred_file_valid_for_email(cf, new_bytes, expected_email) {
+        return None;
+    }
+    let existing_bytes = fs::read(existing_slot_path).ok();
+    let candidate_bytes = if cf.is_core_token {
+        let mut new_val: Value = serde_json::from_slice(new_bytes).ok()?;
+        extract_core_token_field(cf, &new_val, "access_token")?;
+        if extract_core_token_field(cf, &new_val, "refresh_token").is_none() {
+            let existing_val: Value = existing_bytes
+                .as_deref()
+                .and_then(|b| serde_json::from_slice(b).ok())?;
+            let old_ref = extract_core_token_field(cf, &existing_val, "refresh_token")?.to_string();
+            if !set_core_token_field(cf, &mut new_val, "refresh_token", &old_ref) {
+                return None;
+            }
+            serde_json::to_vec_pretty(&new_val).ok()?
+        } else {
+            new_bytes.to_vec()
+        }
+    } else {
+        new_bytes.to_vec()
+    };
+
+    if !should_update_slot_file(existing_slot_path, &candidate_bytes) {
+        return None;
+    }
+    Some(candidate_bytes)
 }
 
 /// Save back any present live credential files from `$HOME` into `slot_dir`.
@@ -3867,9 +4084,9 @@ fn cred_file_carries_email(cf: &CredFile) -> bool {
     )
 }
 
-/// Save back live credential files from `$HOME` into `dst_slot`, validating JSON structure
-/// and ensuring files carrying an email match `expected_email` (when non-empty) without
-/// regressing a strictly newer token expiry already stored in the slot.
+/// Save back live credential files from `$HOME` into `dst_slot`, validating JSON structure,
+/// core token fields (preserving existing `refresh_token` if omitted), and ensuring files
+/// carrying an email match `expected_email` (when non-empty) with strictly newer token expiry.
 /// Email-less files (`oauth_creds.json`, `credential-user-scope`) are only copied when
 /// every email-bearing credential file in `home_dir` agrees with `expected_email`.
 fn save_live_to_slot_checked(
@@ -3893,17 +4110,11 @@ fn save_live_to_slot_checked(
         let src = home_dir.join(cf.home_rel);
         if src.is_file() {
             let bytes = fs::read(&src).map_err(|e| format!("read {}: {e}", src.display()))?;
-            if bytes.is_empty() {
-                continue;
-            }
-            if !cred_file_valid_for_email(cf, &bytes, expected) {
-                continue;
-            }
             let dst = dst_slot.join(cf.slot_name);
-            if !should_update_slot_file(&dst, &bytes) {
+            let Some(merged) = prepare_slot_file_writeback(cf, &dst, &bytes, expected) else {
                 continue;
-            }
-            write_secret_0600(&dst, &bytes, true)?;
+            };
+            write_secret_0600(&dst, &merged, true)?;
             copied += 1;
         }
     }
@@ -6786,17 +6997,17 @@ pub(crate) fn check_pinned_slot_unavailability(
 /// `$XDG_CONFIG_HOME` back to the real directories so sessions, settings, skills, caches,
 /// and child toolchains (`.cargo`, `.gitconfig`, `.local`, etc.) work transparently.
 ///
-/// On exit (`finish()`), any refreshed `CRED_FILES` are validated and atomically saved
-/// back (`0600`) under `.lock` to **this process's own account slot**. Live `~/.gemini`
-/// is only mirrored if this account is still active and undrifted; if the user switched
-/// accounts while the process ran (or this session is pinned to a non-active slot),
-/// live `~/.gemini` is never touched.
+/// On exit (`finish()`), any refreshed `CRED_FILES` are validated, merged (preserving existing
+/// `refresh_token` if omitted), and atomically saved back (`0600`) under `.lock` to **this
+/// process's own account slot** if its `loginGen` has not changed. Real `~/.gemini` is never
+/// read from or written to by delegate runs.
 pub struct AgyCredOverlay {
     temp_home: TempHome,
     real_home: PathBuf,
     root: PathBuf,
     account_id: String,
     account_email: String,
+    login_gen: u64,
     before: BTreeMap<&'static str, Option<Vec<u8>>>,
     finished: bool,
 }
@@ -6828,11 +7039,10 @@ impl AgyCredOverlay {
     ) -> Res<PreparedAgyAccount> {
         let root = accounts_root();
         if !accounts_meta_path(&root).is_file() {
-            return Ok(PreparedAgyAccount {
-                account_id: None,
-                overlay: None,
-                switched: None,
-            });
+            return Err(format!(
+                "未配置 agy 账号槽位（{} 不存在）；委派不再使用本机 ~/.gemini 凭据。请先运行 `delegate agy account add <id>` 添加账号，再运行 `delegate agy account use <id|auto>`。",
+                accounts_meta_path(&root).display()
+            ));
         }
         let real_home = home();
         let real_xdg_config = env::var_os("XDG_CONFIG_HOME")
@@ -6998,7 +7208,7 @@ impl AgyCredOverlay {
         now_ep: i64,
     ) -> Res<(PreparedAgyAccount, Option<(QuotaPool, String)>)> {
         let _lock = acquire_accounts_lock(root)?;
-        let mut state = load_state(root);
+        let state = load_state(root);
         let active_id = state["active"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -7072,24 +7282,16 @@ impl AgyCredOverlay {
         };
 
         let Some(selected_id) = selected_id else {
-            return Ok((
-                PreparedAgyAccount {
-                    account_id: None,
-                    overlay: None,
-                    switched: None,
-                },
-                pointer_update,
-            ));
+            return Err(
+                "未选中可用的 agy 账号槽位；委派不再回退到本机 ~/.gemini 凭据。请先运行 `delegate agy account add <id>` 添加账号，再运行 `delegate agy account use <id|auto>`。"
+                    .to_string(),
+            );
         };
         let sdir = slot_dir(root, &selected_id);
         if !slot_has_core_token(&sdir) {
-            return Ok((
-                PreparedAgyAccount {
-                    account_id: Some(selected_id),
-                    overlay: None,
-                    switched,
-                },
-                pointer_update,
+            return Err(format!(
+                "agy 账号槽位 {selected_id:?} 缺少核心 OAuth 令牌（{}）；委派不再回退到本机 ~/.gemini 凭据。请运行 `delegate agy account add {selected_id} --overwrite` 或 `delegate agy login {selected_id} --reauth` 重新登录。",
+                sdir.display()
             ));
         }
         let account_email = {
@@ -7100,55 +7302,7 @@ impl AgyCredOverlay {
                 slot_email(&sdir).unwrap_or_default()
             }
         };
-
-        // Only sync fresher refreshed tokens from live ~/.gemini when the selected slot
-        // IS the currently active slot (never cross-sync live creds into a non-active pinned slot).
-        let is_selected_active = active_id.as_deref() == Some(selected_id.as_str());
-        if is_selected_active {
-            let live = live_email(real_home).unwrap_or_default();
-            let live_matches = live.is_empty()
-                || account_email.is_empty()
-                || live.eq_ignore_ascii_case(&account_email);
-            if live_matches {
-                let mut synced = 0usize;
-                for cf in CRED_FILES {
-                    let live_path = real_home.join(cf.home_rel);
-                    let slot_path = sdir.join(cf.slot_name);
-                    let Ok(live_meta) = fs::metadata(&live_path) else {
-                        continue;
-                    };
-                    if !live_meta.is_file() || live_meta.len() == 0 {
-                        continue;
-                    }
-                    let live_newer = match (
-                        live_meta.modified().ok(),
-                        fs::metadata(&slot_path).and_then(|m| m.modified()).ok(),
-                    ) {
-                        (Some(lm), Some(sm)) => lm > sm,
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
-                    if !live_newer {
-                        continue;
-                    }
-                    let Ok(bytes) = fs::read(&live_path) else {
-                        continue;
-                    };
-                    if cred_file_valid_for_email(cf, &bytes, &account_email)
-                        && should_update_slot_file(&slot_path, &bytes)
-                        && write_secret_0600(&slot_path, &bytes, true).is_ok()
-                    {
-                        synced += 1;
-                    }
-                }
-                if synced > 0 {
-                    if let Some(obj) = state["accounts"][&selected_id].as_object_mut() {
-                        obj.insert("lastSyncedAt".into(), json!(iso()));
-                    }
-                    let _ = save_state(root, &state);
-                }
-            }
-        }
+        let login_gen = slot_login_gen(&state, &selected_id);
 
         let temp_home = TempHome::create()?;
         let ov = &temp_home.path;
@@ -7218,6 +7372,7 @@ impl AgyCredOverlay {
                     root: root.to_path_buf(),
                     account_id: selected_id,
                     account_email,
+                    login_gen,
                     before,
                     finished: false,
                 }),
@@ -7260,15 +7415,24 @@ impl AgyCredOverlay {
     }
 
     /// Save back any credential files refreshed during the child's lifetime into its own
-    /// account slot under `.lock`. Safe to call multiple times (idempotent).
+    /// account slot under `.lock`. Never touches real `~/.gemini`. Safe to call multiple times (idempotent).
     pub fn finish(&mut self) -> usize {
         if self.finished {
             return 0;
         }
         self.finished = true;
 
+        let ov_emails = collect_home_cred_emails(&self.temp_home.path);
+        let ov_consistent = self.account_email.is_empty()
+            || ov_emails
+                .iter()
+                .all(|(_, e)| e.eq_ignore_ascii_case(&self.account_email));
+
         let mut refreshed: Vec<(&CredFile, Vec<u8>)> = Vec::new();
         for cf in CRED_FILES {
+            if !cred_file_carries_email(cf) && !ov_consistent {
+                continue;
+            }
             let p = self.temp_home.path.join(cf.home_rel);
             let Ok(after_bytes) = fs::read(&p) else {
                 continue;
@@ -7295,18 +7459,23 @@ impl AgyCredOverlay {
         if state["accounts"].get(&self.account_id).is_none() {
             return 0;
         }
+        // Abort writeback if this slot was re-authenticated or updated by a new login generation
+        // since this overlay started.
+        if slot_login_gen(&state, &self.account_id) != self.login_gen {
+            return 0;
+        }
         let sdir = slot_dir(&self.root, &self.account_id);
         let _ = ensure_dir_mode(&sdir, 0o700);
         let mut saved = 0usize;
-        let mut saved_files: Vec<(&CredFile, &[u8])> = Vec::new();
         for (cf, bytes) in &refreshed {
             let dst = sdir.join(cf.slot_name);
-            if !should_update_slot_file(&dst, bytes) {
+            let Some(merged) =
+                prepare_slot_file_writeback(cf, &dst, bytes, &self.account_email)
+            else {
                 continue;
-            }
-            if write_secret_0600(&dst, bytes, true).is_ok() {
+            };
+            if write_secret_0600(&dst, &merged, true).is_ok() {
                 saved += 1;
-                saved_files.push((cf, bytes.as_slice()));
             }
         }
         if saved > 0 {
@@ -7314,25 +7483,6 @@ impl AgyCredOverlay {
                 obj.insert("lastSyncedAt".into(), json!(iso()));
             }
             let _ = save_state(&self.root, &state);
-
-            // Mirror back to live ~/.gemini ONLY if this account is still active and live
-            // credentials have not drifted to another email.
-            let still_active = state["active"].as_str() == Some(self.account_id.as_str());
-            if still_active {
-                let live = live_email(&self.real_home).unwrap_or_default();
-                let live_matches = live.is_empty()
-                    || self.account_email.is_empty()
-                    || live.eq_ignore_ascii_case(&self.account_email);
-                if live_matches {
-                    for (cf, bytes) in saved_files {
-                        let _ = write_secret_0600(
-                            &self.real_home.join(cf.home_rel),
-                            bytes,
-                            cf.private_parent,
-                        );
-                    }
-                }
-            }
         }
         saved
     }
@@ -7492,19 +7642,63 @@ fn format_delegation_selection_line(snap: &Value) -> String {
     } else {
         let active = snap["active"].as_str().unwrap_or("");
         let slot = if active.is_empty() { "无" } else { active };
-        format!("委派选号：固定 {slot}（{running_desc}）")
+        format!("委派选号：{slot}（固定） · {running_desc}")
     }
 }
 
-fn format_live_slot_line(snap: &Value) -> String {
-    let is_auto = s(snap, "mode") == AUTO_ACCOUNT_ID;
-    let active = snap["active"].as_str().unwrap_or("");
-    let slot = if active.is_empty() { "无" } else { active };
-    if is_auto {
-        format!("本机实盘：{slot}（只给手动运行的 agy 用，auto 不改它）")
+fn format_live_login_line(snap: &Value) -> String {
+    let live_slot = snap["liveSlot"].as_str().filter(|s| !s.is_empty());
+    let label = if let Some(slot) = live_slot {
+        slot.to_string()
     } else {
-        format!("本机实盘：{slot}")
+        let masked = s(snap, "liveEmailMasked");
+        if !masked.is_empty() {
+            masked.to_string()
+        } else {
+            let live = s(snap, "liveEmail");
+            if !live.is_empty() {
+                mask_email(live)
+            } else {
+                "无".to_string()
+            }
+        }
+    };
+    format!("本机登录：{label}")
+}
+
+fn format_live_login_label(state: &Value, home_dir: &Path) -> String {
+    let live = live_email(home_dir).unwrap_or_default();
+    if live.is_empty() {
+        return "无".to_string();
     }
+    if let Some(slot_id) = find_slot_by_email(state, &live) {
+        return slot_id;
+    }
+    mask_email(&live)
+}
+
+fn format_bare_agy_running_error(bare: &[RunningAgy]) -> String {
+    let items: Vec<String> = bare
+        .iter()
+        .map(|p| {
+            let hm = p
+                .started_epoch
+                .map(|ts| format_epoch(ts, true, "%H:%M"))
+                .unwrap_or_else(|| "??:??".to_string());
+            format!("pid {}（{} 启动）", p.pid, hm)
+        })
+        .collect();
+    format!(
+        "本机 agy 正在运行：{}。它刷新令牌时会把登录写回原账号，请先退出它；确需继续用 --force。",
+        items.join("、")
+    )
+}
+
+fn detect_bare_running_agy_for_home(home_dir: &Path) -> Vec<RunningAgy> {
+    detect_running_agy_for_home(home_dir)
+        .into_iter()
+        .filter(|p| !p.is_overlay)
+        .collect()
 }
 
 fn cmd_list(args: &[String]) -> Res<i32> {
@@ -7530,11 +7724,11 @@ fn cmd_list(args: &[String]) -> Res<i32> {
     }
     let accounts = snap["accounts"].as_array().cloned().unwrap_or_default();
     let running = snap["runningAgy"].as_array().map_or(0, Vec::len);
-    let active = snap["active"].as_str().unwrap_or("");
+    let live_slot = snap["liveSlot"].as_str().unwrap_or("");
     let is_auto = s(&snap, "mode") == AUTO_ACCOUNT_ID;
     if accounts.is_empty() {
         println!("No agy accounts configured ({}).", s(&snap, "root"));
-        println!("Next: delegate agy account add [<id>] | delegate agy account import-agy-swap --dry-run");
+        println!("Next: delegate agy account add [<id>] | delegate agy login <id> | delegate agy account import-agy-swap --dry-run");
         return Ok(0);
     }
     let age_hdr = snap["quotaAgeSeconds"]
@@ -7542,7 +7736,7 @@ fn cmd_list(args: &[String]) -> Res<i32> {
         .map(|a| format!(", quota age: {}", format_age_compact(a)))
         .unwrap_or_default();
     println!("{}", format_delegation_selection_line(&snap));
-    println!("{}", format_live_slot_line(&snap));
+    println!("{}", format_live_login_line(&snap));
     println!(
         "agy accounts ({} + auto, running agy: {}{age_hdr}):",
         accounts.len(),
@@ -7561,8 +7755,8 @@ fn cmd_list(args: &[String]) -> Res<i32> {
         } else {
             format!(" [{label}]")
         };
-        if is_auto && b(item, "active") {
-            label_part.push_str(" [实盘]");
+        if !live_slot.is_empty() && live_slot == id {
+            label_part.push_str(" [本机登录]");
         }
         let t5 = n(&item["usage"]["fiveHour"], "total");
         let t7 = n(&item["usage"]["sevenDay"], "total");
@@ -7613,15 +7807,8 @@ fn cmd_list(args: &[String]) -> Res<i32> {
         "  (执行 `use auto` 开启)".to_string()
     };
     println!("  {auto_mark} {:<16} [自动选号] {pools_desc}{auto_tail}", AUTO_ACCOUNT_ID);
-    if b(&snap, "liveDrifted") {
-        println!(
-            "note: live ~/.gemini account ({}) differs from active slot ({})",
-            s(&snap, "liveEmail"),
-            if active.is_empty() { "none" } else { active }
-        );
-    }
     print_duplicate_quota_warnings(&snap);
-    println!("Next: delegate agy account use <id|auto> | delegate agy account pick | delegate agy account status --quota");
+    println!("Next: delegate agy account use <id|auto> | delegate agy login <id> | delegate agy account status --quota");
     Ok(0)
 }
 
@@ -7646,17 +7833,10 @@ fn cmd_status(args: &[String]) -> Res<i32> {
         println!("{snap}");
         return Ok(0);
     }
-    let live = s(&snap, "liveEmail");
     let accounts = snap["accounts"].as_array().cloned().unwrap_or_default();
     let running = snap["runningAgy"].as_array().cloned().unwrap_or_default();
     println!("{}", format_delegation_selection_line(&snap));
-    println!("{}", format_live_slot_line(&snap));
-    if !live.is_empty() {
-        println!("live ~/.gemini email: {live}");
-    }
-    if b(&snap, "liveDrifted") {
-        println!("warning: live credentials differ from active slot");
-    }
+    println!("{}", format_live_login_line(&snap));
     print_duplicate_quota_warnings(&snap);
     if let Some(cur) = accounts.iter().find(|a| b(a, "active")) {
         let cur_id = s(cur, "id");
@@ -7785,7 +7965,7 @@ fn cmd_status(args: &[String]) -> Res<i32> {
         }
     }
     println!("store: {}", s(&snap, "root"));
-    println!("Next: delegate agy account list --quota | delegate agy account use <id>");
+    println!("Next: delegate agy account list --quota | delegate agy account use <id|auto> | delegate agy login <id>");
     Ok(0)
 }
 
@@ -7797,57 +7977,28 @@ fn temp_home_has_core_token(temp_home: &Path) -> bool {
     })
 }
 
-fn cmd_add(args: &[String]) -> Res<i32> {
-    let mut main_args = Vec::new();
-    let mut passthrough_args = Vec::new();
-    let mut seen_sep = false;
-    for a in args {
-        if !seen_sep && a == "--" {
-            seen_sep = true;
-            continue;
-        }
-        if seen_sep {
-            passthrough_args.push(a.clone());
-        } else {
-            main_args.push(a.clone());
-        }
-    }
-    let (pos, flags, kv) = parse_simple(
-        "delegate agy account add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH] [--json]",
-        &main_args,
-        &["--overwrite", "--json"],
-        &["--id", "--label", "--agy-bin", "--login-arg"],
-    )?;
-    if pos.len() > 1 {
-        return Err("add accepts at most one positional <id>".into());
-    }
-    let explicit_id = value(&kv, "--id")
-        .or_else(|| pos.first().map(String::as_str))
-        .map(str::to_string);
-    if let Some(ref id) = explicit_id {
-        if id.eq_ignore_ascii_case(AUTO_ACCOUNT_ID) {
-            return Err("account slot id \"auto\" is reserved for automatic selection mode".into());
-        }
-        validate_id(id)?;
-    }
-    let label = value(&kv, "--label").unwrap_or("").to_string();
-    let overwrite = has(&flags, "--overwrite");
-    let json_out = has(&flags, "--json");
-    let agy_bin = resolve_agy_bin(value(&kv, "--agy-bin"))?;
+struct OAuthSlotCapture {
+    id: String,
+    email: String,
+    label: String,
+    files: Vec<&'static str>,
+    active_after: Value,
+}
 
-    let mut login_args: Vec<String> = kv
-        .iter()
-        .filter(|(k, _)| k == "--login-arg")
-        .map(|(_, v)| v.clone())
-        .collect();
-    login_args.extend(passthrough_args);
-
-    let real_home = home();
-    let root = accounts_root();
-
-    // Early check before running interactive login if explicit id already exists and !overwrite.
-    if let Some(ref id) = explicit_id {
-        let state = load_state(&root);
+#[allow(clippy::too_many_arguments)]
+fn run_isolated_agy_oauth_to_slot(
+    agy_bin: &Path,
+    real_home: &Path,
+    root: &Path,
+    explicit_id: Option<&str>,
+    label_opt: Option<&str>,
+    overwrite: bool,
+    login_args: &[String],
+    json_out: bool,
+    cmd_label: &str,
+) -> Res<OAuthSlotCapture> {
+    if let Some(id) = explicit_id {
+        let state = load_state(root);
         if state["accounts"].get(id).is_some() && !overwrite {
             return Err(format!(
                 "account slot {id:?} already exists (pass --overwrite to replace)"
@@ -7869,15 +8020,15 @@ fn cmd_add(args: &[String]) -> Res<i32> {
 
     if !json_out {
         eprintln!(
-            "delegate agy account add: launching {} in isolated temporary HOME (current active account is untouched).",
+            "{cmd_label}: launching {} in isolated temporary HOME.",
             agy_bin.display()
         );
-        eprintln!("Complete agy sign-in, then exit agy to save credentials into the new slot.");
+        eprintln!("Complete agy sign-in, then exit agy to save credentials into the slot.");
     }
 
-    let mut cmd = Command::new(&agy_bin);
+    let mut cmd = Command::new(agy_bin);
     crate::common::strip_antigravity_env(&mut cmd);
-    cmd.args(&login_args)
+    cmd.args(login_args)
         .env("HOME", &temp_home.path)
         .env("XDG_CONFIG_HOME", temp_home.path.join(".config"))
         .env("XDG_CACHE_HOME", temp_home.path.join(".cache"))
@@ -7886,7 +8037,7 @@ fn cmd_add(args: &[String]) -> Res<i32> {
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    preserve_real_toolchain_envs(&mut cmd, &real_home);
+    preserve_real_toolchain_envs(&mut cmd, real_home);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to run {}: {e}", agy_bin.display()))?;
@@ -7924,26 +8075,40 @@ fn cmd_add(args: &[String]) -> Res<i32> {
 
     let captured_email = live_email(&temp_home.path).unwrap_or_default();
 
-    let _lock = acquire_accounts_lock(&root)?;
-    let mut state = load_state(&root);
+    let _lock = acquire_accounts_lock(root)?;
+    let mut state = load_state(root);
     let existing_map = state["accounts"]
         .as_object()
         .cloned()
         .unwrap_or_default();
     let id = match explicit_id {
         Some(id) => {
-            if existing_map.contains_key(&id) && !overwrite {
+            if existing_map.contains_key(id) && !overwrite {
                 return Err(format!(
                     "account slot {id:?} already exists (pass --overwrite to replace)"
                 ));
             }
-            id
+            id.to_string()
         }
         None => derive_id(&captured_email, &existing_map),
     };
     validate_id(&id)?;
 
-    let dst_slot = slot_dir(&root, &id);
+    let prev_gen = slot_login_gen(&state, &id);
+    let next_gen = prev_gen.saturating_add(1);
+    let preserved_label = state["accounts"][&id]["label"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let label = label_opt
+        .map(str::to_string)
+        .unwrap_or(preserved_label);
+    let preserved_last_used = state["accounts"][&id]["lastUsedAt"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+
+    let dst_slot = slot_dir(root, &id);
     if overwrite && dst_slot.exists() {
         let _ = fs::remove_dir_all(&dst_slot);
     }
@@ -7963,46 +8128,442 @@ fn cmd_add(args: &[String]) -> Res<i32> {
         "email": captured_email,
         "label": label,
         "addedAt": now,
-        "lastUsedAt": "",
+        "lastUsedAt": preserved_last_used,
         "lastSyncedAt": now,
+        "loginGen": next_gen,
         "source": "login",
     });
-    save_state(&root, &state)?;
+    save_state(root, &state)?;
 
     let files = slot_present_files(&dst_slot);
+    Ok(OAuthSlotCapture {
+        id,
+        email: captured_email,
+        label,
+        files,
+        active_after: state["active"].clone(),
+    })
+}
+
+fn split_passthrough_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut main_args = Vec::new();
+    let mut passthrough_args = Vec::new();
+    let mut seen_sep = false;
+    for a in args {
+        if !seen_sep && a == "--" {
+            seen_sep = true;
+            continue;
+        }
+        if seen_sep {
+            passthrough_args.push(a.clone());
+        } else {
+            main_args.push(a.clone());
+        }
+    }
+    (main_args, passthrough_args)
+}
+
+fn cmd_add(args: &[String]) -> Res<i32> {
+    let (main_args, passthrough_args) = split_passthrough_args(args);
+    let (pos, flags, kv) = parse_simple(
+        "delegate agy account add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH] [--json]",
+        &main_args,
+        &["--overwrite", "--json"],
+        &["--id", "--label", "--agy-bin", "--login-arg"],
+    )?;
+    if pos.len() > 1 {
+        return Err("add accepts at most one positional <id>".into());
+    }
+    let explicit_id = value(&kv, "--id")
+        .or_else(|| pos.first().map(String::as_str))
+        .map(str::to_string);
+    if let Some(ref id) = explicit_id {
+        if id.eq_ignore_ascii_case(AUTO_ACCOUNT_ID) {
+            return Err("account slot id \"auto\" is reserved for automatic selection mode".into());
+        }
+        validate_id(id)?;
+    }
+    let label_opt = value(&kv, "--label");
+    let overwrite = has(&flags, "--overwrite");
+    let json_out = has(&flags, "--json");
+    let agy_bin = resolve_agy_bin(value(&kv, "--agy-bin"))?;
+
+    let mut login_args: Vec<String> = kv
+        .iter()
+        .filter(|(k, _)| k == "--login-arg")
+        .map(|(_, v)| v.clone())
+        .collect();
+    login_args.extend(passthrough_args);
+
+    let real_home = home();
+    let root = accounts_root();
+    let cap = run_isolated_agy_oauth_to_slot(
+        &agy_bin,
+        &real_home,
+        &root,
+        explicit_id.as_deref(),
+        label_opt,
+        overwrite,
+        &login_args,
+        json_out,
+        "delegate agy account add",
+    )?;
+
     if json_out {
         println!(
             "{}",
             json!({
                 "ok": true,
-                "id": id,
-                "email": captured_email,
-                "label": label,
-                "files": files,
-                "fileCount": files.len(),
-                "active": state["active"],
+                "id": cap.id,
+                "email": cap.email,
+                "label": cap.label,
+                "files": cap.files,
+                "fileCount": cap.files.len(),
+                "active": cap.active_after,
             })
         );
     } else {
         println!(
-            "saved agy account slot {id} ({}, {} files); active account unchanged ({}).",
-            if captured_email.is_empty() {
+            "saved agy account slot {} ({}, {} files); active account unchanged ({}).",
+            cap.id,
+            if cap.email.is_empty() {
                 "email unknown"
             } else {
-                &captured_email
+                &cap.email
             },
-            files.len(),
-            state["active"].as_str().unwrap_or("none")
+            cap.files.len(),
+            cap.active_after.as_str().unwrap_or("none")
         );
         println!("其他机器跑 lan-agent-sync 同步新槽位。");
-        println!("Next: delegate agy account use {id}");
+        println!("Next: delegate agy account use {} | delegate agy login {}", cap.id, cap.id);
+    }
+    Ok(0)
+}
+
+fn cmd_login(args: &[String]) -> Res<i32> {
+    let (main_args, passthrough_args) = split_passthrough_args(args);
+    let usage = "delegate agy login [<id>] [--reauth] [--force] [--label TEXT] [--agy-bin PATH] [--json]";
+    let (pos, flags, kv) = parse_simple(
+        usage,
+        &main_args,
+        &["--reauth", "--force", "--json"],
+        &["--label", "--agy-bin", "--login-arg"],
+    )?;
+    if pos.len() > 1 {
+        return Err("login accepts at most one positional <id>".into());
+    }
+    let reauth = has(&flags, "--reauth");
+    let force = has(&flags, "--force");
+    let json_out = has(&flags, "--json");
+
+    let root = accounts_root();
+    let home_dir = home();
+
+    // No <id>: list pool accounts (masked emails), highlight local login & delegate selection, print usage.
+    let Some(target_id) = pos.first() else {
+        if reauth {
+            return Err("--reauth requires <id> (usage: delegate agy login <id> --reauth)".into());
+        }
+        let state = load_state(&root);
+        let live = live_email(&home_dir).unwrap_or_default();
+        let live_slot_id = find_slot_by_email(&state, &live);
+        let live_masked = if live.is_empty() {
+            String::new()
+        } else {
+            mask_email(&live)
+        };
+        let is_auto = is_auto_mode_state(&state);
+        let active_id = state["active"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut rows: Vec<Value> = Vec::new();
+        if let Some(map) = state["accounts"].as_object() {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for id in keys {
+                let entry = &map[id];
+                let email = {
+                    let stored = s(entry, "email");
+                    if !stored.is_empty() {
+                        stored.to_string()
+                    } else {
+                        slot_email(&slot_dir(&root, id)).unwrap_or_default()
+                    }
+                };
+                let masked = if email.is_empty() {
+                    "-".to_string()
+                } else {
+                    mask_email(&email)
+                };
+                let is_live = live_slot_id.as_deref() == Some(id.as_str());
+                let is_delegate_selected = !is_auto && active_id.as_deref() == Some(id.as_str());
+                rows.push(json!({
+                    "id": id,
+                    "maskedEmail": masked,
+                    "isLive": is_live,
+                    "isDelegateSelected": is_delegate_selected,
+                }));
+            }
+        }
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "liveSlot": live_slot_id,
+                    "liveEmailMasked": live_masked,
+                    "delegateMode": if is_auto { "auto" } else { "fixed" },
+                    "delegateActive": active_id,
+                    "accounts": rows,
+                })
+            );
+            return Ok(0);
+        }
+        let live_desc = live_slot_id
+            .as_deref()
+            .map(str::to_string)
+            .or_else(|| (!live_masked.is_empty()).then_some(live_masked.clone()))
+            .unwrap_or_else(|| "无".to_string());
+        let del_desc = if is_auto {
+            "auto".to_string()
+        } else {
+            active_id
+                .as_deref()
+                .map(|id| format!("{id}（固定）"))
+                .unwrap_or_else(|| "无".to_string())
+        };
+        println!("本机登录：{live_desc}");
+        println!("委派选号：{del_desc}");
+        if rows.is_empty() {
+            println!("号池暂无账号。");
+        } else {
+            println!("号池账号：");
+            for r in &rows {
+                let id = s(r, "id");
+                let masked = s(r, "maskedEmail");
+                let mut tags = Vec::new();
+                if b(r, "isLive") {
+                    tags.push("本机当前登录");
+                }
+                if b(r, "isDelegateSelected") {
+                    tags.push("委派选中");
+                }
+                let tag_str = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(" / "))
+                };
+                println!("  {id:<16} {masked:<24}{tag_str}");
+            }
+        }
+        println!("用法：delegate agy login <id> [--reauth] [--force]");
+        return Ok(0);
+    };
+
+    if target_id.eq_ignore_ascii_case(AUTO_ACCOUNT_ID) {
+        return Err("account slot id \"auto\" is reserved for automatic selection mode".into());
+    }
+    validate_id(target_id)?;
+
+    // Reject before OAuth / before touching ~/.gemini when a bare (non-overlay) agy is running.
+    if !force {
+        let bare = detect_bare_running_agy_for_home(&home_dir);
+        if !bare.is_empty() {
+            let msg = format_bare_agy_running_error(&bare);
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error": "bare_agy_running",
+                        "message": msg,
+                        "runningAgy": bare.iter().map(running_agy_to_json).collect::<Vec<_>>(),
+                    })
+                );
+            } else {
+                eprintln!("{msg}");
+            }
+            return Ok(1);
+        }
+    }
+
+    let pre_state = load_state(&root);
+    let slot_exists = pre_state["accounts"].get(target_id).is_some();
+    let target_slot = slot_dir(&root, target_id);
+    let mut did_oauth = false;
+
+    if !slot_exists || reauth {
+        let agy_bin = resolve_agy_bin(value(&kv, "--agy-bin"))?;
+        let label_opt = value(&kv, "--label");
+        let mut login_args: Vec<String> = kv
+            .iter()
+            .filter(|(k, _)| k == "--login-arg")
+            .map(|(_, v)| v.clone())
+            .collect();
+        login_args.extend(passthrough_args);
+        let _ = run_isolated_agy_oauth_to_slot(
+            &agy_bin,
+            &home_dir,
+            &root,
+            Some(target_id),
+            label_opt,
+            slot_exists, // overwrite when reauth on existing slot
+            &login_args,
+            json_out,
+            "delegate agy login",
+        )?;
+        did_oauth = true;
+
+        // Re-check bare agy processes before writing ~/.gemini in case one started during OAuth.
+        if !force {
+            let bare = detect_bare_running_agy_for_home(&home_dir);
+            if !bare.is_empty() {
+                let msg = format_bare_agy_running_error(&bare);
+                if json_out {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "error": "bare_agy_running",
+                            "message": msg,
+                            "runningAgy": bare.iter().map(running_agy_to_json).collect::<Vec<_>>(),
+                        })
+                    );
+                } else {
+                    eprintln!("{msg}");
+                }
+                return Ok(1);
+            }
+        }
+    } else if !slot_has_core_token(&target_slot) {
+        return Err(format!(
+            "account slot {target_id:?} is missing core OAuth credential files (pass --reauth to sign in again)"
+        ));
+    }
+
+    let _lock = acquire_accounts_lock(&root)?;
+    let mut state = load_state(&root);
+    if state["accounts"].get(target_id).is_none() || !slot_has_core_token(&target_slot) {
+        return Err(format!(
+            "account slot {target_id:?} is unavailable or missing core OAuth credential files"
+        ));
+    }
+
+    let current_live_email = live_email(&home_dir).unwrap_or_default();
+    let save_back_owner = find_slot_by_email(&state, &current_live_email);
+
+    if save_back_owner.is_none() && home_has_any_live_creds(&home_dir) && !force {
+        let msg = if current_live_email.is_empty() {
+            "live ~/.gemini credentials exist but do not match any saved slot; import/save them first or pass --force".to_string()
+        } else {
+            format!(
+                "live ~/.gemini account ({}) is not tracked in any saved slot; import/save it first or pass --force",
+                mask_email(&current_live_email)
+            )
+        };
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "error": "untracked_live_credentials",
+                    "message": msg,
+                    "liveEmail": current_live_email,
+                })
+            );
+        } else {
+            eprintln!("delegate agy login: refused — {msg}");
+        }
+        return Ok(1);
+    }
+
+    let now = iso();
+    let mut saved_back_files = 0usize;
+    let mut saved_back_id: Option<String> = None;
+    if let Some(owner_id) = save_back_owner {
+        // Do not clobber a slot we just freshly re-authenticated via OAuth with stale live creds.
+        if !(did_oauth && owner_id == *target_id) {
+            let owner_slot = slot_dir(&root, &owner_id);
+            let owner_email = s(&state["accounts"][&owner_id], "email").to_string();
+            saved_back_files = save_live_to_slot_checked(&home_dir, &owner_slot, &owner_email)?;
+            if saved_back_files > 0 {
+                let next_gen = slot_login_gen(&state, &owner_id).saturating_add(1);
+                if let Some(obj) = state["accounts"][&owner_id].as_object_mut() {
+                    obj.insert("lastSyncedAt".into(), json!(now));
+                    obj.insert("loginGen".into(), json!(next_gen));
+                    if obj.get("email").and_then(Value::as_str).unwrap_or("").is_empty()
+                        && !current_live_email.is_empty()
+                    {
+                        obj.insert("email".into(), json!(current_live_email));
+                    }
+                }
+                save_state(&root, &state)?;
+            }
+            saved_back_id = Some(owner_id);
+        }
+    }
+
+    let installed = install_slot_to_home(&target_slot, &home_dir)?;
+
+    let target_email = s(&state["accounts"][target_id], "email").to_string();
+    let target_masked = if target_email.is_empty() {
+        "email unknown".to_string()
+    } else {
+        mask_email(&target_email)
+    };
+    let is_auto = is_auto_mode_state(&state);
+    let del_active = state["active"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if json_out {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "id": target_id,
+                "email": target_email,
+                "maskedEmail": target_masked,
+                "reauthenticated": did_oauth,
+                "savedBackSlot": saved_back_id,
+                "savedBackFiles": saved_back_files,
+                "installedFiles": installed,
+                "delegateMode": if is_auto { "auto" } else { "fixed" },
+                "delegateActive": del_active,
+            })
+        );
+    } else {
+        let saved_note = match saved_back_id {
+            Some(ref prev) if saved_back_files > 0 => {
+                format!("（已将原登录 {prev} 的 {saved_back_files} 份凭据存回槽位）")
+            }
+            _ => String::new(),
+        };
+        println!(
+            "本机 agy 已登录为 {target_id}（{target_masked}，已写入 {installed} 份凭据）{saved_note}。"
+        );
+        let del_desc = if is_auto {
+            "auto".to_string()
+        } else {
+            del_active
+                .as_deref()
+                .map(|a| format!("{a}（固定）"))
+                .unwrap_or_else(|| "无".to_string())
+        };
+        println!("委派选号未改动：{del_desc}；要改用 `delegate agy account use <id|auto>`。");
+        if did_oauth {
+            println!("其他机器跑 lan-agent-sync 同步新槽位。");
+        }
     }
     Ok(0)
 }
 
 fn cmd_use(args: &[String]) -> Res<i32> {
     let (pos, flags, _) = parse_simple(
-        "delegate agy account use <id> [--force] [--json]",
+        "delegate agy account use <id|auto> [--force] [--json]",
         args,
         &["--force", "--json"],
         &[],
@@ -8031,8 +8592,9 @@ fn cmd_use(args: &[String]) -> Res<i32> {
             .map(str::to_string);
         let prev_mode = if is_auto_mode_state(&state) { "auto" } else { "fixed" };
         let running = detect_running_agy_for_home(&home_dir);
+        let live_label = format_live_login_label(&state, &home_dir);
 
-        // Keep live ~/.gemini untouched on the prior active slot; only switch mode to `auto`.
+        // Only switch delegation selection mode to `auto`; never touch ~/.gemini.
         state["schemaVersion"] = json!(SCHEMA_VERSION);
         state["mode"] = json!(AUTO_ACCOUNT_ID);
         save_state(&root, &state)?;
@@ -8060,17 +8622,15 @@ fn cmd_use(args: &[String]) -> Res<i32> {
                     "selected": "auto",
                     "previousMode": prev_mode,
                     "active": prev_active,
-                    "liveSlot": prev_active,
+                    "liveLogin": live_label,
                     "poolCurrent": Value::Object(pc_json),
                     "runningAgyCount": running.len(),
                     "runningAgy": running_json,
                 })
             );
         } else {
-            let live_lbl = prev_active.as_deref().unwrap_or("none");
-            println!(
-                "switched agy account selection to auto (live ~/.gemini stays on {live_lbl}; new runs will auto-select per quota pool)."
-            );
+            println!("委派选号已切换为 auto（新会话按额度池自动选号）。");
+            println!("本机登录未改动：{live_label}；要改用 `delegate agy login <id>`");
             if !running.is_empty() {
                 println!(
                     "note: {} running agy process(es) and existing sessions will continue on their original account.",
@@ -8079,17 +8639,12 @@ fn cmd_use(args: &[String]) -> Res<i32> {
                 for p in &running {
                     println!("{}", format_running_proc_line(p));
                 }
-            } else {
-                println!(
-                    "note: existing sessions remain pinned; new runs will auto-select per pool. Use `delegate agy account use <id>` to pin a fixed account."
-                );
             }
         }
         return Ok(0);
     }
 
     validate_id(target_id)?;
-    let force = has(&flags, "--force");
 
     let root = accounts_root();
     let home_dir = home();
@@ -8108,82 +8663,19 @@ fn cmd_use(args: &[String]) -> Res<i32> {
         ));
     }
 
-    // Detect any running agy processes (for informational reporting only; switching is allowed
-    // while agy runs — running processes and existing sessions continue on their original account,
-    // while new runs pick up the newly active account).
     let running = detect_running_agy_for_home(&home_dir);
-
     let prev_active = state["active"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let current_live_email = live_email(&home_dir).unwrap_or_default();
-
-    // Determine which slot owns the live credentials on disk so refreshed tokens are saved back.
-    let save_back_owner: Option<String> = if let Some(ref act) = prev_active {
-        let act_email = s(&state["accounts"][act], "email");
-        if current_live_email.is_empty()
-            || act_email.is_empty()
-            || act_email.eq_ignore_ascii_case(&current_live_email)
-        {
-            Some(act.clone())
-        } else {
-            find_slot_by_email(&state, &current_live_email)
-        }
-    } else {
-        find_slot_by_email(&state, &current_live_email)
-    };
-
-    if save_back_owner.is_none() && home_has_any_live_creds(&home_dir) && !force {
-        let msg = if current_live_email.is_empty() {
-            "live ~/.gemini credentials exist but do not match any saved slot; import/save them first or pass --force".to_string()
-        } else {
-            format!(
-                "live ~/.gemini account ({current_live_email}) is not tracked in any saved slot; import/save it first or pass --force"
-            )
-        };
-        if json_out {
-            println!(
-                "{}",
-                json!({
-                    "ok": false,
-                    "error": "untracked_live_credentials",
-                    "message": msg,
-                    "liveEmail": current_live_email,
-                })
-            );
-        } else {
-            eprintln!("delegate agy account use: refused — {msg}");
-        }
-        return Ok(1);
-    }
+    let live_label = format_live_login_label(&state, &home_dir);
 
     let now = iso();
-    let mut saved_back_files = 0usize;
-    let mut saved_back_id: Option<String> = None;
-    if let Some(owner_id) = save_back_owner {
-        let owner_slot = slot_dir(&root, &owner_id);
-        let owner_email = s(&state["accounts"][&owner_id], "email").to_string();
-        saved_back_files = save_live_to_slot_checked(&home_dir, &owner_slot, &owner_email)?;
-        if let Some(obj) = state["accounts"][&owner_id].as_object_mut() {
-            obj.insert("lastSyncedAt".into(), json!(now));
-            if obj.get("email").and_then(Value::as_str).unwrap_or("").is_empty()
-                && !current_live_email.is_empty()
-            {
-                obj.insert("email".into(), json!(current_live_email));
-            }
-        }
-        saved_back_id = Some(owner_id);
-    }
-
-    let installed = install_slot_to_home(&target_slot, &home_dir)?;
-
     state["schemaVersion"] = json!(SCHEMA_VERSION);
     state["active"] = json!(target_id);
     state["mode"] = json!("fixed");
     if let Some(obj) = state["accounts"][target_id].as_object_mut() {
         obj.insert("lastUsedAt".into(), json!(now));
-        obj.insert("lastSyncedAt".into(), json!(now));
     }
     save_state(&root, &state)?;
     // Sync all per-pool pointers to `target_id` so re-entering `use auto` starts from here.
@@ -8201,24 +8693,15 @@ fn cmd_use(args: &[String]) -> Res<i32> {
                 "active": target_id,
                 "email": target_email,
                 "previousActive": prev_active,
-                "savedBackSlot": saved_back_id,
-                "savedBackFiles": saved_back_files,
-                "installedFiles": installed,
+                "liveLogin": live_label,
                 "lastUsedAt": now,
                 "runningAgyCount": running.len(),
                 "runningAgy": running_json,
             })
         );
     } else {
-        let saved_note = match saved_back_id {
-            Some(ref prev) if saved_back_files > 0 => {
-                format!(" (saved back {saved_back_files} live files to {prev})")
-            }
-            _ => String::new(),
-        };
-        println!(
-            "switched agy account to {target_id} ({target_email}, {installed} files installed){saved_note}."
-        );
+        println!("委派选号已切换为 {target_id}（固定，{target_email}）。");
+        println!("本机登录未改动：{live_label}；要改用 `delegate agy login {target_id}`");
         if !running.is_empty() {
             println!(
                 "note: {} running agy process(es) and existing sessions will continue on their original account; new runs will use {target_id}.",
@@ -8579,6 +9062,7 @@ fn cmd_import_agy_swap(args: &[String]) -> Res<i32> {
                         .unwrap_or("")
                         .to_string()
                 };
+                let next_gen = slot_login_gen(&state, &slot_id).saturating_add(1);
                 state["accounts"][&slot_id] = json!({
                     "id": slot_id,
                     "email": email,
@@ -8586,6 +9070,7 @@ fn cmd_import_agy_swap(args: &[String]) -> Res<i32> {
                     "addedAt": existing_added,
                     "lastUsedAt": last_used,
                     "lastSyncedAt": now,
+                    "loginGen": next_gen,
                     "source": "import-agy-swap",
                 });
                 if matches_live && state["active"].as_str().is_none_or(str::is_empty) {
@@ -9315,29 +9800,78 @@ fn cmd_pick(args: &[String]) -> Res<i32> {
 
 fn print_account_help() {
     println!(
-        "Usage: delegate agy account <subcommand> [options]\n\
-         \x20      delegate agy login [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH] [-- <agy-args>...]\n\
+        "Usage: delegate agy login [<id>] [--reauth] [--force] [--label TEXT] [--agy-bin PATH] [--json] [-- <agy-args>...]\n\
+         \x20      delegate agy account <subcommand> [options]\n\
          \x20      delegate agy quota-rate ack [<id>|--all] [--json]\n\n\
          Manage local Antigravity CLI (agy) accounts (~/.config/delegate/agy-accounts/).\n\
+         Local ~/.gemini login (`agy login`) and delegate account selection (`agy account use`) are completely separate.\n\
          Real quota uses `agy -p /usage </dev/null` only (no internal HTTP APIs).\n\n\
          Subcommands:\n\
-         \x20 list [--quota|--quota-if-stale] [--agy-bin PATH] [--json]\n\
-         \x20                                      List saved account slots, active marker, 5h/7d usage & quota\n\
-         \x20 status [--quota|--quota-if-stale] [--agy-bin PATH] [--json]\n\
-         \x20                                      Show active account, live email, quota, usage, running agy\n\
-         \x20 pick [--model ALIAS] [--json]        Read-only dry-run: show which account a new session would pick from cache\n\
-         \x20 add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH] [-- <agy-args>...]\n\
-         \x20                                      Run interactive agy login in a temp HOME and save slot (alias: `delegate agy login`)\n\
-         \x20 use <id|auto> [--force] [--json]     Switch to a fixed slot (updates ~/.gemini) or `auto` (auto-select per pool without touching ~/.gemini)\n\
-         \x20 note <id> [--weekly PCT] [--five-hour PCT] [--clear] [--json]\n\
+         \x20 login [<id>] [--reauth] [--force] [--label TEXT] [--agy-bin PATH] [--json]\n\
+         \x20                                      Switch local ~/.gemini login (without <id>, list slots & highlight local/delegate);\n\
+         \x20                                      runs isolated OAuth first if <id> is missing or --reauth is set; refuses while bare agy runs unless --force\n\
+         \x20 account list [--quota|--quota-if-stale] [--agy-bin PATH] [--json]\n\
+         \x20                                      List saved account slots, delegate selection, local login, 5h/7d usage & quota\n\
+         \x20 account status [--quota|--quota-if-stale] [--agy-bin PATH] [--json]\n\
+         \x20                                      Show delegate selection, local login, quota, usage, running agy\n\
+         \x20 account pick [--model ALIAS] [--json]\n\
+         \x20                                      Read-only dry-run: show which account a new session would pick from cache\n\
+         \x20 account add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH] [-- <agy-args>...]\n\
+         \x20                                      Run interactive agy login in a temp HOME and add to pool (touches neither ~/.gemini nor delegate selection)\n\
+         \x20 account use <id|auto> [--force] [--json]\n\
+         \x20                                      Change delegate selection only (accounts.json active/mode); never modifies ~/.gemini\n\
+         \x20 account note <id> [--weekly PCT] [--five-hour PCT] [--clear] [--json]\n\
          \x20                                      Record manual remaining-% snapshot (fallback when real quota absent)\n\
-         \x20 remove <id> [--force] [--json]       Delete a saved account slot (alias: rm)\n\
-         \x20 import-agy-swap [--dry-run] [--source DIR] [--overwrite] [--json]\n\
+         \x20 account remove <id> [--force] [--json]\n\
+         \x20                                      Delete a saved account slot (alias: rm)\n\
+         \x20 account import-agy-swap [--dry-run] [--source DIR] [--overwrite] [--json]\n\
          \x20                                      Import accounts from ~/.gemini/agy-swap without printing tokens\n\
-         \x20 restore-entry [--dry-run] [--mode wrapper|symlink] [--entry PATH] [--real-bin PATH] [--force] [--json]\n\
+         \x20 account restore-entry [--dry-run] [--mode wrapper|symlink] [--entry PATH] [--real-bin PATH] [--force] [--json]\n\
          \x20                                      Replace agy-swap wrapper with direct exec wrapper or symlink\n\
-         \x20 quota-rate ack [<id>|--all] [--json] Acknowledge current quota rate shift(s); re-shows if 24h rate changes >1.5x again"
+         \x20 quota-rate ack [<id>|--all] [--json]\n\
+         \x20                                      Acknowledge current quota rate shift(s); re-shows if 24h rate changes >1.5x again"
     );
+}
+
+fn find_subcommand<'a>(table: &'a [SubcommandEntry], name: &str) -> Option<&'a SubcommandEntry> {
+    table
+        .iter()
+        .find(|e| e.name == name || e.aliases.contains(&name))
+}
+
+fn cmd_login_dispatch(sub_args: &[String]) -> Res<i32> {
+    if sub_args
+        .first()
+        .is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
+    {
+        print_account_help();
+        return Ok(0);
+    }
+    cmd_login(sub_args)
+}
+
+fn cmd_account_dispatch(rest: &[String]) -> Res<i32> {
+    let Some(sub) = rest.first().map(String::as_str) else {
+        return cmd_list(&[]);
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        print_account_help();
+        return Ok(0);
+    }
+    let Some(entry) = find_subcommand(AGY_ACCOUNT_DISPATCH, sub) else {
+        return Err(format!(
+            "unknown `delegate agy account` subcommand {sub:?} (try --help)"
+        ));
+    };
+    let sub_args = &rest[1..];
+    if sub_args
+        .first()
+        .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        print_account_help();
+        return Ok(0);
+    }
+    (entry.handler)(sub_args)
 }
 
 pub fn command(args: &[String]) -> Res<i32> {
@@ -9349,55 +9883,14 @@ pub fn command(args: &[String]) -> Res<i32> {
         print_account_help();
         return Ok(0);
     }
-    if first == "login" {
-        let sub_args = &args[1..];
-        if sub_args
-            .first()
-            .is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
-        {
-            print_account_help();
-            return Ok(0);
-        }
-        return cmd_add(sub_args);
-    }
-    if first == "quota-rate" {
-        return crate::quota_rate::command(&args[1..]);
-    }
-    if !matches!(first, "account" | "accounts") {
+    let Some(entry) = find_subcommand(AGY_DISPATCH, first) else {
+        let expected: Vec<&str> = AGY_DISPATCH.iter().map(|e| e.name).collect();
         return Err(format!(
-            "unknown agy subcommand {first:?} (expected: account, login, quota-rate)"
+            "unknown agy subcommand {first:?} (expected: {})",
+            expected.join(", ")
         ));
-    }
-    let rest = &args[1..];
-    let Some(sub) = rest.first().map(String::as_str) else {
-        return cmd_list(&[]);
     };
-    if matches!(sub, "-h" | "--help" | "help") {
-        print_account_help();
-        return Ok(0);
-    }
-    let sub_args = &rest[1..];
-    if sub_args
-        .first()
-        .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
-    {
-        print_account_help();
-        return Ok(0);
-    }
-    match sub {
-        "list" | "ls" => cmd_list(sub_args),
-        "status" => cmd_status(sub_args),
-        "pick" => cmd_pick(sub_args),
-        "add" => cmd_add(sub_args),
-        "use" => cmd_use(sub_args),
-        "note" => cmd_note(sub_args),
-        "remove" | "rm" => cmd_remove(sub_args),
-        "import-agy-swap" => cmd_import_agy_swap(sub_args),
-        "restore-entry" => cmd_restore_entry(sub_args),
-        other => Err(format!(
-            "unknown `delegate agy account` subcommand {other:?} (try --help)"
-        )),
-    }
+    (entry.handler)(&args[1..])
 }
 
 #[cfg(test)]
@@ -9647,7 +10140,7 @@ BadRow\tWeekly Limit Remaining\tnot-a-pct\t2026-11-30T00:00:00Z
     }
 
     #[test]
-    fn cred_overlay_mirrors_to_live_when_still_active_and_rejects_corrupt_or_mismatched() {
+    fn cred_overlay_never_touches_live_home_and_rejects_corrupt_or_mismatched() {
         let base = TempHome::create().unwrap();
         let real_home = base.path.join("home");
         let real_cfg = real_home.join(".config");
@@ -9658,18 +10151,49 @@ BadRow\tWeekly Limit Remaining\tnot-a-pct\t2026-11-30T00:00:00Z
         ensure_dir_mode(&alpha_slot, 0o700).unwrap();
         let alpha_v1 = make_test_token_json("alpha@example.test", "ALPHA-V1", "2026-11-25T10:00:00Z");
         write_secret_0600(&alpha_slot.join("antigravity-cli-oauth-token"), &alpha_v1, true).unwrap();
-        install_slot_to_home(&alpha_slot, &real_home).unwrap();
+        // Put a NEWER token in real_home to prove prepare_active_for NEVER reverse-syncs from real_home!
+        let live_newer =
+            make_test_token_json("alpha@example.test", "LIVE-NEWER-V9", "2026-11-25T19:00:00Z");
+        write_secret_0600(
+            &real_home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+            &live_newer,
+            false,
+        )
+        .unwrap();
         save_state(
             &root,
             &json!({
                 "schemaVersion": SCHEMA_VERSION,
                 "active": "alpha",
                 "accounts": {
-                    "alpha": {"id": "alpha", "email": "alpha@example.test"}
+                    "alpha": {"id": "alpha", "email": "alpha@example.test", "loginGen": 1}
                 }
             }),
         )
         .unwrap();
+
+        // 0. Starting an overlay must NOT pull fresher credentials from real HOME into the slot.
+        let (_, mut ov_check) =
+            AgyCredOverlay::prepare_active_for(&root, &real_home, &real_cfg).unwrap();
+        let slot_before: Value = serde_json::from_slice(
+            &fs::read(alpha_slot.join("antigravity-cli-oauth-token")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(slot_before["token"]["access_token"], "ALPHA-V1");
+        let ov_seeded: Value = serde_json::from_slice(
+            &fs::read(
+                ov_check
+                    .as_ref()
+                    .unwrap()
+                    .overlay_home()
+                    .join(".gemini/antigravity-cli/antigravity-oauth-token"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ov_seeded["token"]["access_token"], "ALPHA-V1");
+        assert_eq!(ov_check.as_mut().unwrap().finish(), 0);
+        drop(ov_check);
 
         // 1. Corrupt/truncated JSON or mismatched email must NOT overwrite the slot.
         let (_, mut ov_bad) = AgyCredOverlay::prepare_active_for(&root, &real_home, &real_cfg).unwrap();
@@ -9690,7 +10214,7 @@ BadRow\tWeekly Limit Remaining\tnot-a-pct\t2026-11-30T00:00:00Z
         assert_eq!(mm.finish(), 0);
         drop(ov_mismatch);
 
-        // 2. Valid refresh while still active updates both slot and live ~/.gemini.
+        // 2. Valid refresh while still active updates ONLY the slot and NEVER touches real ~/.gemini!
         let (_, mut ov_ok) = AgyCredOverlay::prepare_active_for(&root, &real_home, &real_cfg).unwrap();
         let ok = ov_ok.as_mut().unwrap();
         let ok_tok = ok.overlay_home().join(".gemini/antigravity-cli/antigravity-oauth-token");
@@ -9711,7 +10235,10 @@ BadRow\tWeekly Limit Remaining\tnot-a-pct\t2026-11-30T00:00:00Z
         )
         .unwrap();
         assert_eq!(slot_doc["token"]["access_token"], "ALPHA-V3");
-        assert_eq!(live_doc["token"]["access_token"], "ALPHA-V3");
+        assert_eq!(
+            live_doc["token"]["access_token"], "LIVE-NEWER-V9",
+            "delegate overlay finish must NEVER overwrite real HOME credentials"
+        );
     }
 
     #[test]
@@ -11940,6 +12467,9 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
         let snap = json!({
             "mode": "auto",
             "active": "nova",
+            "liveSlot": "nova",
+            "liveEmail": "nova@example.test",
+            "liveEmailMasked": "no***@example.test",
             "autoSwitch": {
                 "poolSummary": {
                     "gemini": {"selected": "orbit"},
@@ -11956,10 +12486,24 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             format_delegation_selection_line(&snap),
             "委派选号：auto · Gemini → orbit · Claude/GPT → orbit（在跑 3 个：orbit ×2，alpha ×1）"
         );
+        assert_eq!(format_live_login_line(&snap), "本机登录：nova");
+
+        let snap_fixed = json!({
+            "mode": "fixed",
+            "active": "orbit",
+            "liveSlot": null,
+            "liveEmail": "jzhou@example.test",
+            "liveEmailMasked": "jz***@example.test",
+            "runningAgy": []
+        });
         assert_eq!(
-            format_live_slot_line(&snap),
-            "本机实盘：nova（只给手动运行的 agy 用，auto 不改它）"
+            format_delegation_selection_line(&snap_fixed),
+            "委派选号：orbit（固定） · 在跑 0 个"
         );
+        assert_eq!(format_live_login_line(&snap_fixed), "本机登录：jz***@example.test");
+
+        let snap_none = json!({"mode": "fixed", "active": null, "liveSlot": null, "liveEmail": ""});
+        assert_eq!(format_live_login_line(&snap_none), "本机登录：无");
     }
 
     #[test]
@@ -12402,5 +12946,225 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
         )
         .unwrap();
         assert_eq!(line, "原账号 acct-a 不含 gemini-4-neon-high，已换到 acct-b 开新会话");
+    }
+
+    #[test]
+    fn cred_overlay_fails_closed_without_slot_or_core_token() {
+        let base = TempHome::create().unwrap();
+        let real_home = base.path.join("home");
+        let real_cfg = real_home.join(".config");
+        let root = real_cfg.join("delegate/agy-accounts");
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. No active slot configured -> fail closed with actionable hint.
+        save_state(
+            &root,
+            &json!({"schemaVersion": SCHEMA_VERSION, "active": null, "accounts": {}}),
+        )
+        .unwrap();
+        let err1 = match AgyCredOverlay::prepare_active_for(&root, &real_home, &real_cfg) {
+            Ok(_) => panic!("expected fail-closed error when no active slot"),
+            Err(e) => e,
+        };
+        assert!(
+            err1.contains("delegate agy account add"),
+            "expected actionable add hint, got: {err1}"
+        );
+
+        // 2. Active slot exists in accounts.json but lacks core token file -> fail closed.
+        ensure_dir_mode(&slot_dir(&root, "empty-slot"), 0o700).unwrap();
+        save_state(
+            &root,
+            &json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "active": "empty-slot",
+                "accounts": {"empty-slot": {"id": "empty-slot", "email": "empty@example.test"}}
+            }),
+        )
+        .unwrap();
+        let err2 = match AgyCredOverlay::prepare_active_for(&root, &real_home, &real_cfg) {
+            Ok(_) => panic!("expected fail-closed error when core token missing"),
+            Err(e) => e,
+        };
+        assert!(
+            err2.contains("delegate agy account add"),
+            "expected actionable add hint, got: {err2}"
+        );
+    }
+
+    #[test]
+    fn slot_writeback_respects_login_gen_refresh_token_merge_and_strict_expiry() {
+        let base = TempHome::create().unwrap();
+        let real_home = base.path.join("home");
+        let real_cfg = real_home.join(".config");
+        let root = real_cfg.join("delegate/agy-accounts");
+        fs::create_dir_all(real_home.join(".gemini/antigravity-cli")).unwrap();
+
+        let alpha_slot = slot_dir(&root, "alpha");
+        ensure_dir_mode(&alpha_slot, 0o700).unwrap();
+        let v1 = make_test_token_json("alpha@example.test", "ALPHA-V1", "2026-11-25T10:00:00Z");
+        write_secret_0600(&alpha_slot.join("antigravity-cli-oauth-token"), &v1, true).unwrap();
+        save_state(
+            &root,
+            &json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "active": "alpha",
+                "accounts": {
+                    "alpha": {"id": "alpha", "email": "alpha@example.test", "loginGen": 1}
+                }
+            }),
+        )
+        .unwrap();
+
+        // 1. Same expiry (new_exp == old_exp) must NOT overwrite even when access_token differs.
+        let (_, mut ov_same_exp) =
+            AgyCredOverlay::prepare_active_for(&root, &real_home, &real_cfg).unwrap();
+        let same_tok = ov_same_exp
+            .as_ref()
+            .unwrap()
+            .overlay_home()
+            .join(".gemini/antigravity-cli/antigravity-oauth-token");
+        fs::write(
+            &same_tok,
+            make_test_token_json("alpha@example.test", "ALPHA-SAME-EXP", "2026-11-25T10:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(ov_same_exp.as_mut().unwrap().finish(), 0);
+        drop(ov_same_exp);
+        let after_same: Value = serde_json::from_slice(
+            &fs::read(alpha_slot.join("antigravity-cli-oauth-token")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_same["token"]["access_token"], "ALPHA-V1");
+
+        // 2. Refresh missing refresh_token preserves existing slot's refresh_token when merging!
+        let (_, mut ov_merge) =
+            AgyCredOverlay::prepare_active_for(&root, &real_home, &real_cfg).unwrap();
+        let merge_tok = ov_merge
+            .as_ref()
+            .unwrap()
+            .overlay_home()
+            .join(".gemini/antigravity-cli/antigravity-oauth-token");
+        fs::write(
+            &merge_tok,
+            serde_json::to_vec_pretty(&json!({
+                "auth_method": "consumer",
+                "id_token_email": "alpha@example.test",
+                "token": {
+                    "access_token": "ALPHA-V2-MERGED",
+                    "refresh_token": "",
+                    "expiry": "2026-11-25T11:00:00Z",
+                    "token_type": "Bearer"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ov_merge.as_mut().unwrap().finish(), 1);
+        drop(ov_merge);
+        let after_merge: Value = serde_json::from_slice(
+            &fs::read(alpha_slot.join("antigravity-cli-oauth-token")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_merge["token"]["access_token"], "ALPHA-V2-MERGED");
+        assert_eq!(
+            after_merge["token"]["refresh_token"], "REF-ALPHA-V1",
+            "existing slot refresh_token must be preserved when refresh omits it"
+        );
+
+        // 3. Missing refresh_token into a brand-new slot file (no existing refresh_token) is rejected.
+        let cli_cf = CRED_FILES
+            .iter()
+            .find(|c| c.slot_name == "antigravity-cli-oauth-token")
+            .unwrap();
+        let missing_ref_bytes = serde_json::to_vec_pretty(&json!({
+            "auth_method": "consumer",
+            "id_token_email": "alpha@example.test",
+            "token": {
+                "access_token": "ONLY-ACCESS",
+                "expiry": "2026-11-25T12:00:00Z",
+                "token_type": "Bearer"
+            }
+        }))
+        .unwrap();
+        assert!(
+            prepare_slot_file_writeback(
+                cli_cf,
+                &alpha_slot.join("nonexistent-core-file"),
+                &missing_ref_bytes,
+                "alpha@example.test"
+            )
+            .is_none()
+        );
+
+        // 4. Login generation change while overlay is running aborts writeback completely!
+        let (_, mut ov_stale_gen) =
+            AgyCredOverlay::prepare_active_for(&root, &real_home, &real_cfg).unwrap();
+        // Simulate reauth / login bumping loginGen to 2 and writing fresh token to slot.
+        let v_reauth =
+            make_test_token_json("alpha@example.test", "ALPHA-REAUTH", "2026-11-25T12:00:00Z");
+        write_secret_0600(&alpha_slot.join("antigravity-cli-oauth-token"), &v_reauth, true)
+            .unwrap();
+        save_state(
+            &root,
+            &json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "active": "alpha",
+                "accounts": {
+                    "alpha": {"id": "alpha", "email": "alpha@example.test", "loginGen": 2}
+                }
+            }),
+        )
+        .unwrap();
+        // Stale overlay writes an even newer expiry token, but its login_gen is 1 != 2 -> MUST abort!
+        let stale_tok = ov_stale_gen
+            .as_ref()
+            .unwrap()
+            .overlay_home()
+            .join(".gemini/antigravity-cli/antigravity-oauth-token");
+        fs::write(
+            &stale_tok,
+            make_test_token_json("alpha@example.test", "ALPHA-STALE-OLD-GEN", "2026-11-25T23:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(ov_stale_gen.as_mut().unwrap().finish(), 0);
+        drop(ov_stale_gen);
+        let after_gen: Value = serde_json::from_slice(
+            &fs::read(alpha_slot.join("antigravity-cli-oauth-token")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            after_gen["token"]["access_token"], "ALPHA-REAUTH",
+            "stale session must NOT overwrite re-authenticated slot token"
+        );
+    }
+
+    #[test]
+    fn mask_email_and_bare_agy_error_format_match_spec() {
+        assert_eq!(mask_email("alice@example.test"), "al***@example.test");
+        assert_eq!(mask_email("a@example.test"), "a***@example.test");
+        assert_eq!(mask_email(""), "");
+
+        let p1 = RunningAgy {
+            pid: 12345,
+            delegate_run: None,
+            run_name: None,
+            role: None,
+            round: None,
+            account: None,
+            is_overlay: false,
+            started_epoch: None,
+            cmdline: "agy".into(),
+        };
+        assert_eq!(
+            format_bare_agy_running_error(std::slice::from_ref(&p1)),
+            "本机 agy 正在运行：pid 12345（??:?? 启动）。它刷新令牌时会把登录写回原账号，请先退出它；确需继续用 --force。"
+        );
+        let mut p2 = p1.clone();
+        p2.pid = 67890;
+        assert_eq!(
+            format_bare_agy_running_error(&[p1, p2]),
+            "本机 agy 正在运行：pid 12345（??:?? 启动）、pid 67890（??:?? 启动）。它刷新令牌时会把登录写回原账号，请先退出它；确需继续用 --force。"
+        );
     }
 }

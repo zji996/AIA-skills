@@ -91,6 +91,7 @@ class DelegateQuotaAndInFailClosedTests(unittest.TestCase):
             "    oc = home / '.gemini/oauth_creds.json'\n"
             "    doc = json.loads(oc.read_text())\n"
             "    doc['access_token'] = 'AT-BETA-REFRESHED'\n"
+            "    doc['expiry_date'] = int(doc.get('expiry_date') or 0) + 3600000\n"
             "    oc.write_text(json.dumps(doc))\n"
             "    print('Gemini Models\\tWeekly Limit Remaining\\t98%\\t2026-12-01T00:00:00Z')\n"
             "else:\n"
@@ -432,11 +433,12 @@ class DelegateQuotaAndInFailClosedTests(unittest.TestCase):
         )
         live_cli_tok.chmod(0o600)
 
-        # Drift must be detected immediately even though google_accounts.json still says alpha!
+        # Local login (beta) differing from delegation active slot (alpha) is normal, not drift.
         st_pre = json.loads(self.cli("agy", "account", "status", "--json").stdout)
         self.assertEqual(st_pre["active"], "alpha")
+        self.assertEqual(st_pre["liveSlot"], "beta")
         self.assertEqual(st_pre["liveEmail"], "beta@example.test")
-        self.assertTrue(st_pre["liveDrifted"])
+        self.assertFalse(st_pre["liveDrifted"])
 
         # Mock `agy -p /usage` reads `antigravity-cli/antigravity-oauth-token` (just like real agy)
         # and writes an isolated auth log line under HOME.

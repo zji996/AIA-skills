@@ -721,6 +721,7 @@ class DelegateScoutFirstTests(unittest.TestCase):
 
         cfg_dir = fake_home / ".config" / "delegate"
         cfg_dir.mkdir(parents=True, exist_ok=True)
+        fixtures.seed_test_agy_slot(fake_home / ".config")
         (cfg_dir / "config.json").write_text(
             json.dumps({
                 "models": {

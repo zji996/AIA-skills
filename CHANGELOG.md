@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：彻底分离委派选号与本机 `~/.gemini` agy 登录——委派运行不再从真实 `~/.gemini` 反向同步或在退出时镜像回写，无槽位或缺核心令牌时失败关闭并提示 `delegate agy account add`；`delegate agy account use <id|auto>` 改为只改委派选号、不碰本机 `~/.gemini`；`delegate agy login [<id>] [--reauth] [--force]` 改为只改本机 `~/.gemini` 登录（无参列号池与掩码邮箱并标出本机登录/委派选中；有号池则先按邮箱存回原主再装入，无号或 `--reauth` 先隔离 OAuth 再装入；检测到非 overlay 裸 agy 运行默认拒绝，需先退出或 `--force`）；`account status`/`list` 分行显示「委派选号」与「本机登录」且不一致不当告警；槽位回写增 `loginGen` 登录代次防覆盖、核心令牌须含非空 `access_token`/`refresh_token`（缺 `refresh_token` 合并原值）且严格 `new_exp > old_exp`；新增 `delegate completion bash`（在 `~/.bashrc` 加 `eval "$(delegate completion bash)"` 开启子命令与账号 id Tab 补全）。
+
 - `delegate`：修复 agy 续作粘号遇到原账号不含所选模型时秒退死循环——在 `agy-quota.json` 保留各账号模型目录缓存（`availableModels`/`unsupportedModels`，跨额度刷新保留），`reply` 启动前若已知粘号账号缺所选模型则自动转 `--fresh` 落到当前选号（固定号或 `auto`）并在同一工作区保留改动；无缓存时启动期捕获 agy「模型不认识」错误后写缓存并按同工作区 `--fresh` 换号重试一次（不无限重试，不影响模型可用时的粘号与其他失败类型），并在 `delegate status` 状态行与 `delegate show` 显示 `原账号 <id> 不含 <model>，已换到 <id> 开新会话`。
 
 - `delegate`：适配 agy 1.5.20 的模型目录——同一模型按档位分别列出（`gemini-4-neon-high`），裸名加 `--effort` 会被拒（`--effort is not supported for model`）；派发与探测改为把 thinking 档位并进模型名，已带档位的模型名原样传，不再单独传 `--effort`。

@@ -29,7 +29,7 @@ class DelegateReviewModelTests(unittest.TestCase):
         ):
             self.env.pop(k, None)
 
-    def write_quota_cache(self, five_hour: float, weekly: float, account_id: str = "acct1") -> None:
+    def write_quota_cache(self, five_hour: float, weekly: float, account_id: str = "test-slot") -> None:
         import time
 
         now = int(time.time())

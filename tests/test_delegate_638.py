@@ -6,6 +6,7 @@ credential files; real user HOME and real ~/.local/bin/agy are never touched.
 """
 import base64
 import concurrent.futures
+import datetime
 import fcntl
 import json
 import os
@@ -40,7 +41,14 @@ def _b64_vault_entry(email: str, access: str, refresh: str, expiry: str = "2026-
     return "go-keyring-base64:" + base64.b64encode(raw).decode("ascii")
 
 
-def _write_live_creds(home: Path, email: str, access: str, refresh: str, scope: str | None = None) -> None:
+def _write_live_creds(
+    home: Path,
+    email: str,
+    access: str,
+    refresh: str,
+    scope: str | None = None,
+    expiry: str = "2026-11-24T05:00:00Z",
+) -> None:
     gemini = home / ".gemini"
     cli_dir = gemini / "antigravity-cli"
     ag_dir = gemini / "antigravity"
@@ -54,17 +62,18 @@ def _write_live_creds(home: Path, email: str, access: str, refresh: str, scope: 
             "token": {
                 "access_token": access,
                 "expires_in": 3599,
-                "expiry": "2026-11-24T05:00:00Z",
+                "expiry": expiry,
                 "refresh_token": refresh,
                 "token_type": "Bearer",
             },
         },
         indent=2,
     )
+    expiry_ms = int(datetime.datetime.fromisoformat(expiry.replace("Z", "+00:00")).timestamp() * 1000)
     oauth_doc = json.dumps(
         {
             "access_token": access,
-            "expiry_date": 0,
+            "expiry_date": expiry_ms,
             "id_token": "",
             "refresh_token": refresh,
             "scope": "openid email",
@@ -285,11 +294,42 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
         live_oauth = json.loads((self.home / ".gemini/oauth_creds.json").read_text())
         self.assertEqual(live_oauth["access_token"], secrets[0])
 
-    def test_use_saves_back_refreshed_tokens_and_clears_stale_scope(self):
+    def test_use_only_changes_delegation_selection_and_leaves_live_home_untouched(self):
         self.seed_agy_swap()
         self.assertEqual(self.run_cli("agy", "account", "import-agy-swap").returncode, 0)
 
-        # Simulate agy refreshing alpha's tokens while active
+        live_oauth_before = (self.home / ".gemini/oauth_creds.json").read_text(encoding="utf-8")
+        live_acct_before = (self.home / ".gemini/google_accounts.json").read_text(encoding="utf-8")
+
+        # `account use beta` changes accounts.json active/mode ONLY; real ~/.gemini stays on alpha.
+        sw_human = self.run_cli("agy", "account", "use", "beta")
+        self.assertEqual(sw_human.returncode, 0, sw_human.stderr)
+        self.assertIn("本机登录未改动：alpha；要改用 `delegate agy login beta`", sw_human.stdout)
+
+        state = json.loads((self.home / ".config/delegate/agy-accounts/accounts.json").read_text())
+        self.assertEqual(state["active"], "beta")
+        self.assertEqual(state["mode"], "fixed")
+        self.assertEqual((self.home / ".gemini/oauth_creds.json").read_text(encoding="utf-8"), live_oauth_before)
+        self.assertEqual((self.home / ".gemini/google_accounts.json").read_text(encoding="utf-8"), live_acct_before)
+
+        # `status` and `list` show both lines with no drift warning.
+        st = self.run_cli("agy", "account", "status")
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("委派选号：beta（固定）", st.stdout)
+        self.assertIn("本机登录：alpha", st.stdout)
+        self.assertNotIn("warning: live credentials differ", st.stdout)
+
+        # `account use auto` also leaves real ~/.gemini untouched.
+        sw_auto = self.run_cli("agy", "account", "use", "auto")
+        self.assertEqual(sw_auto.returncode, 0, sw_auto.stderr)
+        self.assertIn("本机登录未改动：alpha；要改用 `delegate agy login <id>`", sw_auto.stdout)
+        self.assertEqual((self.home / ".gemini/oauth_creds.json").read_text(encoding="utf-8"), live_oauth_before)
+
+    def test_login_switches_live_home_saves_back_original_owner_and_clears_stale_scope(self):
+        self.seed_agy_swap()
+        self.assertEqual(self.run_cli("agy", "account", "import-agy-swap").returncode, 0)
+
+        # Simulate agy refreshing alpha's tokens in live ~/.gemini with a strictly newer expiry
         refreshed_alpha_acc = "SECRET-ACCESS-ALPHA-REFRESHED-V2"
         refreshed_alpha_ref = "SECRET-REFRESH-ALPHA-REFRESHED-V2"
         _write_live_creds(
@@ -298,16 +338,27 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             refreshed_alpha_acc,
             refreshed_alpha_ref,
             scope="scope-alpha-refreshed",
+            expiry="2026-11-25T05:00:00Z",
         )
+        gen_before = json.loads(
+            (self.home / ".config/delegate/agy-accounts/accounts.json").read_text()
+        )["accounts"]["alpha"].get("loginGen", 0)
 
-        # Switch alpha -> beta
-        sw1 = self.run_cli("agy", "account", "use", "beta", "--json")
+        # `agy login beta` switches local ~/.gemini -> beta, saves alpha back to alpha's slot,
+        # increments alpha's loginGen, and leaves delegate selection (`active`) on alpha!
+        sw1 = self.run_cli("agy", "login", "beta", "--json")
         self.assertEqual(sw1.returncode, 0, sw1.stderr)
         self.assert_no_secrets(sw1.stdout + sw1.stderr, [refreshed_alpha_acc, refreshed_alpha_ref])
         d1 = json.loads(sw1.stdout)
         self.assertTrue(d1["ok"])
-        self.assertEqual(d1["active"], "beta")
+        self.assertEqual(d1["id"], "beta")
         self.assertEqual(d1["savedBackSlot"], "alpha")
+        self.assertEqual(d1["delegateActive"], "alpha")
+
+        # Delegation selection in accounts.json stayed on alpha; alpha's loginGen bumped!
+        st_after = json.loads((self.home / ".config/delegate/agy-accounts/accounts.json").read_text())
+        self.assertEqual(st_after["active"], "alpha")
+        self.assertEqual(st_after["accounts"]["alpha"]["loginGen"], gen_before + 1)
 
         # Live HOME now has beta's creds (0600) and NO leftover alpha scope file
         self.assertEqual(
@@ -339,10 +390,16 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             refreshed_alpha_ref,
         )
 
-        # Simulate agy refreshing beta's tokens, then switch back beta -> alpha
+        # Simulate agy refreshing beta's tokens, then `agy login alpha`
         refreshed_beta_acc = "SECRET-ACCESS-BETA-REFRESHED-V2"
-        _write_live_creds(self.home, "beta@example.test", refreshed_beta_acc, "SECRET-REFRESH-BETA-V2")
-        sw2 = self.run_cli("agy", "account", "use", "alpha", "--json")
+        _write_live_creds(
+            self.home,
+            "beta@example.test",
+            refreshed_beta_acc,
+            "SECRET-REFRESH-BETA-V2",
+            expiry="2026-11-26T05:00:00Z",
+        )
+        sw2 = self.run_cli("agy", "login", "alpha", "--json")
         self.assertEqual(sw2.returncode, 0, sw2.stderr)
 
         # Alpha's refreshed tokens + scope are restored live, and beta's refreshed token saved back!
@@ -412,7 +469,8 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
 
             sw_human = self.run_cli("agy", "account", "use", "alpha")
             self.assertEqual(sw_human.returncode, 0, sw_human.stderr)
-            self.assertIn("switched agy account to alpha", sw_human.stdout)
+            self.assertIn("委派选号已切换为 alpha", sw_human.stdout)
+            self.assertIn("本机登录未改动：alpha；要改用 `delegate agy login alpha`", sw_human.stdout)
             self.assertIn("original account", sw_human.stdout)
             self.assertIn(str(same_proc.pid), sw_human.stdout)
             self.assertIn("20261124-030000-testrun", sw_human.stdout)
@@ -426,10 +484,10 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             pids = [p["pid"] for p in sj["runningAgy"]]
             self.assertIn(same_proc.pid, pids)
 
-            # Live credentials switched to beta immediately for subsequent runs
+            # Live credentials stay untouched (still alpha) because `use` never writes ~/.gemini
             self.assertEqual(
                 json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
-                "beta@example.test",
+                "alpha@example.test",
             )
         finally:
             for p in (same_proc, other_proc):
@@ -592,10 +650,10 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             self.assertEqual(sw_doc["active"], "beta")
             self.assertGreaterEqual(sw_doc["runningAgyCount"], 1)
 
-            # Live ~/.gemini is now beta
+            # Live ~/.gemini is STILL alpha (untouched by `account use beta`)
             self.assertEqual(
                 json.loads((self.home / ".gemini/antigravity-cli/antigravity-oauth-token").read_text())["id_token_email"],
-                "beta@example.test",
+                "alpha@example.test",
             )
 
             # 4. Release run 1 so it refreshes alpha's token inside its overlay and exits
@@ -620,12 +678,12 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
         )
         self.assertEqual(w1.returncode, 0, w1.stderr)
 
-        # 5. Run 1 exited: live ~/.gemini must STILL be beta (never clobbered by alpha!)
+        # 5. Run 1 exited: live ~/.gemini must STILL hold its original alpha V1 token (never written by overlay!)
         live_cli_tok = json.loads(
             (self.home / ".gemini/antigravity-cli/antigravity-oauth-token").read_text(encoding="utf-8")
         )
-        self.assertEqual(live_cli_tok["id_token_email"], "beta@example.test")
-        self.assertEqual(live_cli_tok["token"]["access_token"], "SECRET-ACCESS-BETA-222")
+        self.assertEqual(live_cli_tok["id_token_email"], "alpha@example.test")
+        self.assertEqual(live_cli_tok["token"]["access_token"], "SECRET-ACCESS-ALPHA-111")
 
         # Alpha's slot received the refreshed token written by run 1 (mode 0600)!
         alpha_slot_tok_path = self.home / ".config/delegate/agy-accounts/alpha/antigravity-cli-oauth-token"
@@ -735,30 +793,31 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
 
         state = json.loads((self.home / ".config/delegate/agy-accounts/accounts.json").read_text())
-        active_id = state["active"]
-        expected_email = state["accounts"][active_id]["email"]
+        self.assertIn(state["active"], ("alpha", "beta"))
+        # Live ~/.gemini remained untouched on alpha throughout concurrent `use` calls.
         live_email = json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"]
-        live_tok_email = json.loads(
-            (self.home / ".gemini/jetski-standalone-oauth-token").read_text()
-        )["id_token_email"]
-        self.assertEqual(live_email, expected_email)
-        self.assertEqual(live_tok_email, expected_email)
+        self.assertEqual(live_email, "alpha@example.test")
 
-    def test_use_fail_closed_on_untracked_live_and_remove_active_guard(self):
+    def test_login_fail_closed_on_untracked_live_and_remove_active_guard(self):
         self.seed_agy_swap()
         self.assertEqual(self.run_cli("agy", "account", "import-agy-swap").returncode, 0)
 
-        # Replace live HOME with an untracked third account -> refuse without --force
+        # Replace live HOME with an untracked third account -> `login` refuses without --force
         _write_live_creds(self.home, "stranger@example.test", "STRANGER-ACC", "STRANGER-REF")
-        refused = self.run_cli("agy", "account", "use", "beta", "--json")
+        refused = self.run_cli("agy", "login", "beta", "--json")
         self.assertEqual(refused.returncode, 1)
         self.assertEqual(json.loads(refused.stdout)["error"], "untracked_live_credentials")
 
-        forced = self.run_cli("agy", "account", "use", "beta", "--force", "--json")
+        forced = self.run_cli("agy", "login", "beta", "--force", "--json")
         self.assertEqual(forced.returncode, 0, forced.stderr)
-        self.assertEqual(json.loads(forced.stdout)["active"], "beta")
+        self.assertEqual(json.loads(forced.stdout)["id"], "beta")
+        self.assertEqual(
+            json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
+            "beta@example.test",
+        )
 
-        # Removing active account refuses without --force
+        # `use beta` succeeds without touching ~/.gemini, then removing active account refuses without --force
+        self.assertEqual(self.run_cli("agy", "account", "use", "beta").returncode, 0)
         rm_bad = self.run_cli("agy", "account", "remove", "beta")
         self.assertEqual(rm_bad.returncode, 2)
         self.assertIn("active", rm_bad.stderr)
@@ -816,7 +875,7 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
         self.assertEqual(entry.resolve(), real_bin.resolve())
         self.assertEqual(backup.read_text(), orig_wrapper)
 
-    def test_agy_login_alias_prompts_once_and_saves_two_file_minimal_creds(self):
+    def test_agy_login_new_slot_runs_oauth_saves_and_installs_without_changing_delegate_active(self):
         fake_agy = self.home / "fake-agy-login.sh"
         fake_agy.write_text(
             "#!/bin/sh\n"
@@ -851,20 +910,240 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             f"expected login hint exactly once in stderr, got:\n{res.stderr}",
         )
         self.assertIn("danny", res.stdout)
-        self.assertIn("danny@example.test", res.stdout)
-        self.assertIn("2 files", res.stdout)
+        self.assertIn("da***@example.test", res.stdout)
+        self.assertIn("2 份凭据", res.stdout)
         self.assertIn("其他机器跑 lan-agent-sync", res.stdout)
         # Tokens must never leak to stdout or stderr
         self.assertNotIn("DANNY-ACC-SECRET", res.stdout + res.stderr)
         self.assertNotIn("DANNY-REF-SECRET", res.stdout + res.stderr)
 
+        # Saved in pool slot AND installed into local ~/.gemini, while accounts.json active stays null
         slot = self.home / ".config/delegate/agy-accounts/danny"
         self.assertTrue((slot / "antigravity-cli-oauth-token").is_file())
         self.assertTrue((slot / "credential-user-scope").is_file())
         self.assertFalse((slot / "oauth_creds.json").exists())
         self.assertEqual(stat.S_IMODE((slot / "antigravity-cli-oauth-token").stat().st_mode), 0o600)
+        live_tok = self.home / ".gemini/antigravity-cli/antigravity-oauth-token"
+        self.assertTrue(live_tok.is_file())
+        self.assertEqual(json.loads(live_tok.read_text())["id_token_email"], "danny@example.test")
         state = json.loads((self.home / ".config/delegate/agy-accounts/accounts.json").read_text())
         self.assertEqual(state["accounts"]["danny"]["email"], "danny@example.test")
+        self.assertEqual(state["accounts"]["danny"]["loginGen"], 1)
+        self.assertIsNone(state["active"])
+
+    def test_login_blocks_bare_agy_allows_overlay_and_force_overrides(self):
+        self.seed_agy_swap()
+        self.assertEqual(self.run_cli("agy", "account", "import-agy-swap").returncode, 0)
+
+        fake_bin_dir = Path(self._tmp.name) / "bin-bare"
+        fake_bin_dir.mkdir()
+        fake_agy = fake_bin_dir / "agy"
+        fake_agy.write_text('#!/bin/sh\n[ -n "${READY_FILE:-}" ] && : > "$READY_FILE"\nsleep 30\n', encoding="utf-8")
+        fake_agy.chmod(0o755)
+
+        overlay_home = Path(self._tmp.name) / "overlay-home"
+        overlay_home.mkdir()
+        overlay_ready = Path(self._tmp.name) / "overlay.ready"
+        bare_ready = Path(self._tmp.name) / "bare.ready"
+
+        overlay_proc = subprocess.Popen(
+            [str(fake_agy), "--model", "gemini-4-neon"],
+            env={
+                **self.env,
+                "HOME": str(overlay_home),
+                "DELEGATE_AGY_REAL_HOME": str(self.home),
+                "DELEGATE_AGY_ACCOUNT": "alpha",
+                "READY_FILE": str(overlay_ready),
+            },
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        bare_proc = None
+        try:
+            fixtures.wait_until(overlay_ready.is_file, "overlay fake agy started")
+            # Overlay-only agy does NOT block `delegate agy login`!
+            ok_with_overlay = self.run_cli("agy", "login", "beta")
+            self.assertEqual(ok_with_overlay.returncode, 0, ok_with_overlay.stderr)
+            self.assertEqual(
+                json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
+                "beta@example.test",
+            )
+
+            # Now start a bare agy process using real HOME directly (no DELEGATE_AGY_REAL_HOME)
+            bare_proc = subprocess.Popen(
+                [str(fake_agy)],
+                env={**self.env, "HOME": str(self.home), "READY_FILE": str(bare_ready)},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            fixtures.wait_until(bare_ready.is_file, "bare fake agy started")
+
+            blocked = self.run_cli("agy", "login", "alpha")
+            self.assertEqual(blocked.returncode, 1)
+            self.assertRegex(
+                blocked.stderr.strip(),
+                rf"^本机 agy 正在运行：pid {bare_proc.pid}（\d\d:\d\d 启动）。它刷新令牌时会把登录写回原账号，请先退出它；确需继续用 --force。$",
+            )
+            # Local ~/.gemini unchanged when blocked
+            self.assertEqual(
+                json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
+                "beta@example.test",
+            )
+
+            # --force overrides the bare agy guard
+            forced = self.run_cli("agy", "login", "alpha", "--force")
+            self.assertEqual(forced.returncode, 0, forced.stderr)
+            self.assertEqual(
+                json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
+                "alpha@example.test",
+            )
+        finally:
+            for p in (bare_proc, overlay_proc):
+                if p is not None and p.poll() is None:
+                    try:
+                        os.killpg(p.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(p.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        p.wait(timeout=5)
+
+    def test_login_no_args_lists_masked_and_reauth_refreshes_and_completion_works(self):
+        self.seed_agy_swap()
+        self.assertEqual(self.run_cli("agy", "account", "import-agy-swap").returncode, 0)
+        # Set delegate active to beta while local ~/.gemini stays on alpha
+        self.assertEqual(self.run_cli("agy", "account", "use", "beta").returncode, 0)
+
+        listing = self.run_cli("agy", "login")
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn("al***@example.test", listing.stdout)
+        self.assertIn("be***@example.test", listing.stdout)
+        self.assertNotIn("alpha@example.test", listing.stdout)
+        self.assertIn("本机当前登录", listing.stdout)
+        self.assertIn("委派选中", listing.stdout)
+        self.assertIn("用法：delegate agy login <id>", listing.stdout)
+
+        # --reauth re-runs OAuth for existing slot alpha and bumps loginGen
+        reauth_agy = self.home / "fake-agy-reauth.sh"
+        reauth_agy.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "mkdir -p \"$HOME/.gemini/antigravity-cli\"\n"
+            "cat > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" <<'EOF'\n"
+            "{\n"
+            "  \"auth_method\": \"consumer\",\n"
+            "  \"id_token_email\": \"alpha@example.test\",\n"
+            "  \"token\": {\n"
+            "    \"access_token\": \"ALPHA-REAUTH-TOK\",\n"
+            "    \"refresh_token\": \"ALPHA-REAUTH-REF\",\n"
+            "    \"expiry\": \"2026-11-29T12:00:00Z\",\n"
+            "    \"token_type\": \"Bearer\"\n"
+            "  }\n"
+            "}\n"
+            "EOF\n",
+            encoding="utf-8",
+        )
+        reauth_agy.chmod(0o755)
+        gen_before = json.loads(
+            (self.home / ".config/delegate/agy-accounts/accounts.json").read_text()
+        )["accounts"]["alpha"]["loginGen"]
+        ra = self.run_cli("agy", "login", "alpha", "--reauth", "--agy-bin", str(reauth_agy), "--json")
+        self.assertEqual(ra.returncode, 0, ra.stderr)
+        self.assertTrue(json.loads(ra.stdout)["reauthenticated"])
+        state = json.loads((self.home / ".config/delegate/agy-accounts/accounts.json").read_text())
+        self.assertEqual(state["accounts"]["alpha"]["loginGen"], gen_before + 1)
+        self.assertEqual(state["active"], "beta")
+        live_tok = json.loads((self.home / ".gemini/antigravity-cli/antigravity-oauth-token").read_text())
+        self.assertEqual(live_tok["token"]["access_token"], "ALPHA-REAUTH-TOK")
+
+        # Bash completion script + dynamic __complete
+        script = self.run_cli("completion", "bash")
+        self.assertEqual(script.returncode, 0, script.stderr)
+        self.assertIn("__complete", script.stdout)
+        self.assertIn("COMPREPLY", script.stdout)
+
+        c_agy = self.run_cli("__complete", "--", "agy", "")
+        self.assertEqual(c_agy.returncode, 0)
+        self.assertEqual(c_agy.stdout.splitlines(), ["account", "login", "quota-rate"])
+
+        c_login = self.run_cli("__complete", "--", "agy", "login", "")
+        self.assertEqual(c_login.returncode, 0)
+        self.assertEqual(c_login.stdout.splitlines(), ["alpha", "beta"])
+
+        c_use = self.run_cli("__complete", "--", "agy", "account", "use", "")
+        self.assertEqual(c_use.returncode, 0)
+        self.assertEqual(c_use.stdout.splitlines(), ["alpha", "beta", "auto"])
+
+        c_use_a = self.run_cli("__complete", "--", "agy", "account", "use", "a")
+        self.assertEqual(c_use_a.returncode, 0)
+        self.assertEqual(c_use_a.stdout.splitlines(), ["alpha", "auto"])
+
+    def test_delegate_agy_run_fails_closed_without_slot_even_when_live_home_has_creds(self):
+        # Populate real HOME ~/.gemini creds, but do NOT create agy-accounts/accounts.json!
+        _write_live_creds(self.home, "alpha@example.test", "LIVE-ONLY-ACC", "LIVE-ONLY-REF")
+        repo_dir = Path(self._tmp.name) / "repo-fail-closed"
+        repo_dir.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.test"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+        (repo_dir / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo_dir, check=True)
+
+        cfg_dir = self.home / ".config/delegate"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "models": {"neon": "agy/gemini-4-neon"},
+                    "tiers": {"scout": "neon", "review": "neon", "write": "neon"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_bin_dir = Path(self._tmp.name) / "agy-bin-fc"
+        fake_bin_dir.mkdir()
+        called_marker = Path(self._tmp.name) / "agy-should-not-run"
+        fake_agy = fake_bin_dir / "agy"
+        fake_agy.write_text(
+            f"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.6.0; exit 0; fi\n"
+            f": > {str(called_marker)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        run_env = {**self.env, "PATH": f"{fake_bin_dir}:{self.env.get('PATH', '')}"}
+        for k in (
+            "DELEGATE_SCOUT_MODEL",
+            "DELEGATE_REVIEW_MODEL",
+            "DELEGATE_WRITE_MODEL",
+            "DELEGATE_AGENT",
+            "DELEGATE_RUN_DIR",
+            "PI_DELEGATE_ACTIVE",
+            "DELEGATE_CALLER",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_AGENT",
+        ):
+            run_env.pop(k, None)
+
+        res = subprocess.run(
+            [str(fixtures.DELEGATE), "run", "--read-only", "--tier", "scout", "--json", "must fail closed"],
+            cwd=repo_dir,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("delegate agy account add", res.stdout + res.stderr)
+        self.assertFalse(called_marker.exists(), "agy must NEVER be spawned using real HOME fallback")
 
 
 if __name__ == "__main__":

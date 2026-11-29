@@ -12,6 +12,7 @@ mod changes;
 mod cleanup;
 mod cmd_out;
 mod common;
+mod completion;
 mod config;
 mod dag_queue;
 mod deny;
@@ -3543,6 +3544,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
         help::print(None);
         return Ok(0);
     }
+    if command == "__complete" {
+        return completion::complete_command(rest);
+    }
     let help_requested = if command == "lane" {
         let mut i = 0;
         while let Some(arg) = rest.get(i) {
@@ -4398,6 +4402,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
         "fill" => fill::command(rest),
         "quota-shadow" => agy_accounts::quota_shadow_command(rest),
         "agy" => agy_accounts::command(rest),
+        "completion" => completion::command(rest),
         "usage" => usage::command(rest),
         "lines" => lines::command(rest),
         "escapes" => escapes::command(rest),

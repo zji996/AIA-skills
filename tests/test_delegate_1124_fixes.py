@@ -48,6 +48,7 @@ class Delegate1124FixesTests(unittest.TestCase):
         cfg_dir = Path(self.env["XDG_CONFIG_HOME"]) / "delegate"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         (cfg_dir / "config.json").write_text(json.dumps(doc), encoding="utf-8")
+        fixtures.seed_test_agy_slot(Path(self.env["XDG_CONFIG_HOME"]))
         for k in ("DELEGATE_SCOUT_MODEL", "DELEGATE_REVIEW_MODEL", "DELEGATE_WRITE_MODEL"):
             self.env.pop(k, None)
 

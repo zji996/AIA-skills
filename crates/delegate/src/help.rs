@@ -89,7 +89,7 @@ const REPLY: &[(&str, &str)] = &[
     ("--over-limit REASON", "Write conversations: reply past the .delegate.json maxRework budget (default 1) and record why."),
 ];
 
-const COMMANDS: &[(&str, &str)] = &[
+pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("start", "Create a background run and return at once; capacity shortages queue automatically."),
     ("run", "Start, then wait for the outcome and answer."),
     (
@@ -216,7 +216,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "agy",
-        "Manage local Antigravity CLI (agy) accounts manually: agy account list|status|add|use|note|remove|import-agy-swap|restore-entry.",
+        "Manage local Antigravity CLI (agy) accounts: agy login [<id>] (local ~/.gemini only), agy account list|status|pick|add|use|note|remove|import-agy-swap|restore-entry.",
+    ),
+    (
+        "completion",
+        "Print shell completion script (`delegate completion bash`; add `eval \"$(delegate completion bash)\"` to ~/.bashrc).",
     ),
     (
         "usage",
@@ -544,17 +548,20 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--model ALIAS", "Probe one registered model instead; exclusive with --tier."),
             ("--timeout SECONDS", "Limit per model (default: 60)."),
         ]),
-        "agy" => ("account <list|status|add|use|note|remove|import-agy-swap|restore-entry> [options] | login [<id>] [options] | quota-rate ack [<id>|--all] [--json]", "Manage local Antigravity CLI (agy) credential slots under ~/.config/delegate/agy-accounts/ (0700 dirs, 0600 files). Manual switching only — no automatic rotation and no external quota API calls.", &[
-            ("login [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH]", "Alias for `account add`: run interactive agy login in an isolated temporary HOME and save credentials."),
+        "agy" => ("login [<id>] [options] | account <list|status|pick|add|use|note|remove|import-agy-swap|restore-entry> [options] | quota-rate ack [<id>|--all] [--json]", "Manage local Antigravity CLI (agy) credential slots under ~/.config/delegate/agy-accounts/ (0700 dirs, 0600 files). Local ~/.gemini login (`agy login`) and delegate selection (`agy account use`) are completely decoupled.", &[
+            ("login [<id>] [--reauth] [--force] [--label TEXT] [--agy-bin PATH]", "Switch local ~/.gemini login only (no <id>: list slots with masked emails and highlight local/delegate). Runs isolated OAuth if <id> is missing or --reauth is set; refuses while bare agy runs unless --force."),
             ("quota-rate ack [<id>|--all] [--json]", "Acknowledge current quota rate drift(s) so the quota tab folds them; automatically re-surfaces if 24h rate changes >1.5x again."),
-            ("account list [--json]", "List saved slots, active marker, email, last used time, and 5h/7d local usage."),
-            ("account status [--json]", "Show active slot, live ~/.gemini email, local usage, running agy processes, and local token expiry."),
-            ("account add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH]", "Run interactive agy login in an isolated temporary HOME and save credentials without affecting the active account (alias: `delegate agy login`)."),
-            ("account use <id> [--force] [--json]", "Save back live refreshed tokens to the active slot and atomically switch; running processes and existing sessions continue on their original account, while new runs use the switched account."),
-            ("account note <id> [--weekly PCT] [--five-hour PCT] [--clear] [--json]", "Record manual remaining-% snapshot on a slot to estimate tokens/1% and remaining runtime from local usage (advisory only; no auto-switch)."),
+            ("account list [--json]", "List saved slots, delegate selection, local login, email, last used time, and 5h/7d local usage."),
+            ("account status [--json]", "Show delegate selection, local login, local usage, running agy processes, and local token expiry."),
+            ("account add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH]", "Run interactive agy login in an isolated temporary HOME and add to pool without changing local ~/.gemini or delegate selection."),
+            ("account use <id|auto> [--force] [--json]", "Change delegate selection only (accounts.json active/mode); never modifies local ~/.gemini."),
+            ("account note <id> [--weekly PCT] [--five-hour PCT] [--clear] [--json]", "Record manual remaining-% snapshot on a slot (advisory only)."),
             ("account remove <id> [--force] [--json]", "Delete a saved account slot without touching live ~/.gemini files."),
             ("account import-agy-swap [--dry-run] [--source DIR] [--overwrite] [--json]", "Import accounts from ~/.gemini/agy-swap/vault.json and accounts.json without printing tokens."),
             ("account restore-entry [--dry-run] [--mode wrapper|symlink] [--entry PATH] [--real-bin PATH]", "Replace the agy-swap ~/.local/bin/agy wrapper with a direct exec wrapper or symlink (backs up old file)."),
+        ]),
+        "completion" => ("bash", "Print a thin bash completion script powered by `delegate __complete`. Add `eval \"$(delegate completion bash)\"` to ~/.bashrc to enable Tab completion for commands and agy account IDs.", &[
+            ("bash", "Print the bash completion script to stdout."),
         ]),
         "usage" => ("[--since DURATION|all] [--by account|day|run|repo|cmd-out|quota-rate] [--account ID] [--repo PATH] [--all] [--json]", "Summarize local token usage (default: agy runs over the last 24h) grouped by account slot id, local calendar day, run, repository, cmdOut A/B group, or daily quota rate (`quota-rate`, weighted tokens per 1% quota drop with agyVersion, default --since 7d). Splits author and reviewer tokens, folds in live-reported agy cumulative usage, and lists running runs without live usage separately as 运行中未计.", &[
             ("--since DURATION|all", "Time window to include (default: 24h, or 7d with --by quota-rate; e.g. 5h, 24h, 7d, 30d, all)."),
