@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：新增 `delegate work claim <run|Wxx> --note "<在做什么>" [--until <时长>]` 与 `work unclaim` 标记「主控处理中：`<note>`（已 N 分钟）」（默认 2h 到期仅重浮提醒；`status`/`work`/TUI/Stop hook 统一展示且不计入待合入/未通过/需处理计数、不触发 Stop 催促，`apply`/`reply`/`stop`/`clean`/`work close|drop|defer` 自动清除）；已暂缓（`defer`）的 run 在 `status` 状态行与头部显示「暂缓至 HH:MM：`<原因>`」、不计入待合入且 Stop hook（含提问项）不再催促；两步派发写手采用地图的探路 run 改标「地图已采用」并自动关闭，探路名改为基于完整写手名生成不再被首句截断；`reply`（含 `--now`）开出续作后上一轮提问与关联物化工作项自动转 `done`（证据记续作 run id）；`delegate work` 表输出完整可粘贴 `R:<引用>` 与可执行 `next` 命令，`work close/defer/claim/unclaim/show` 统一接受 run id 与唯一前缀；收紧提问判定避免只读侦察报告末尾无问号的陈述性清单/未核实项被误判为「提问」，并同步消除已回复异常终态与已清理物化项的假「卡主控」。
+
 - `delegate`：新增 `delegate reply <run> --now` 紧急打断运行中任务并在同会话、同工作树续下一轮（按原顺序合并未投递追加与本条，保留工作树改动；可与 `--wait` 组合、与 `--when-done` 互斥；`status`/`card`/TUI 标明 `--now` 打断），`stop` 丢弃未投递追加时输出条数与 `appends.json` 路径；`show`/`status <run>`/`card` 显示实际工作树路径（含 pool 槽位或已清理归档位置）与本机试跑命令；未知长参数按同义词（`--brief-file`/`--brief`/`--file`→`--prompt-file`）、前缀与编辑距离给出 1–2 个最接近提示。
 - `delegate`：`delegate lane`（含 `lane --measure`）启动子进程时默认将 stdin 接 `/dev/null`，避免在伪终端（如 agy）下运行测试或工具时误触交互提示而永久挂起；新增 `--stdin-inherit` 显式开关（默认关闭）供交互命令继承调用方 stdin，同步更新帮助与文档。
 - `repo-governance`：`audit-context.py` 新增 `--fail-on none` 仅打印 `WARN` 不返回非零退出码；`scripts/check.sh` 与 `scripts/verify.sh` 默认将 token 预算检查改为提醒不阻断，保留 `--strict` 与 `AIA_SKILLS_STRICT_BUDGET=1` 供手动严格校验。

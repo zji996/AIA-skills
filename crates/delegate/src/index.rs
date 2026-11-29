@@ -579,7 +579,14 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         for run in &run_dirs {
             let (mut st, idx_meta) =
                 status_and_meta_cached_with_work(run, &index, &wsig, Some(&work_ctx));
-            for key in ["resultReadAt", "appliedAt", "repliedAt"] {
+            for key in [
+                "resultReadAt",
+                "appliedAt",
+                "repliedAt",
+                "repliedBy",
+                "scoutAdoptedBy",
+                "workClosedAt",
+            ] {
                 if s(&st, key).is_empty() && !s(&idx_meta, key).is_empty() {
                     st[key] = idx_meta[key].clone();
                 }
@@ -620,25 +627,17 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         });
     }
 
-    let mut deferred_work_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut deferred_run_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for w in &work_struct_items {
-        if w.state == "deferred" {
-            deferred_work_ids.insert(w.id.clone());
-            for rid in &w.runs {
-                deferred_run_ids.insert(rid.clone());
-            }
-        }
-    }
+    let work_overlays = crate::work::collect_active_run_overlays(&work_struct_items, now_ts);
 
     // Strictly zero-lock, zero-disk-write, zero-git ETA projection for snapshot & TUI.
     let eta_model = crate::speed::load_or_refresh_eta_model_in(&state, now_ts, false);
-    let eta_ctx = crate::eta::LiveContext::capture_readonly(
+    let eta_ctx = crate::eta::LiveContext::capture_readonly_with_work(
         &state,
         now_ts,
         &all_run_dirs,
         precomputed_statuses,
         Some(&lane),
+        &work_struct_items,
     );
     let all_runs_by_id: std::collections::HashMap<String, &Value> = all_seen_runs
         .iter()
@@ -662,11 +661,18 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
             let is_applied = b(&st, "applied") || !s(&st, "appliedAt").trim().is_empty();
             let is_cleaned = b(&st, "cleaned") || st_str == "cleaned";
             let is_replied = !s(&st, "repliedAt").trim().is_empty();
-            let is_question = b(&st, "question") && !is_replied;
+            let is_adopted_scout =
+                !s(&st, "scoutAdoptedBy").trim().is_empty() || b(&st, "scoutAdopted");
+            let is_work_closed = !s(&st, "workClosedAt").trim().is_empty();
+            let is_question =
+                b(&st, "question") && !is_replied && !is_adopted_scout && !is_work_closed;
             let result_read = !s(&st, "resultReadAt").trim().is_empty();
             let mode = s(&st, "mode");
+            let wid = s(&st, "workId").to_string();
             let zero_change = crate::hook_check::is_zero_change_delivery_ref(&st, &all_runs_by_id);
             let is_actionable_terminal = !is_live
+                && !is_adopted_scout
+                && !is_work_closed
                 && (st_str == "blocked_mainline"
                     || crate::hook_check::is_run_pending_actionable(
                         st_str,
@@ -678,9 +684,36 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
                         is_superseded,
                         zero_change,
                     ));
-            let is_deferred_run = deferred_run_ids.contains(&rid)
-                || (!s(&st, "workId").is_empty() && deferred_work_ids.contains(s(&st, "workId")));
-            if is_live || is_actionable_terminal {
+            let active_claim = if is_actionable_terminal {
+                work_overlays.claim_for(&rid, &wid)
+            } else {
+                None
+            };
+            let active_defer = if is_actionable_terminal {
+                work_overlays.defer_for(&rid, &wid)
+            } else {
+                None
+            };
+            let is_claimed_run = active_claim.is_some();
+            let is_deferred_run = active_defer.is_some();
+            if let Some(c) = active_claim {
+                st["claim"] = json!({
+                    "note": c.note,
+                    "at": c.at,
+                    "until": c.until,
+                    "workId": c.work_id,
+                    "label": crate::work::active_claim_label(&c.note, &c.at, now_ts),
+                });
+            }
+            if let Some(d) = active_defer {
+                st["defer"] = json!({
+                    "reason": d.reason,
+                    "until": d.until,
+                    "workId": d.work_id,
+                    "label": crate::work::active_defer_label(&d.reason, &d.until, now_ts),
+                });
+            }
+            if is_live || is_actionable_terminal || is_claimed_run || is_deferred_run {
                 let re = crate::eta::estimate_run_with_status(&run, &st, &eta_model, &eta_ctx);
                 let skip_zero_change_merge = zero_change
                     && re
@@ -693,6 +726,7 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
                 if is_live
                     || (is_actionable_terminal
                         && !is_deferred_run
+                        && !is_claimed_run
                         && re.stage != crate::eta::Stage::Done
                         && !skip_zero_change_merge)
                 {

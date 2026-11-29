@@ -402,9 +402,15 @@ fn render_attention_card(
                         meta.push(format!("{f}f"));
                     }
                 }
-                let age = r.last_activity_seconds();
-                if age != u64::MAX {
-                    meta.push(format!("卡主控 {}", format_duration(Some(age))));
+                if let Some(ref cl) = r.claim_label {
+                    meta.push(cl.clone());
+                } else if let Some(ref dl) = r.defer_label {
+                    meta.push(dl.clone());
+                } else {
+                    let age = r.last_activity_seconds();
+                    if age != u64::MAX {
+                        meta.push(format!("卡主控 {}", format_duration(Some(age))));
+                    }
                 }
                 let meta_str = meta.join(" · ");
                 let txt = format!(

@@ -1295,11 +1295,41 @@ fn parse_run_item(
         .to_string();
     let applied = v.get("applied").and_then(Value::as_bool).unwrap_or(false);
     let cleaned = v.get("cleaned").and_then(Value::as_bool).unwrap_or(false) || state == "cleaned";
+    let scout_adopted_by = v
+        .get("scoutAdoptedBy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            v.get("scoutAdopted")
+                .and_then(Value::as_bool)
+                .filter(|&b| b)
+                .map(|_| "writer".to_string())
+        });
+    let work_closed = v
+        .get("workClosedAt")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
     let replied = v
         .get("repliedAt")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
+        .is_some_and(|s| !s.trim().is_empty())
+        || scout_adopted_by.is_some()
+        || work_closed;
     let question = v.get("question").and_then(Value::as_bool).unwrap_or(false) && !replied;
+    let claim_label = v
+        .get("claim")
+        .and_then(|c| c.get("label"))
+        .and_then(Value::as_str)
+        .map(single_line)
+        .filter(|s| !s.is_empty());
+    let defer_label = v
+        .get("defer")
+        .and_then(|d| d.get("label"))
+        .and_then(Value::as_str)
+        .map(single_line)
+        .filter(|s| !s.is_empty());
     let result_read_at = v
         .get("resultReadAt")
         .and_then(Value::as_str)
@@ -1315,17 +1345,27 @@ fn parse_run_item(
     let queue_ahead = queue_obj.and_then(|q| q.get("ahead")).and_then(Value::as_u64);
     let measure_waiting_ahead = v.get("measureWaitingAhead").and_then(Value::as_u64);
 
-    let group = classify_group(
-        &state,
-        &mode,
-        applied,
-        cleaned,
-        question,
-        result_read_at.is_some(),
-        false,
-        zero_change,
-        queue_obj.is_some() || measure_waiting_ahead.is_some(),
-    );
+    let group = if scout_adopted_by.is_some()
+        || (work_closed
+            && !matches!(
+                state.as_str(),
+                "running" | "starting" | "waiting" | "queued" | "scouting"
+            ))
+    {
+        GroupKind::Collected
+    } else {
+        classify_group(
+            &state,
+            &mode,
+            applied,
+            cleaned,
+            question,
+            result_read_at.is_some(),
+            false,
+            zero_change,
+            queue_obj.is_some() || measure_waiting_ahead.is_some(),
+        )
+    };
 
     let (model, thinking) = format_model_and_thinking(v);
     let tier = v
@@ -1550,6 +1590,9 @@ fn parse_run_item(
             .get("replyNow")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        claim_label,
+        defer_label,
+        scout_adopted_by,
     }
 }
 
@@ -2742,6 +2785,23 @@ fn parse_single_work_item(v: &Value) -> Option<WorkItem> {
             .unwrap_or("")
             .to_string(),
         defer_streak: v.get("deferStreak").and_then(Value::as_u64).unwrap_or(0) as u32,
+        claimed: v.get("claimed").and_then(Value::as_bool).unwrap_or(false),
+        claim_note: single_line(
+            v.get("claimNote").and_then(Value::as_str).unwrap_or(""),
+        ),
+        claim_at: v
+            .get("claimAt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        claim_until: v
+            .get("claimUntil")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        claim_label: single_line(
+            v.get("claimLabel").and_then(Value::as_str).unwrap_or(""),
+        ),
         created_at: v
             .get("createdAt")
             .and_then(Value::as_str)
@@ -4860,5 +4920,97 @@ mod snapshot_tests {
         let r1 = &snap_single.repos[0].runs[0];
         assert!(r1.interrupted_by_now);
         assert_eq!(r1.state_badge(), "--now停");
+    }
+
+    #[test]
+    fn tui_models_claimed_deferred_and_adopted_scout_runs_and_work() {
+        let raw = r#"{
+            "schemaVersion": 1,
+            "seq": 1,
+            "repos": [{
+                "path": "/tmp/norvane",
+                "runs": [
+                    {
+                        "run": "20261129-120643-6365",
+                        "name": "host-wrapper-english",
+                        "state": "rejected",
+                        "mode": "write",
+                        "claim": {
+                            "note": "跑真实评测",
+                            "at": "2026-11-29T04:40:00Z",
+                            "until": "2026-11-29T07:00:00Z",
+                            "label": "主控处理中：跑真实评测（已 20 分钟）"
+                        }
+                    },
+                    {
+                        "run": "20261129-112530-742a",
+                        "name": "step3-base-agent",
+                        "state": "delivered",
+                        "mode": "write",
+                        "pendingChanges": {"files": 2},
+                        "defer": {
+                            "reason": "等演练与审阅",
+                            "until": "2026-11-29T07:56:00Z",
+                            "label": "暂缓至 15:56：等演练与审阅"
+                        }
+                    },
+                    {
+                        "run": "20261129-062918-scout",
+                        "name": "探路-step3",
+                        "state": "answered",
+                        "mode": "read-only",
+                        "question": true,
+                        "scoutAdoptedBy": "20261129-062918-step3"
+                    }
+                ]
+            }],
+            "work": [
+                {
+                    "id": "W277",
+                    "title": "host-wrapper-english",
+                    "repo": "/tmp/norvane",
+                    "state": "attention",
+                    "claimed": true,
+                    "claimNote": "跑真实评测",
+                    "claimAt": "2026-11-29T04:40:00Z",
+                    "claimUntil": "2026-11-29T07:00:00Z",
+                    "claimLabel": "主控处理中：跑真实评测（已 20 分钟）",
+                    "focus": "主控处理中：跑真实评测（已 20 分钟）",
+                    "runs": ["20261129-120643-6365"]
+                }
+            ],
+            "events": [],
+            "lane": {"maxHeavy": 2, "heavyJobs": 4, "active": [], "queued": []},
+            "dagQueue": [],
+            "merges": [],
+            "candidates": []
+        }"#;
+        let snap = parse_snapshot_json(raw, None, None).expect("snapshot parses");
+        let runs = &snap.repos[0].runs;
+        let rc = runs.iter().find(|r| r.run == "20261129-120643-6365").unwrap();
+        assert_eq!(rc.state_badge(), "处理中");
+        assert!(!rc.is_urgent_pending());
+        assert_eq!(rc.claim_label.as_deref(), Some("主控处理中：跑真实评测（已 20 分钟）"));
+
+        let rd = runs.iter().find(|r| r.run == "20261129-112530-742a").unwrap();
+        assert_eq!(rd.state_badge(), "暂缓");
+        assert!(!rd.is_urgent_pending());
+        assert_eq!(rd.defer_label.as_deref(), Some("暂缓至 15:56：等演练与审阅"));
+
+        let rs = runs.iter().find(|r| r.run == "20261129-062918-scout").unwrap();
+        assert_eq!(rs.group, GroupKind::Collected);
+        assert_eq!(rs.state_badge(), "已采图");
+
+        // Fallback pulse must count 0 controller_pending (claimed/deferred/adopted scout excluded).
+        let pulse = snap.effective_pulse();
+        assert_eq!(pulse.controller_pending, 0);
+
+        // Work item bucket moves out of NeedsAction into InProgress with 处理中 badge.
+        let wc = snap.work_counts();
+        assert_eq!(wc.needs_action, 0);
+        assert_eq!(wc.in_progress, 1);
+        let w = &snap.work[0];
+        assert_eq!(w.state_badge(), "处理中");
+        assert_eq!(snap.work_live_status(w), "主控处理中：跑真实评测（已 20 分钟）");
     }
 }

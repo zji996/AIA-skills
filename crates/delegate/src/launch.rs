@@ -1775,6 +1775,31 @@ pub(crate) fn reap_dead_launch(run: &Path) -> bool {
     fail_launch(run, "launcher exited before supervisor started").is_ok()
 }
 
+pub(crate) fn scout_name_for_write(write_name: Option<&str>, raw_brief: &str) -> String {
+    let base_name = write_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| prompt_name(raw_brief));
+    let trimmed_base = base_name.trim().trim_end_matches(['-', '.']);
+    let scout_base = if trimmed_base.is_empty() {
+        base_name.trim()
+    } else {
+        trimmed_base
+    };
+    format!("探路-{scout_base}")
+}
+
+fn run_slug_for_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("探路-") {
+        let base_slug = sanitize_run_slug(rest);
+        if !base_slug.is_empty() {
+            return format!("探路-{base_slug}");
+        }
+    }
+    sanitize_run_slug(name)
+}
+
 fn launch_scout_for_write(
     write_o: &Options,
     raw_brief: &str,
@@ -1790,18 +1815,7 @@ fn launch_scout_for_write(
     scout_o.no_scout = true;
     scout_o.no_remote = write_o.no_remote;
     scout_o.share = write_o.share.clone();
-    let base_name = write_o
-        .name
-        .clone()
-        .unwrap_or_else(|| prompt_name(raw_brief));
-    let clipped_base: String = base_name.chars().take(18).collect();
-    let trimmed_base = clipped_base.trim_end_matches(['-', '.']);
-    let scout_base = if trimmed_base.is_empty() {
-        clipped_base.as_str()
-    } else {
-        trimmed_base
-    };
-    scout_o.name = Some(format!("探路-{scout_base}"));
+    scout_o.name = Some(scout_name_for_write(write_o.name.as_deref(), raw_brief));
     choose_tier(&mut scout_o)?;
     missing_tools(&scout_o.agent)?;
     let tier_models = apply_tier_model(&mut scout_o, &config.value)?;
@@ -1847,6 +1861,7 @@ fn launch_scout_for_write(
     let (standing, sources) = standing_text(config, true, &extra["agentDeny"]);
     extra["standing"] = json!(standing);
     extra["standingSources"] = sources;
+    extra["scoutForWrite"] = json!(true);
     let scout_prompt = crate::scout_first::build_scout_prompt(raw_brief);
     launch(scout_o, &scout_prompt, workdir, "read-only", &extra, None)
 }
@@ -2959,15 +2974,25 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     if !after_apply && parent.join("sign.json").is_file() {
         let _ = fs::copy(parent.join("sign.json"), child.join("sign.json"));
     }
+    let child_meta = json(child.join("meta.json"));
+    let child_id = crate::events::run_id_for(&child, &child_meta);
     if parent.join("meta.json").is_file() && !crate::archive::is_record(&parent) {
         let mut parent_meta = json(parent.join("meta.json"));
         parent_meta["repliedAt"] = json!(iso());
+        if !child_id.is_empty() {
+            parent_meta["repliedBy"] = json!(&child_id);
+        }
         let _ = write_json(parent.join("meta.json"), &parent_meta);
         crate::index::upsert_run(&parent);
     }
     if let Some(scout_dir) = resolve_linked_scout_dir(&parent, &meta) {
-        crate::supervise::mark_scout_consumed(&scout_dir);
+        crate::supervise::mark_scout_consumed_by(
+            &scout_dir,
+            (!child_id.is_empty()).then_some(child_id.as_str()),
+            true,
+        );
     }
+    crate::work::on_run_replied(&parent, &child);
     let rc = rework_count(&child);
     crate::history::record_reply(&meta, &child, rc);
     crate::board::refresh_for_run(&child);
@@ -3248,7 +3273,7 @@ pub fn launch(
             fallback_name.clone()
         }
     });
-    let slug = sanitize_run_slug(o.name.as_deref().unwrap_or(""));
+    let slug = run_slug_for_name(o.name.as_deref().unwrap_or(""));
     let slug = if slug.is_empty() {
         format!("{:04x}", now_ns() as u16)
     } else {
@@ -4004,6 +4029,9 @@ pub fn launch(
         meta["scoutRunDir"] = extra["scoutRunDir"].clone();
         meta["scoutPromptSplit"] = json!(effective_prompt_split);
     }
+    if b(extra, "scoutForWrite") {
+        meta["scoutForWrite"] = json!(true);
+    }
     if b(extra, "scoutReply") {
         meta["scoutReply"] = json!(true);
     }
@@ -4388,6 +4416,19 @@ mod purpose_tests {
         let slug = sanitize_run_slug(long_zh);
         assert_eq!(slug.chars().count(), 40);
         assert!(!slug.contains('.'));
+    }
+
+    #[test]
+    fn scout_name_preserves_full_writer_name_without_prefix_quota_loss() {
+        let name = scout_name_for_write(Some("host-wrapper-english"), "irrelevant brief");
+        assert_eq!(name, "探路-host-wrapper-english");
+        assert_eq!(run_slug_for_name(&name), "探路-host-wrapper-english");
+
+        // Even when writer name is at the 40-char slug limit, 探路- prefix does not truncate it.
+        let writer_40 = "a123456789b123456789c123456789d123456789";
+        assert_eq!(writer_40.chars().count(), 40);
+        let scout_40 = scout_name_for_write(Some(writer_40), "brief");
+        assert_eq!(run_slug_for_name(&scout_40), format!("探路-{writer_40}"));
     }
 
     #[test]

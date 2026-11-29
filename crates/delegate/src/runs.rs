@@ -1272,6 +1272,15 @@ fn status_with_opts_and_work(
     if !s(&meta, "repliedAt").is_empty() {
         out["repliedAt"] = meta["repliedAt"].clone();
     }
+    if !s(&meta, "repliedBy").is_empty() {
+        out["repliedBy"] = meta["repliedBy"].clone();
+    }
+    if !s(&meta, "scoutAdoptedBy").is_empty() {
+        out["scoutAdoptedBy"] = meta["scoutAdoptedBy"].clone();
+    }
+    if !s(&meta, "workClosedAt").is_empty() {
+        out["workClosedAt"] = meta["workClosedAt"].clone();
+    }
     if let Some(bytes) = meta["worktreeBytes"].as_u64() {
         out["worktreeBytes"] = json!(bytes);
     }
@@ -1385,6 +1394,8 @@ fn status_with_opts_and_work(
             "scoutMapDropReason",
             "scoutBadAnchors",
             "scoutAnchorsTotal",
+            "scoutAdopted",
+            "scoutAdoptedBy",
             "scout",
             "preEditSteps",
             "agyAccount",
@@ -1401,6 +1412,14 @@ fn status_with_opts_and_work(
                 && !v.as_object().is_some_and(serde_json::Map::is_empty)
             {
                 out[key] = v.clone();
+            }
+        }
+        if !s(&out, "scoutAdoptedBy").is_empty()
+            || b(&out, "scoutAdopted")
+            || !s(&out, "workClosedAt").is_empty()
+        {
+            if let Some(obj) = out.as_object_mut() {
+                obj.remove("question");
             }
         }
     } else {
@@ -1954,6 +1973,9 @@ pub fn index_meta(run: &Path) -> Value {
         "appliedCleaned": run.join(".applied-cleaned").exists(),
         "appliedAt": s(&meta, "appliedAt"),
         "repliedAt": s(&meta, "repliedAt"),
+        "repliedBy": s(&meta, "repliedBy"),
+        "scoutAdoptedBy": s(&meta, "scoutAdoptedBy"),
+        "workClosedAt": s(&meta, "workClosedAt"),
         "hasSyncBase": run.join(".sync-base").exists(),
         "continuesConversation": cont,
         "worktreeSource": s(&meta["worktree"], "source"),

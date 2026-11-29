@@ -2009,7 +2009,10 @@ impl App {
         let mut stale: Vec<(usize, usize)> = Vec::new();
         for (ri, repo) in self.snapshot.repos.iter().enumerate() {
             for (rj, r) in repo.runs.iter().enumerate() {
-                if r.group != GroupKind::Pending {
+                if r.group != GroupKind::Pending
+                    || r.claim_label.is_some()
+                    || r.defer_label.is_some()
+                {
                     continue;
                 }
                 let attached = open_work_runs.contains(r.run.as_str())

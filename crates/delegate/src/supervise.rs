@@ -1825,6 +1825,14 @@ fn stop_scout_run(scout_dir: &Path) {
 }
 
 pub(crate) fn mark_scout_consumed(scout_dir: &Path) {
+    mark_scout_consumed_by(scout_dir, None, false);
+}
+
+pub(crate) fn mark_scout_consumed_by(
+    scout_dir: &Path,
+    writer_id: Option<&str>,
+    adopted: bool,
+) {
     if !scout_dir.is_dir() {
         return;
     }
@@ -1842,8 +1850,42 @@ pub(crate) fn mark_scout_consumed(scout_dir: &Path) {
                 smeta["resultReadAt"] = json!(&now);
                 changed = true;
             }
+            if adopted {
+                let wid = writer_id.unwrap_or("").trim();
+                if !wid.is_empty() && s(&smeta, "scoutAdoptedBy").trim() != wid {
+                    smeta["scoutAdoptedBy"] = json!(wid);
+                    changed = true;
+                } else if wid.is_empty() && s(&smeta, "scoutAdoptedBy").trim().is_empty() {
+                    smeta["scoutAdoptedBy"] = json!("writer");
+                    changed = true;
+                }
+                if s(&smeta, "scoutAdoptedAt").trim().is_empty() {
+                    smeta["scoutAdoptedAt"] = json!(&now);
+                    changed = true;
+                }
+            }
             if changed {
                 let _ = write_json(&meta_path, &smeta);
+            }
+            if adopted {
+                let sum_path = scout_dir.join("summary.json");
+                if sum_path.is_file() {
+                    let mut ssum = json(&sum_path);
+                    if let Some(obj) = ssum.as_object_mut() {
+                        let mut sum_changed = obj.remove("question").is_some();
+                        if !b(&Value::Object(obj.clone()), "scoutAdopted") {
+                            obj.insert("scoutAdopted".into(), json!(true));
+                            sum_changed = true;
+                        }
+                        if let Some(wid) = writer_id.filter(|w| !w.trim().is_empty()) {
+                            obj.insert("scoutAdoptedBy".into(), json!(wid));
+                            sum_changed = true;
+                        }
+                        if sum_changed {
+                            let _ = write_json(&sum_path, &ssum);
+                        }
+                    }
+                }
             }
             touch(scout_dir.join(".delivered"));
             crate::index::upsert_run(scout_dir);
@@ -1854,6 +1896,9 @@ pub(crate) fn mark_scout_consumed(scout_dir: &Path) {
     }
     let smeta = json(&meta_path);
     crate::events::mark_run_read(&crate::events::run_id_for(scout_dir, &smeta));
+    if adopted {
+        crate::work::on_scout_adopted(scout_dir, writer_id);
+    }
     crate::board::refresh_for_run(scout_dir);
 }
 
@@ -2059,7 +2104,7 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
             &strip_roots,
             brief_has_existing,
         );
-        mark_scout_consumed(&scout_dir);
+        let writer_run_id = crate::events::run_id_for(run, meta);
         match outcome {
             crate::scout_first::MapOutcome::Dropped {
                 code,
@@ -2067,6 +2112,7 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
                 details,
                 blobs,
             } => {
+                mark_scout_consumed(&scout_dir);
                 emit_scout_map_dropped(run, meta, &scout_id, code, &reason, &details);
                 meta["scout"] = json!({
                     "run": scout_id,
@@ -2083,6 +2129,12 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
                 is_question,
                 check,
             } => {
+                let will_ask = is_question || b(&scout_sum, "question");
+                mark_scout_consumed_by(
+                    &scout_dir,
+                    (!writer_run_id.is_empty()).then_some(writer_run_id.as_str()),
+                    !will_ask,
+                );
                 let map_abs = run
                     .join("scout-map.md")
                     .canonicalize()
@@ -2101,7 +2153,7 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
                     scout_doc["missingPaths"] = json!(check.missing_paths);
                 }
                 meta["scout"] = scout_doc;
-                if is_question || b(&scout_sum, "question") {
+                if will_ask {
                     let run_id = crate::events::run_id_for(run, meta);
                     meta["scoutQuestion"] = json!(true);
                     meta["scoutNote"] = json!(&note);

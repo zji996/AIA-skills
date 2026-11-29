@@ -1978,6 +1978,7 @@ fn stop(args: &[String]) -> Res<i32> {
             }
         }
         stop_run_process(&run, false)?;
+        work::on_run_stopped(&run);
         let total_discarded: usize = discarded.iter().map(|(n, _)| *n).sum();
         if output::json_enabled() {
             let mut st = runs::status(&run);
@@ -4025,8 +4026,21 @@ fn main_inner(args: &[String]) -> Res<i32> {
             let notes_exist = work::any_notes_exist();
 
             let now_ts = epoch() as i64;
-            let open_work_json = work::load_open_work_json_readonly(&state_root);
+            let work_items_all = work::load_readonly_in(&state_root);
+            let open_work_json: Vec<Value> = work_items_all
+                .iter()
+                .filter(|w| w.state != "done")
+                .map(work::WorkItem::to_json)
+                .collect();
+            let work_overlays = work::collect_active_run_overlays(&work_items_all, now_ts);
             let all_statuses: Vec<&Value> = entries.iter().map(|(_, st, _)| st).collect();
+            let all_by_id: std::collections::HashMap<String, &Value> = all_statuses
+                .iter()
+                .filter_map(|st| {
+                    let r = s(st, "run");
+                    (!r.is_empty()).then(|| (r.to_string(), *st))
+                })
+                .collect();
             let pending_split =
                 pulse::split_pending_runs_refs(&all_statuses, &open_work_json, now_ts);
             let active_pending_set: std::collections::HashSet<&str> = pending_split
@@ -4047,6 +4061,8 @@ fn main_inner(args: &[String]) -> Res<i32> {
             let mut unread = 0usize;
             let mut rejected = 0usize;
             let mut other_actionable = 0usize;
+            let mut claimed_count = 0usize;
+            let mut deferred_count = 0usize;
             let mut pending_todo = 0usize;
             let mut shown: Vec<(PathBuf, Value)> = Vec::new();
             let mut shown_ids = std::collections::HashSet::<String>::new();
@@ -4068,6 +4084,13 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 let is_replied = replied_ids.contains(&id);
                 let is_applied =
                     b(status, "applied") || !s(idx_meta, "appliedAt").is_empty();
+                let is_cleaned = b(status, "cleaned") || st == "cleaned";
+                let is_adopted_scout =
+                    !s(status, "scoutAdoptedBy").trim().is_empty() || b(status, "scoutAdopted");
+                let is_work_closed = !s(status, "workClosedAt").trim().is_empty();
+                let wid = s(status, "workId");
+                let active_claim = work_overlays.claim_for(&id, wid);
+                let active_defer = work_overlays.defer_for(&id, wid);
                 let unresolved_conflicts = status["conflictMarkers"]
                     .as_array()
                     .into_iter()
@@ -4078,17 +4101,61 @@ fn main_inner(args: &[String]) -> Res<i32> {
                         !src.is_empty()
                             && !worktree::conflict_labels(&Path::new(src).join(path)).is_empty()
                     });
+                let is_question =
+                    b(status, "question") && !is_replied && !is_adopted_scout && !is_work_closed;
+                let result_read = !s(status, "resultReadAt").trim().is_empty();
+                let zero_change = hook_check::is_zero_change_delivery_ref(status, &all_by_id);
+                let eligible_for_overlay = !is_applied
+                    && !is_cleaned
+                    && !is_replied
+                    && !is_adopted_scout
+                    && !is_work_closed
+                    && (unresolved_conflicts
+                        || hook_check::is_run_pending_actionable(
+                            st,
+                            s(status, "mode"),
+                            is_applied,
+                            is_cleaned,
+                            is_question,
+                            result_read,
+                            false,
+                            zero_change,
+                        ));
                 let note_pending = if notes_exist {
                     notes::for_run(run, &all).map_or(0, |c| c.pending_count())
                 } else {
                     0
                 };
 
+                let mut status_out = status.clone();
                 let mut keep = if pulse::is_run_active_running_state(status) {
                     running += 1;
                     true
                 } else if pulse::is_run_queued_state(status) {
                     queued += 1;
+                    true
+                } else if eligible_for_overlay && active_claim.is_some() {
+                    if let Some(c) = active_claim {
+                        status_out["claim"] = json!({
+                            "note": c.note,
+                            "at": c.at,
+                            "until": c.until,
+                            "workId": c.work_id,
+                            "label": work::active_claim_label(&c.note, &c.at, now_ts),
+                        });
+                    }
+                    claimed_count += 1;
+                    true
+                } else if eligible_for_overlay && active_defer.is_some() {
+                    if let Some(d) = active_defer {
+                        status_out["defer"] = json!({
+                            "reason": d.reason,
+                            "until": d.until,
+                            "workId": d.work_id,
+                            "label": work::active_defer_label(&d.reason, &d.until, now_ts),
+                        });
+                    }
+                    deferred_count += 1;
                     true
                 } else if stale_pending_set.contains(id.as_str()) {
                     // >24h unattached pending runs are tracked in `stalePending` (same as `SnapshotPulse`)
@@ -4131,7 +4198,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                         pending_todo += note_pending;
                     }
                     shown_ids.insert(id);
-                    shown.push((run.clone(), status.clone()));
+                    shown.push((run.clone(), status_out));
                 } else {
                     hidden_ids.insert(id);
                 }
@@ -4189,6 +4256,8 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     "rejected": rejected,
                     "pendingNotes": pending_todo,
                     "otherActionable": other_actionable,
+                    "claimed": claimed_count,
+                    "deferred": deferred_count,
                     "controllerPending": pending_split.active_pending.len(),
                     "stalePending": pending_split.stale_pending.len(),
                     "finished": finished_count,
@@ -4235,6 +4304,12 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 }
                 if other_actionable > 0 {
                     counts.push_str(&format!(" · 异常 {other_actionable}"));
+                }
+                if claimed_count > 0 {
+                    counts.push_str(&format!(" · 处理中 {claimed_count}"));
+                }
+                if deferred_count > 0 {
+                    counts.push_str(&format!(" · 暂缓 {deferred_count}"));
                 }
                 println!("{counts}");
                 for (run, status) in &shown {

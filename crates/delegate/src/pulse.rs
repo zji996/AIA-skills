@@ -350,6 +350,43 @@ pub fn split_pending_runs(
     split_pending_runs_refs(&refs, work_items_json, now_ep)
 }
 
+fn parse_iso_or_date_ep(raw: &str) -> Option<i64> {
+    let t = raw.trim();
+    if let Some(ep) = iso_epoch(t) {
+        return Some(ep);
+    }
+    if t.len() == 10 {
+        return iso_epoch(&format!("{t}T00:00:00Z"));
+    }
+    None
+}
+
+fn work_json_claim_active(w: &Value, now_ep: i64) -> bool {
+    if s(w, "state") == "done" {
+        return false;
+    }
+    if b(w, "claimed") {
+        let until = s(w, "claimUntil").trim();
+        if until.is_empty() || parse_iso_or_date_ep(until).is_some_and(|ts| ts > now_ep) {
+            return true;
+        }
+    }
+    let note = s(w, "claimNote").trim();
+    if note.is_empty() {
+        return false;
+    }
+    let until = s(w, "claimUntil").trim();
+    until.is_empty() || parse_iso_or_date_ep(until).is_some_and(|ts| ts > now_ep)
+}
+
+fn work_json_defer_active(w: &Value, now_ep: i64) -> bool {
+    if s(w, "state") != "deferred" {
+        return false;
+    }
+    let until = s(w, "deferUntil").trim();
+    !until.is_empty() && parse_iso_or_date_ep(until).is_some_and(|ts| ts > now_ep)
+}
+
 pub fn split_pending_runs_refs(
     all_runs: &[&Value],
     work_items_json: &[Value],
@@ -357,6 +394,8 @@ pub fn split_pending_runs_refs(
 ) -> PendingRunSplit {
     let mut open_work_ids: HashSet<&str> = HashSet::new();
     let mut open_work_run_ids: HashSet<&str> = HashSet::new();
+    let mut suppressed_work_ids: HashSet<&str> = HashSet::new();
+    let mut suppressed_run_ids: HashSet<&str> = HashSet::new();
     for w in work_items_json {
         if b(w, "ephemeral") || s(w, "state") == "done" {
             continue;
@@ -365,12 +404,42 @@ pub fn split_pending_runs_refs(
         if !wid.is_empty() {
             open_work_ids.insert(wid);
         }
+        let item_suppressed = work_json_claim_active(w, now_ep) || work_json_defer_active(w, now_ep);
+        if item_suppressed && !wid.is_empty() {
+            suppressed_work_ids.insert(wid);
+        }
         if let Some(runs_arr) = w["runs"].as_array() {
             for r in runs_arr {
                 if let Some(rid) = r.as_str() {
                     if !rid.is_empty() {
                         open_work_run_ids.insert(rid);
+                        if item_suppressed {
+                            suppressed_run_ids.insert(rid);
+                        }
                     }
+                }
+            }
+        }
+        if let Some(rc_map) = w["runClaims"].as_object() {
+            for (rid, rc) in rc_map {
+                let note = s(rc, "note").trim();
+                let until = s(rc, "until").trim();
+                if !rid.is_empty()
+                    && !note.is_empty()
+                    && (until.is_empty() || parse_iso_or_date_ep(until).is_some_and(|ts| ts > now_ep))
+                {
+                    suppressed_run_ids.insert(rid.as_str());
+                }
+            }
+        }
+        if let Some(rd_map) = w["runDefers"].as_object() {
+            for (rid, rd) in rd_map {
+                let until = s(rd, "until").trim();
+                if !rid.is_empty()
+                    && !until.is_empty()
+                    && parse_iso_or_date_ep(until).is_some_and(|ts| ts > now_ep)
+                {
+                    suppressed_run_ids.insert(rid.as_str());
                 }
             }
         }
@@ -396,6 +465,18 @@ pub fn split_pending_runs_refs(
             continue;
         }
         if is_run_active_running_state(st) || is_run_queued_state(st) {
+            continue;
+        }
+        let wid = s(st, "workId");
+        if suppressed_run_ids.contains(rid)
+            || (!wid.is_empty() && suppressed_work_ids.contains(wid))
+        {
+            continue;
+        }
+        if !s(st, "scoutAdoptedBy").trim().is_empty()
+            || b(st, "scoutAdopted")
+            || !s(st, "workClosedAt").trim().is_empty()
+        {
             continue;
         }
         let state = s(st, "state");
@@ -1264,5 +1345,101 @@ mod tests {
             rs_alerts.iter().all(|a| a.kind != "quota_rate_shift"),
             "rateShifts must stay out of top alert banner: {rs_alerts:?}"
         );
+    }
+
+    #[test]
+    fn split_pending_runs_excludes_claimed_and_deferred_until_expiry() {
+        let now_ep = iso_epoch("2026-11-29T05:00:00Z").unwrap();
+        let future = "2026-11-29T08:00:00Z";
+        let past = "2026-11-29T04:00:00Z";
+
+        let r_def = json!({
+            "run": "20261129-112530-742a",
+            "name": "step3-base-agent",
+            "mode": "write",
+            "state": "delivered",
+            "finishedAt": "2026-11-29T03:30:00Z",
+            "pendingChanges": {"files": 3}
+        });
+        let r_claim = json!({
+            "run": "20261129-120643-6365",
+            "name": "host-wrapper-english",
+            "mode": "write",
+            "state": "rejected",
+            "finishedAt": "2026-11-29T04:10:00Z"
+        });
+        let r_scout = json!({
+            "run": "20261129-062918-探路-step3",
+            "name": "探路-step3",
+            "mode": "read-only",
+            "state": "answered",
+            "question": true,
+            "scoutAdoptedBy": "20261129-062918-step3",
+            "finishedAt": "2026-11-29T02:00:00Z"
+        });
+        let r_normal = json!({
+            "run": "20261129-121000-normal",
+            "name": "normal-delivered",
+            "mode": "write",
+            "state": "delivered",
+            "finishedAt": "2026-11-29T04:20:00Z",
+            "pendingChanges": {"files": 1}
+        });
+        let all = vec![&r_def, &r_claim, &r_scout, &r_normal];
+
+        // Active defer + active claim: only r_normal stays in active_pending.
+        let works_active = vec![
+            json!({
+                "id": "W276",
+                "state": "deferred",
+                "deferReason": "等演练与所有者审阅",
+                "deferUntil": future,
+                "runs": ["20261129-112530-742a"]
+            }),
+            json!({
+                "id": "W277",
+                "state": "attention",
+                "claimNote": "工作树里跑真实评测",
+                "claimAt": "2026-11-29T04:45:00Z",
+                "claimUntil": future,
+                "runs": ["20261129-120643-6365"]
+            }),
+        ];
+        let split = split_pending_runs_refs(&all, &works_active, now_ep);
+        assert_eq!(split.active_pending, vec!["20261129-121000-normal"]);
+        assert!(split.stale_pending.is_empty());
+
+        let (pulse, alerts) = compute_pulse_and_alerts(&all, &works_active, &Value::Null, 0, now_ep);
+        assert_eq!(pulse.controller_pending, 1);
+        assert!(
+            alerts
+                .iter()
+                .all(|a| a.target_id.as_deref() != Some("20261129-112530-742a")
+                    && a.target_id.as_deref() != Some("20261129-120643-6365")),
+            "claimed/deferred runs must not fire controller alerts: {alerts:?}"
+        );
+
+        // Once expired, both deferred and claimed runs re-surface!
+        let works_expired = vec![
+            json!({
+                "id": "W276",
+                "state": "deferred",
+                "deferReason": "等演练与所有者审阅",
+                "deferUntil": past,
+                "runs": ["20261129-112530-742a"]
+            }),
+            json!({
+                "id": "W277",
+                "state": "attention",
+                "claimNote": "工作树里跑真实评测",
+                "claimAt": "2026-11-29T02:00:00Z",
+                "claimUntil": past,
+                "runs": ["20261129-120643-6365"]
+            }),
+        ];
+        let split_exp = split_pending_runs_refs(&all, &works_expired, now_ep);
+        assert!(split_exp.active_pending.contains(&"20261129-112530-742a".to_string()));
+        assert!(split_exp.active_pending.contains(&"20261129-120643-6365".to_string()));
+        assert!(!split_exp.active_pending.contains(&"20261129-062918-探路-step3".to_string()));
     }
 }

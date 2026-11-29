@@ -837,6 +837,19 @@ pub fn has_opening_stop_question(answer: &str) -> bool {
     false
 }
 
+fn is_markdown_list_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || t.starts_with("• ") {
+        return true;
+    }
+    let bytes = t.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    idx > 0 && idx < bytes.len() && matches!(bytes[idx], b'.' | b')')
+}
+
 /// Relaxed natural-language question detection across the opening and closing paragraphs
 /// (skipping fenced code blocks). Used when zero files were modified (including read-only scouts)
 /// and for attaching a non-blocking factual note when files were edited.
@@ -894,18 +907,18 @@ pub fn has_natural_question(answer: &str) -> bool {
             break;
         }
     }
-    if opening
-        .iter()
-        .any(|l| has_natural_question_phrase(l) || is_non_heading_question_line(l))
-    {
+    if opening.iter().any(|l| {
+        is_non_heading_question_line(l)
+            || (!is_markdown_list_line(l) && has_natural_question_phrase(l))
+    }) {
         return true;
     }
+    // In a multi-paragraph report, only an explicit question sentence (ending in ?/？)
+    // in the closing paragraph qualifies — declarative checklist/unverified items mentioning
+    // phrases like "需主控确认去留" must not be misclassified as blocking questions.
     if paragraphs.len() > 1 {
         if let Some(last) = paragraphs.last() {
-            if last
-                .iter()
-                .any(|l| has_natural_question_phrase(l) || is_non_heading_question_line(l))
-            {
+            if last.iter().any(|l| is_non_heading_question_line(l)) {
                 return true;
             }
         }
@@ -3439,6 +3452,44 @@ mod tests {
             classify_question("无矛盾需要主控拍板，已完成全部改动。", false),
             QuestionKind::None
         );
+        // Real read-only scout report (cleanup-scout-crates-control-plane): ends with
+        // `### 未核实项` numbered checklist mentioning `需主控确认去留` with no `?`/`？`.
+        let scout_report = "\
+### 结论
+
+完成只读侦察，整理出 3 处可合并重复逻辑与 2 个清理边界。
+
+### 证据
+
+- `crates/control-plane/src/lib.rs:42` 已确认无外部调用。
+
+### 未核实项
+
+1. 未执行完整集成测试。
+2. 未核对外部仓库脚本。
+3. 未验证远端部署配置。
+4. **3 个仅测试调用的业务方法需主控确认去留**：`foo()`、`bar()`、`baz()` 目前只在单元测试中调用，后续清理任务可按需删除或标注 `#[cfg(test)]`。";
+        assert_eq!(classify_question(scout_report, true), QuestionKind::None);
+        // Multi-paragraph read-only scout report (>3 opening non-empty lines with no opening stop
+        // phrase) whose closing paragraph asks an explicit `？` question MUST return Blocking via
+        // the closing-paragraph path (not by accidentally matching opening lines).
+        let real_closing_q = "\
+### 结论
+
+完成只读侦察，整理出两套互不兼容的清理方案。
+
+### 证据
+
+- `crates/control-plane/src/lib.rs:42` 存在 3 个仅测试调用的公开方法。
+- `crates/control-plane/src/api.rs:108` 的旧路径已无生产调用方。
+
+### 需确认
+
+请确认直接删除还是改为 `#[cfg(test)]` 保留这三个方法？";
+        assert_eq!(classify_question(real_closing_q, true), QuestionKind::Blocking);
+        // With file changes (`changed_empty = false`), the same multi-paragraph closing question
+        // is a non-blocking TrailingNote (confirming opening lines did NOT trigger Blocking).
+        assert_eq!(classify_question(real_closing_q, false), QuestionKind::TrailingNote);
     }
 
     #[test]

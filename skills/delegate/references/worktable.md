@@ -12,7 +12,7 @@
 ## 2. 四层渐进式披露
 
 1. **第 0 层**：`delegate work` 首行输出 `工作表：需处理 … · 就绪 … · 待闭环 … · 推进中 … · 等待 … · 暂缓 …`。
-2. **第 1 层**：6 列紧凑表（`id` / `repo` / `title` / `state` / `focus` / `next`，单行 ≤100 字）；未绑定工作项的活跃/待处理 run 自动按续做链折叠合表为 `R:<短id>`，不强制先建工作项；默认折叠 `blocked`/`deferred` 计数，`--all` 展开，`--state done` 查已关闭。
+2. **第 1 层**：6 列紧凑表（`id` / `repo` / `title` / `state` / `focus` / `next`）；未绑定工作项的活跃/待处理 run 自动按续做链折叠合表为完整可粘贴的 `R:<引用>`（唯一 slug 或完整 run id，不截断加省略号），`next` 列命令亦完整可直接复制执行；默认折叠 `blocked`/`deferred` 计数，`--all` 展开，`--state done` 查已关闭。
 3. **第 2 层**：`delegate work show <ID>` 展示完整卡片（完成条件、前置逐条 `✓/⏳`、关联运行链、产物、待办、暂缓/关闭依据）与宿主确定性写出的第 3 层原文指针。
 4. **第 3 层**：按卡片指针按需读取 `delegate result <run>`、`delegate diff <run> --total`、任务说明文件或 `docs/owner/README.md`。
 
@@ -30,9 +30,11 @@
 - `delegate work import-dag <FILE> [--dry-run] [--repo <目录>] [--json]`：读 `{"items":[{"key","title","class","brief","doneWhen","after":[key…],"files":[前缀…],"tier","model","thinking"}]}` 批量建项（`after` 转 `work_closed:`、`files` 存前缀并附 `--auto`）；`--dry-run` 仅预览；重 key、成环或 brief 缺失整批拒绝。
 - `delegate fill stats [--since 24h] [--repo <目录>] [--all] [--json]`：按 `fill.target` 报冲突率（`>10%`）、返工率（`>28.3%`）、未合入峰值（`>5`）、lane 排队占比（`>15%`）、每 10 交付 agy 周额度与只读占比；越线仅提醒不降档，放开节奏见 [容量](capacity.md)。
 - `delegate start --work <Wxx> …`：将 run 绑定到工作项；`delegate reply` 自动继承父 run 的 `workId`。
-- `delegate work close <Wxx|Qxx|Dxxx> --evidence "<SHA/测试/所有者结论>"` / `delegate apply --closes <Wxx> <run>`：带证据关闭（关闭所有者事项自动解锁等它的 `owner:Qxx` 下游）。
+- `delegate work close <Wxx|Qxx|Dxxx|run> --evidence "<SHA/测试/所有者结论>"` / `delegate apply --closes <Wxx> <run>`：带证据关闭（支持完整 run id、`R:` 引用与唯一前缀；关闭所有者事项自动解锁等它的 `owner:Qxx` 下游）。
 - `delegate work drop <Wxx|Qxx|Dxxx> --reason "<放弃/否决理由>"`：留痕放弃/否决（不自动解锁下游，TUI 按 `x` 可查「已否」）。
-- `delegate work defer <Wxx|run> --reason "<原因>" --until <4h|24h|YYYY-MM-DD|ISO>`：暂缓工作项或将临时 run 升格为暂缓项（必须提供理由与到期时间，取代旧 `deferred.tsv`）；同一项连续暂缓 3 次在工作表标「反复暂缓」（只显示不拦截）。
+- `delegate work defer <Wxx|run> --reason "<原因>" --until <4h|24h|YYYY-MM-DD|ISO>`：暂缓工作项或 run（支持完整 run id、`R:` 引用与唯一前缀，自动升格为暂缓项，必须提供理由与到期时间，取代旧 `deferred.tsv`）；已暂缓的 run 在 `status`/TUI 显示「暂缓至 HH:MM：`<原因>`」、不计入待合入且 Stop hook（含提问项）不再催促，到期照旧浮出；同一项连续暂缓 3 次在工作表标「反复暂缓」（只显示不拦截）。
+- `delegate work claim <run|Wxx> --note "<在做什么>" [--until <2h|4h|ISO>]` / `delegate work unclaim <run|Wxx>`：标记主控正在亲自处理（支持完整 run id、`R:` 引用与唯一前缀；默认 2h 到期重新浮出提醒，不设硬上限）；`status`/`work`/TUI/Stop hook 统一显示「主控处理中：`<note>`（已 N 分钟）」，不计入待合入/未通过/需处理计数、Stop hook 不催；执行 `apply`、`reply`、`stop`、`clean` 或 `work close/drop/defer` 时自动清除，也可 `work unclaim` 手动清除。
+- **自动收敛假「卡主控」**：两步派发中写手已启动并采用地图的探路 run 自动标「地图已采用」并关闭（不进 attention、不催主控），探路名基于完整写手名生成不再被首句 18 字截断；只读侦察报告里无问号的陈述性清单/未核实项不再误判为提问；`reply`（含 `reply --now`）开出续作后上一轮提问与关联物化工作项自动转 `done`（证据记续作 run id）；已回复的异常终态与已清理的物化单 run 项亦随事实自动收敛。
 - `delegate hook check [--format claude|agy|json] [--cwd <目录>]`：零锁零 git Stop 钩子内核（第 1 层），单回合只拦最高优先级 1 件并把其余合进 `另有 N 件：delegate hook pending`；支持 Claude（`block`/静默）与 `agy`（`continue`/`{}`、跳过非 `NO_TOOL_CALL` 与同事进程）。
 - `delegate hook pending [--json] [--cwd <目录>]`：只读第 2 层全量待办视图，按优先级每项一行列出对象、状态与下一步命令（不消耗工作项冷却）。
 - `delegate hook stats [--weeks N] [--json]`：只读按周统计 `<state>/stop-hook.jsonl` 触发次数与处理去向（挂了 wait / apply 了 / defer 了 / close 了 / wait_on 了 / 被忽略了）。

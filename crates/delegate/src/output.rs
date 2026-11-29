@@ -367,7 +367,14 @@ pub fn human_line_with_repo(
         "killed" => "已终止",
         _ => state,
     };
-    let label = if b(status, "question") {
+    let is_adopted_scout = !s(status, "scoutAdoptedBy").trim().is_empty() || b(status, "scoutAdopted");
+    let is_work_closed = !s(status, "workClosedAt").trim().is_empty();
+    let label = if is_adopted_scout {
+        "地图已采用"
+    } else if b(status, "question")
+        && s(status, "repliedAt").trim().is_empty()
+        && !is_work_closed
+    {
         "提问"
     } else if b(status, "policyRefused") {
         "结论被模型服务拒绝"
@@ -866,12 +873,23 @@ pub fn human_line_with_repo(
     if !next.is_empty() {
         parts.push(format!("下一步：{next}"));
     }
+    let mut eta_shown = false;
     if !b(status, "cleaned") && status["eta"].is_object() {
         let eta_obj = &status["eta"];
         let eta_stage = s(eta_obj, "stage");
         let short_text = s(eta_obj, "shortText");
         if eta_stage != "done" && !short_text.is_empty() {
             parts.push(short_text.to_string());
+            eta_shown = true;
+        }
+    }
+    if !b(status, "cleaned") && !eta_shown {
+        let claim_lbl = s(&status["claim"], "label");
+        let defer_lbl = s(&status["defer"], "label");
+        if !claim_lbl.is_empty() {
+            parts.push(claim_lbl.to_string());
+        } else if !defer_lbl.is_empty() {
+            parts.push(defer_lbl.to_string());
         }
     }
     parts.join(" · ")

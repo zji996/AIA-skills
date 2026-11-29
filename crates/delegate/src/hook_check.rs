@@ -146,7 +146,12 @@ pub fn classify_pending_runs(runs: &[Value]) -> Vec<String> {
         let mode = s(obj, "mode");
         let applied = b(obj, "applied") || !s(obj, "appliedAt").trim().is_empty();
         let cleaned = b(obj, "cleaned") || state == "cleaned";
-        let replied = !s(obj, "repliedAt").trim().is_empty();
+        let replied = !s(obj, "repliedAt").trim().is_empty()
+            || !s(obj, "scoutAdoptedBy").trim().is_empty()
+            || b(obj, "scoutAdopted");
+        if !s(obj, "scoutAdoptedBy").trim().is_empty() || b(obj, "scoutAdopted") {
+            continue;
+        }
         let question = b(obj, "question") && !replied;
         let result_read = !s(obj, "resultReadAt").trim().is_empty();
         let zero_change = is_zero_change_delivery_ref(obj, &by_id);
@@ -665,7 +670,7 @@ fn overlay_index_meta(cand: &mut Value, idx_meta: &Value, rdir: Option<&Path>) {
     if !idx_meta.is_object() {
         return;
     }
-    for key in ["resultReadAt", "appliedAt", "repliedAt"] {
+    for key in ["resultReadAt", "appliedAt", "repliedAt", "repliedBy", "scoutAdoptedBy"] {
         let val = s(idx_meta, key).trim();
         if !val.is_empty() && s(cand, key).trim().is_empty() {
             cand[key] = json!(val);
@@ -814,7 +819,7 @@ fn read_run_snapshot(rdir: &Path, now: i64) -> Option<Value> {
         "caller": s(&meta, "caller").trim(),
         "applied": is_applied,
         "cleaned": false,
-        "question": b(&summary, "question"),
+        "question": b(&summary, "question") && s(&meta, "workClosedAt").trim().is_empty(),
         "worktree": wt_path,
         "dir": rdir.to_string_lossy(),
     });
@@ -822,6 +827,9 @@ fn read_run_snapshot(rdir: &Path, now: i64) -> Option<Value> {
         "resultReadAt",
         "appliedAt",
         "repliedAt",
+        "repliedBy",
+        "scoutAdoptedBy",
+        "workClosedAt",
         "startedAt",
         "workId",
         "netBase",
@@ -2204,7 +2212,11 @@ fn inspect_run_resolution(
         || run_obj.is_some_and(|o| b(o, "cleaned"));
     let mut is_replied = replied_parents.contains(rid)
         || resolving.replied.get(rid).copied().unwrap_or(0) > seq
-        || run_obj.is_some_and(|o| !s(o, "repliedAt").trim().is_empty());
+        || run_obj.is_some_and(|o| {
+            !s(o, "repliedAt").trim().is_empty()
+                || !s(o, "scoutAdoptedBy").trim().is_empty()
+                || b(o, "scoutAdopted")
+        });
     let mut has_result_read = run_obj.is_some_and(|o| !s(o, "resultReadAt").trim().is_empty());
 
     let Some(obj) = run_obj else {
@@ -2250,6 +2262,7 @@ fn is_alert_event_stale(
     seq: u64,
     now: i64,
     work_by_id: &HashMap<String, &WorkItem>,
+    work_overlays: &work::ActiveRunOverlays,
     all_runs_by_id: &HashMap<String, Value>,
     replied_parents: &HashSet<String>,
     resolving: &ResolvingSeqs,
@@ -2265,6 +2278,9 @@ fn is_alert_event_stale(
         let Some(w) = (!wid.is_empty()).then(|| work_by_id.get(wid)).flatten() else {
             return false;
         };
+        if w.active_claim(now).is_some() {
+            return true;
+        }
         if kind == "work_ready" {
             return w.state != "ready";
         }
@@ -2310,9 +2326,19 @@ fn is_alert_event_stale(
         return false;
     }
     let run_obj = all_runs_by_id.get(rid);
+    let wid_for_run = run_obj.map(|o| s(o, "workId").trim()).unwrap_or("");
+    if work_overlays.claim_for(rid, wid_for_run).is_some()
+        || work_overlays.defer_for(rid, wid_for_run).is_some()
+    {
+        return true;
+    }
     let (is_applied, is_cleaned, is_replied, has_result_read) =
         inspect_run_resolution(rid, seq, run_obj, replied_parents, resolving, cache);
-    if is_applied || is_cleaned || is_replied {
+    if is_applied
+        || is_cleaned
+        || is_replied
+        || run_obj.is_some_and(|ro| !s(ro, "workClosedAt").trim().is_empty())
+    {
         return true;
     }
     if let Some(ro) = run_obj {
@@ -3076,8 +3102,31 @@ fn fastest_waiter_eta(
     best.map(|(_, text)| text)
 }
 
+struct ClaimedDisplay {
+    target: String,
+    title: String,
+    label: String,
+    note: String,
+    at: String,
+    until: String,
+}
+
+impl ClaimedDisplay {
+    fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "title": self.title,
+            "label": self.label,
+            "note": self.note,
+            "at": self.at,
+            "until": self.until,
+        })
+    }
+}
+
 struct EvalOutput {
     items: Vec<PendingItem>,
+    claimed_items: Vec<ClaimedDisplay>,
     pending_runs: Vec<String>,
     controller_pending_runs: Vec<String>,
     stale_pending_runs: Vec<String>,
@@ -3325,6 +3374,35 @@ fn evaluate_core(
     let mut adoptable_seen: HashSet<String> = HashSet::new();
 
     let (work_fresh_def, work_expired_def) = work_deferred_runs(&work_items, now);
+    let work_overlays = work::collect_active_run_overlays(&work_items, now);
+    let mut claimed_items: Vec<ClaimedDisplay> = Vec::new();
+    for item in &work_items {
+        if item.state == "done" {
+            continue;
+        }
+        if let Some((note, at, until)) = item.active_claim(now) {
+            claimed_items.push(ClaimedDisplay {
+                target: item.id.clone(),
+                title: item.title.replace(['\n', '\r'], " ").trim().to_string(),
+                label: work::active_claim_label(note, at, now),
+                note: note.to_string(),
+                at: at.to_string(),
+                until: until.to_string(),
+            });
+        }
+        for (rid, rc) in &item.run_claims {
+            if rc.is_active(now) {
+                claimed_items.push(ClaimedDisplay {
+                    target: rid.clone(),
+                    title: item.title.replace(['\n', '\r'], " ").trim().to_string(),
+                    label: work::active_claim_label(&rc.note, &rc.at, now),
+                    note: rc.note.clone(),
+                    at: rc.at.clone(),
+                    until: rc.until.clone(),
+                });
+            }
+        }
+    }
     let procs = if !repo_items.is_empty() {
         list_processes()
     } else {
@@ -3393,9 +3471,16 @@ fn evaluate_core(
             let run_mode = s(&obj, "mode").to_string();
             let is_applied = b(&obj, "applied") || !s(&obj, "appliedAt").trim().is_empty();
             let is_cleaned = b(&obj, "cleaned") || st == "cleaned";
-            let is_replied = !s(&obj, "repliedAt").trim().is_empty();
+            let is_adopted_scout =
+                !s(&obj, "scoutAdoptedBy").trim().is_empty() || b(&obj, "scoutAdopted");
+            let is_work_closed = !s(&obj, "workClosedAt").trim().is_empty();
+            let is_replied =
+                !s(&obj, "repliedAt").trim().is_empty() || is_adopted_scout || is_work_closed;
             let is_question = b(&obj, "question") && !is_replied;
-            if is_cleaned || is_applied {
+            let is_active_state =
+                matches!(st.as_str(), "running" | "waiting" | "starting" | "queued" | "scouting");
+            if is_cleaned || is_applied || is_adopted_scout || (is_work_closed && !is_active_state)
+            {
                 continue;
             }
 
@@ -3419,8 +3504,18 @@ fn evaluate_core(
                 Vec::new()
             };
 
-            let is_deferred_chain = chain_ids.iter().any(|cid| work_fresh_def.contains(cid));
+            let is_deferred_chain = chain_ids.iter().any(|cid| work_fresh_def.contains(cid))
+                || work_overlays.defer_for(&rid, wid_meta).is_some();
             let is_expired_def_chain = chain_ids.iter().any(|cid| work_expired_def.contains(cid));
+            let is_claimed_chain = chain_ids
+                .iter()
+                .any(|cid| work_overlays.run_claims.contains_key(cid))
+                || work_overlays.claim_for(&rid, wid_meta).is_some();
+            if (is_claimed_chain || is_deferred_chain)
+                && !matches!(st.as_str(), "running" | "waiting" | "starting" | "queued" | "scouting")
+            {
+                continue;
+            }
 
             let is_adoptable = liveness.is_adoptable(&run_caller);
             let in_normal_scope = run_belongs_to_scope(&obj, &caller_id);
@@ -3633,6 +3728,8 @@ fn evaluate_core(
                 && rdir_path.is_none_or(|p| !p.join("exit_code").exists());
             if (mode == EvalMode::Pending || check_launch_failed_fallback)
                 && !adopt_only
+                && !is_deferred_chain
+                && !is_claimed_chain
                 && is_run_pending_actionable(
                     &st,
                     &run_mode,
@@ -3693,6 +3790,7 @@ fn evaluate_core(
         &caller_id,
         &cursors_doc,
         &work_by_id,
+        &work_overlays,
         &all_runs_by_id,
         &replied_parents,
         &mut liveness,
@@ -3861,6 +3959,9 @@ fn evaluate_core(
 
     for item in &work_items {
         if item.owner.is_some() || item.id.trim().is_empty() {
+            continue;
+        }
+        if item.active_claim_for_latest_or_item(now).is_some() {
             continue;
         }
         if !matches!(item.state.as_str(), "ready" | "verify") {
@@ -4213,6 +4314,7 @@ fn evaluate_core(
 
     EvalOutput {
         items: out_items,
+        claimed_items,
         pending_runs,
         controller_pending_runs: pending_split.active_pending,
         stale_pending_runs: pending_split.stale_pending,
@@ -4232,6 +4334,7 @@ fn collect_unread_events(
     caller_id: &str,
     cursors_doc: &Value,
     work_by_id: &HashMap<String, &WorkItem>,
+    work_overlays: &work::ActiveRunOverlays,
     all_runs_by_id: &HashMap<String, Value>,
     replied_parents: &HashSet<String>,
     liveness: &mut CallerLivenessChecker,
@@ -4358,6 +4461,7 @@ fn collect_unread_events(
             seq,
             now,
             work_by_id,
+            work_overlays,
             all_runs_by_id,
             replied_parents,
             &resolving,
@@ -4682,9 +4786,16 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
             guard: None,
             disk_reminder: disk_note,
         };
-        let extra = json!({
+        let mut extra = json!({
             "diskHealth": disk_health.to_json(),
         });
+        if !out.claimed_items.is_empty() {
+            extra["claimed"] = json!(out
+                .claimed_items
+                .iter()
+                .map(ClaimedDisplay::to_json)
+                .collect::<Vec<_>>());
+        }
         if let Some(line) = crate::hosts::render_stop_decision(format, &decision, Some(&extra)) {
             println!("{line}");
         }
@@ -4792,6 +4903,11 @@ pub fn pending_cmd(args: &[String]) -> Res<i32> {
             .iter()
             .map(|it| it.to_json(HookFormat::Json))
             .collect();
+        let claimed_json: Vec<Value> = out
+            .claimed_items
+            .iter()
+            .map(ClaimedDisplay::to_json)
+            .collect();
         println!(
             "{}",
             json!({
@@ -4802,12 +4918,17 @@ pub fn pending_cmd(args: &[String]) -> Res<i32> {
                 "controllerPendingRuns": out.controller_pending_runs,
                 "stalePendingCount": out.stale_pending_runs.len(),
                 "stalePendingRuns": out.stale_pending_runs,
+                "claimedCount": claimed_json.len(),
+                "claimed": claimed_json,
                 "items": items_json,
                 "diskHealth": disk_health.to_json(),
             })
         );
     } else if out.items.is_empty() {
         println!("当前没有待处理项。");
+        for c in &out.claimed_items {
+            println!("  [{}] {} · {}（不阻塞，到期自动复提醒）", c.target, c.title, c.label);
+        }
         if let Some(note) = disk_health.format_stop_reminder() {
             println!("{note}");
         }
@@ -4815,6 +4936,9 @@ pub fn pending_cmd(args: &[String]) -> Res<i32> {
         println!("待处理 {} 件（按优先级）：", out.items.len());
         for item in &out.items {
             println!("{}", item.format_pending_line());
+        }
+        for c in &out.claimed_items {
+            println!("  [{}] {} · {}（不阻塞）", c.target, c.title, c.label);
         }
         if let Some(note) = disk_health.format_stop_reminder() {
             println!("{note}");
@@ -5398,6 +5522,233 @@ mod tests {
         assert_eq!(acked, 1);
         let out_acked = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
         assert!(out_acked.items.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_hook_suppresses_claimed_items_and_adopted_scouts_until_expiry() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-hook-claim-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo = dir.join("demo-repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let now = iso_epoch("2026-11-29T05:00:00Z").unwrap();
+        let caller = "claude:claim-test-session";
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        // 1) Delivered write run (normally nags Stop hook as unmerged), claimed by controller.
+        let r1_id = "20261129-120000-claimed-write";
+        let r1 = runs_dir.join(r1_id);
+        fs::create_dir_all(&r1).unwrap();
+        write_json(
+            r1.join("meta.json"),
+            &json!({
+                "run": r1_id,
+                "name": "claimed-write",
+                "mode": "write",
+                "caller": caller,
+                "workdir": repo_str,
+                "startedAt": "2026-11-29T03:00:00Z",
+            }),
+        )
+        .unwrap();
+        write_json(
+            r1.join("summary.json"),
+            &json!({
+                "state": "delivered",
+                "finishedAt": "2026-11-29T04:00:00Z",
+                "files": ["src/lib.rs"],
+                "changes": {"files": 1, "added": 10, "deleted": 0},
+            }),
+        )
+        .unwrap();
+        fs::write(r1.join("exit_code"), "0\n").unwrap();
+
+        // 2) Adopted scout run with question:true in summary.json (must NEVER nag Stop hook).
+        let rs_id = "20261129-062918-探路-adopted";
+        let rs = runs_dir.join(rs_id);
+        fs::create_dir_all(&rs).unwrap();
+        write_json(
+            rs.join("meta.json"),
+            &json!({
+                "run": rs_id,
+                "name": "探路-adopted",
+                "mode": "read-only",
+                "caller": caller,
+                "workdir": repo_str,
+                "startedAt": "2026-11-29T02:00:00Z",
+                "scoutAdoptedBy": "20261129-062918-writer",
+            }),
+        )
+        .unwrap();
+        write_json(
+            rs.join("summary.json"),
+            &json!({
+                "state": "answered",
+                "question": true,
+                "finishedAt": "2026-11-29T02:10:00Z",
+            }),
+        )
+        .unwrap();
+        fs::write(rs.join("exit_code"), "0\n").unwrap();
+
+        // Write work.jsonl with active claim on r1 (until 07:00Z > 05:00Z) and claimed stale verify W002.
+        let w1 = json!({
+            "id": "W001",
+            "title": "claimed-write",
+            "repo": repo_str,
+            "state": "attention",
+            "runs": [r1_id],
+            "claimNote": "在工作树跑真机评测",
+            "claimAt": "2026-11-29T04:50:00Z",
+            "claimUntil": "2026-11-29T07:00:00Z",
+            "caller": caller,
+            "createdAt": "2026-11-29T03:00:00Z",
+            "updatedAt": "2026-11-29T04:50:00Z",
+            "stateSince": "2026-11-29T04:00:00Z",
+        });
+        let w2 = json!({
+            "id": "W002",
+            "title": "claimed-verify",
+            "repo": repo_str,
+            "state": "verify",
+            "needsVerify": true,
+            "claimNote": "人工核对中",
+            "claimAt": "2026-11-29T04:40:00Z",
+            "claimUntil": "2026-11-29T07:00:00Z",
+            "caller": caller,
+            "createdAt": "2026-11-28T12:00:00Z",
+            "updatedAt": "2026-11-29T04:40:00Z",
+            "stateSince": "2026-11-28T12:00:00Z",
+        });
+        fs::write(state.join("work.jsonl"), format!("{w1}\n{w2}\n")).unwrap();
+        write_json(
+            state.join("repos.json"),
+            &json!([{ "path": repo_str, "runsDir": runs_dir }]),
+        )
+        .unwrap();
+
+        let payload = json!({"cwd": repo_str, "session_id": caller});
+        let out_claimed = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+        assert!(
+            out_claimed.items.is_empty(),
+            "Stop hook must not nag on claimed run/work or adopted scout: {:?}",
+            out_claimed.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+        );
+        assert_eq!(out_claimed.claimed_items.len(), 2);
+        assert!(out_claimed.claimed_items[0].label.contains("主控处理中：在工作树跑真机评测（已 10 分钟）"));
+
+        // After claim expires (now + 3h), Stop hook immediately reminds again!
+        let later = now + 3 * 3600;
+        let out_expired = evaluate_core(&state, &cache, &payload, &repo_str, later, EvalMode::Check);
+        assert!(
+            out_expired.items.iter().any(|i| i.target_id == r1_id),
+            "expired claim must re-surface in Stop hook: {:?}",
+            out_expired.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+        );
+        assert!(
+            !out_expired.items.iter().any(|i| i.target_id == rs_id),
+            "adopted scout must stay silent even later"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_question_run_is_suppressed_by_stop_hook_until_expiry() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-hook-defer-q-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo = dir.join("repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let caller = "claude:sess-defer-q-1";
+        let now = iso_epoch("2026-11-29T05:00:00Z").unwrap();
+
+        let rq_id = "20261129-132456-cleanup-scout-crates-control-plane";
+        let rq = runs_dir.join(rq_id);
+        fs::create_dir_all(&rq).unwrap();
+        write_json(
+            rq.join("meta.json"),
+            &json!({
+                "run": rq_id,
+                "name": "cleanup-scout-crates-control-plane",
+                "mode": "read-only",
+                "caller": caller,
+                "workdir": repo_str,
+                "startedAt": "2026-11-29T04:00:00Z",
+            }),
+        )
+        .unwrap();
+        write_json(
+            rq.join("summary.json"),
+            &json!({
+                "state": "answered",
+                "question": true,
+                "finishedAt": "2026-11-29T04:10:00Z",
+            }),
+        )
+        .unwrap();
+        fs::write(rq.join("exit_code"), "0\n").unwrap();
+
+        let payload = json!({"cwd": repo_str, "session_id": caller});
+        // Baseline without defer: Stop hook MUST report Tier 1 question for rq_id.
+        let out_before = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+        assert!(
+            out_before.items.iter().any(|i| i.target_id == rq_id && i.category == "question"),
+            "baseline question run must surface in Stop hook: {:?}",
+            out_before.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+        );
+
+        // Work item W280 defers the question run until 07:00Z (> now 05:00Z).
+        let w280 = json!({
+            "id": "W280",
+            "title": "cleanup-scout-crates-control-plane",
+            "repo": repo_str,
+            "state": "deferred",
+            "runs": [rq_id],
+            "deferReason": "误判提问，已记录",
+            "deferUntil": "2026-11-29T07:00:00Z",
+            "caller": caller,
+            "createdAt": "2026-11-29T04:15:00Z",
+            "updatedAt": "2026-11-29T04:15:00Z",
+            "stateSince": "2026-11-29T04:15:00Z",
+        });
+        fs::write(state.join("work.jsonl"), format!("{w280}\n")).unwrap();
+
+        let out_deferred = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+        assert!(
+            out_deferred.items.is_empty(),
+            "deferred question run must NOT nag Stop hook: {:?}",
+            out_deferred.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+        );
+
+        // Once defer expires (now + 3h), it re-surfaces in Stop hook.
+        let later = now + 3 * 3600;
+        let out_expired = evaluate_core(&state, &cache, &payload, &repo_str, later, EvalMode::Check);
+        assert!(
+            out_expired.items.iter().any(|i| i.target_id == rq_id && i.category == "question"),
+            "expired deferred question must re-surface: {:?}",
+            out_expired.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

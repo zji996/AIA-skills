@@ -825,6 +825,9 @@ pub struct RunItem {
     pub review_agy_account_switch: Option<AgyAccountSwitchInfo>,
     pub interrupted_by_now: bool,
     pub reply_now: bool,
+    pub claim_label: Option<String>,
+    pub defer_label: Option<String>,
+    pub scout_adopted_by: Option<String>,
 }
 
 impl RunItem {
@@ -893,7 +896,10 @@ impl RunItem {
     }
 
     pub fn is_urgent_pending(&self) -> bool {
-        if self.group != GroupKind::Pending {
+        if self.group != GroupKind::Pending
+            || self.claim_label.is_some()
+            || self.defer_label.is_some()
+        {
             return false;
         }
         let pm_bad = self
@@ -924,6 +930,15 @@ impl RunItem {
     }
 
     pub fn state_badge(&self) -> Cow<'static, str> {
+        if self.claim_label.is_some() && !self.applied {
+            return Cow::Borrowed("处理中");
+        }
+        if self.defer_label.is_some() && !self.applied {
+            return Cow::Borrowed("暂缓");
+        }
+        if self.scout_adopted_by.is_some() {
+            return Cow::Borrowed("已采图");
+        }
         if self.question && !self.applied {
             return Cow::Borrowed("等决定");
         }
@@ -1330,6 +1345,11 @@ pub struct WorkItem {
     pub defer_reason: String,
     pub defer_until: String,
     pub defer_streak: u32,
+    pub claimed: bool,
+    pub claim_note: String,
+    pub claim_at: String,
+    pub claim_until: String,
+    pub claim_label: String,
     pub created_at: String,
     pub updated_at: String,
     pub state_since: String,
@@ -1371,6 +1391,9 @@ impl WorkItem {
         if self.owner.is_some() {
             return WorkBucket::Owner;
         }
+        if self.claimed {
+            return WorkBucket::InProgress;
+        }
         match self.state.as_str() {
             "attention" | "verify" => WorkBucket::NeedsAction,
             "active" => WorkBucket::InProgress,
@@ -1392,6 +1415,9 @@ impl WorkItem {
         }
         if let Some(ow) = &self.owner {
             return ow.kind.label();
+        }
+        if self.claimed {
+            return "处理中";
         }
         match self.state.as_str() {
             "attention" => "需处理",
@@ -2075,6 +2101,9 @@ impl AppSnapshot {
                     GroupKind::Running => running_runs += 1,
                     GroupKind::Queued => queued_runs += 1,
                     GroupKind::Pending => {
+                        if r.claim_label.is_some() || r.defer_label.is_some() {
+                            continue;
+                        }
                         let attached = open_work_runs.contains(r.run.as_str())
                             || r.work_id
                                 .as_deref()
@@ -2207,7 +2236,10 @@ impl AppSnapshot {
         let mut stalled: Vec<(&RunItem, u64)> = Vec::new();
         for repo in &self.repos {
             for r in &repo.runs {
-                if r.group != GroupKind::Pending {
+                if r.group != GroupKind::Pending
+                    || r.claim_label.is_some()
+                    || r.defer_label.is_some()
+                {
                     continue;
                 }
                 let attached = open_work_runs.contains(r.run.as_str())
@@ -2545,6 +2577,15 @@ impl AppSnapshot {
     /// Synthesize a live one-line status ("此刻在干什么") for a work item, enriched with
     /// live RunItem details when an active or pending run is attached.
     pub fn work_live_status(&self, item: &WorkItem) -> String {
+        if item.claimed && item.state != "done" {
+            if !item.claim_label.is_empty() {
+                return item.claim_label.clone();
+            }
+            if !item.focus.is_empty() {
+                return item.focus.clone();
+            }
+            return format!("主控处理中：{}", item.claim_note);
+        }
         if let Some(ow) = &item.owner {
             if item.state == "done" {
                 return if item.closed_kind == "dropped" {

@@ -327,6 +327,8 @@ pub enum BlockerKind {
     ControllerSign,
     ControllerMerge,
     ControllerAttention,
+    ControllerClaimed,
+    Deferred,
     PremergeConflict,
     PremergeFailed,
     MainlineBlocked,
@@ -345,6 +347,8 @@ impl BlockerKind {
             Self::ControllerSign => "controller_sign",
             Self::ControllerMerge => "controller_merge",
             Self::ControllerAttention => "controller_attention",
+            Self::ControllerClaimed => "controller_claimed",
+            Self::Deferred => "deferred",
             Self::PremergeConflict => "premerge_conflict",
             Self::PremergeFailed => "premerge_failed",
             Self::MainlineBlocked => "mainline_blocked",
@@ -363,6 +367,8 @@ impl BlockerKind {
             | Self::ControllerSign
             | Self::ControllerMerge
             | Self::ControllerAttention => "卡主控",
+            Self::ControllerClaimed => "处理中",
+            Self::Deferred => "暂缓",
             Self::PremergeConflict | Self::PremergeFailed => "卡冲突",
             Self::MainlineBlocked => "卡主干",
             Self::Owner => "卡所有",
@@ -899,13 +905,15 @@ pub struct LiveContext {
     /// Precomputed run status objects (e.g. from `snapshot --json` or `index.json`), avoiding
     /// redundant `runs::status` reads on hot zero-lock/zero-git paths.
     pub precomputed_statuses: HashMap<PathBuf, Value>,
+    /// Active claim and defer overlays from `work.jsonl` (zero-lock, read-only).
+    pub work_overlays: work::ActiveRunOverlays,
     /// When `true`, never fall back to `runs::resolve_head` (which may probe git top-level).
     pub no_git_fallback: bool,
 }
 
 impl LiveContext {
     pub fn capture(state: &Path, now_ts: i64, visible_runs: &[PathBuf]) -> Self {
-        Self::capture_inner(state, now_ts, visible_runs, HashMap::new(), None, false)
+        Self::capture_inner(state, now_ts, visible_runs, HashMap::new(), None, None, false)
     }
 
     /// Strictly zero-lock, zero-disk-write, zero-git live context capture for `snapshot --json`
@@ -917,7 +925,26 @@ impl LiveContext {
         precomputed_statuses: HashMap<PathBuf, Value>,
         lane_json: Option<&Value>,
     ) -> Self {
-        Self::capture_inner(state, now_ts, visible_runs, precomputed_statuses, lane_json, true)
+        Self::capture_inner(state, now_ts, visible_runs, precomputed_statuses, lane_json, None, true)
+    }
+
+    pub fn capture_readonly_with_work(
+        state: &Path,
+        now_ts: i64,
+        visible_runs: &[PathBuf],
+        precomputed_statuses: HashMap<PathBuf, Value>,
+        lane_json: Option<&Value>,
+        work_items: &[WorkItem],
+    ) -> Self {
+        Self::capture_inner(
+            state,
+            now_ts,
+            visible_runs,
+            precomputed_statuses,
+            lane_json,
+            Some(work_items),
+            true,
+        )
     }
 
     fn capture_inner(
@@ -926,6 +953,7 @@ impl LiveContext {
         visible_runs: &[PathBuf],
         precomputed_statuses: HashMap<PathBuf, Value>,
         lane_json: Option<&Value>,
+        work_items: Option<&[WorkItem]>,
         no_git_fallback: bool,
     ) -> Self {
         let lane = match lane_json {
@@ -965,6 +993,15 @@ impl LiveContext {
             }
         }
 
+        let work_overlays = match work_items {
+            Some(items) => work::collect_active_run_overlays(items, now_ts),
+            None if work::work_path(state).is_file() => {
+                let loaded = work::load_readonly_in(state);
+                work::collect_active_run_overlays(&loaded, now_ts)
+            }
+            None => work::ActiveRunOverlays::default(),
+        };
+
         Self {
             now_ts,
             lane,
@@ -973,6 +1010,7 @@ impl LiveContext {
             fill_targets,
             run_dir_index,
             precomputed_statuses,
+            work_overlays,
             no_git_fallback,
         }
     }
@@ -1462,16 +1500,44 @@ fn estimate_run_inner(
         }
     };
 
-    // 0. Done check: applied write run, stopped/cleaned run, or answered/delivered read-only run (without question).
+    // 0. Done check: applied write run, stopped/cleaned run, adopted scout, replied question/error,
+    //    or answered/delivered read-only run (without unanswered question).
     let applied = b(status, "applied") || run.join(".applied").exists();
     let is_stopped_or_cleaned =
         matches!(state.as_str(), "stopped" | "cleaned") || b(status, "cleaned");
+    let is_adopted_scout = !s(status, "scoutAdoptedBy").trim().is_empty()
+        || b(status, "scoutAdopted")
+        || !s(&meta, "scoutAdoptedBy").trim().is_empty();
+    let is_work_closed = !s(status, "workClosedAt").trim().is_empty()
+        || !s(&meta, "workClosedAt").trim().is_empty();
+    let is_replied = !s(status, "repliedAt").trim().is_empty()
+        || !s(&meta, "repliedAt").trim().is_empty();
+    let unanswered_question = (b(status, "question") || state == "question")
+        && !is_replied
+        && !is_adopted_scout
+        && !is_work_closed;
+    let is_replied_terminal = is_replied
+        && !runs::active(&state)
+        && (b(status, "question")
+            || matches!(
+                state.as_str(),
+                "answered" | "rejected" | "failed" | "timeout" | "stalled" | "crashed" | "malformed" | "launch_failed"
+            ));
     if applied
         || is_stopped_or_cleaned
-        || (!is_write && matches!(state.as_str(), "answered" | "delivered") && !b(status, "question"))
+        || is_adopted_scout
+        || (is_work_closed && !runs::active(&state))
+        || is_replied_terminal
+        || (!is_write && matches!(state.as_str(), "answered" | "delivered") && !unanswered_question)
     {
         let done_label = if applied {
             "已合入"
+        } else if is_adopted_scout {
+            "地图已采用"
+        } else if is_work_closed && !runs::active(&state) {
+            "已关闭"
+        } else if is_replied_terminal {
+            "已回复"
         } else if state == "stopped" {
             "已停止"
         } else if is_stopped_or_cleaned {
@@ -1556,9 +1622,56 @@ fn estimate_run_inner(
         }
     }
 
-    // 2. Non-active runs: either S7 premerge running, or stopped-clock attributed to someone.
+    // 2. Non-active runs: first check active controller claim or active deferral,
+    //    then S7 premerge running, or stopped-clock attributed to someone.
     if !is_active {
-        if b(status, "question") || state == "question" {
+        let wid = {
+            let w1 = s(status, "workId").trim();
+            if !w1.is_empty() { w1 } else { s(&meta, "workId").trim() }
+        };
+        let already_delivered = matches!(state.as_str(), "delivered" | "answered") && is_write;
+        if let Some(claim) = ctx.work_overlays.claim_for(&run_id, wid) {
+            let claim_since = iso_epoch(claim.at.trim()).map(|t| (now_ts - t).max(0));
+            let claim_until_ts = parse_iso_or_date_epoch(claim.until.trim());
+            let label = work::active_claim_label(&claim.note, &claim.at, now_ts);
+            return make_stopped(
+                Stage::Blocked,
+                BlockerInfo {
+                    kind: BlockerKind::ControllerClaimed,
+                    who: "主控处理中".into(),
+                    reason: claim.note.clone(),
+                    since_sec: claim_since,
+                    target: None,
+                    affected_count: None,
+                    unlock_at: claim_until_ts,
+                    after_unlock_p50_sec: None,
+                    after_unlock_p75_sec: None,
+                    label,
+                },
+                already_delivered,
+            );
+        }
+        if let Some(def) = ctx.work_overlays.defer_for(&run_id, wid) {
+            let defer_until_ts = parse_iso_or_date_epoch(def.until.trim());
+            let label = work::active_defer_label(&def.reason, &def.until, now_ts);
+            return make_stopped(
+                Stage::Blocked,
+                BlockerInfo {
+                    kind: BlockerKind::Deferred,
+                    who: "暂缓".into(),
+                    reason: def.reason.clone(),
+                    since_sec: stopped_age,
+                    target: None,
+                    affected_count: None,
+                    unlock_at: defer_until_ts,
+                    after_unlock_p50_sec: None,
+                    after_unlock_p75_sec: None,
+                    label,
+                },
+                already_delivered,
+            );
+        }
+        if unanswered_question {
             let age_str = stopped_age.map(|a| format!(" {}", format_age_short(a))).unwrap_or_default();
             return make_stopped(
                 Stage::Blocked,
@@ -2526,10 +2639,10 @@ pub fn estimate_work_dag_in(
         }
         parsed_map.insert(w.id.clone(), pw);
 
-        // Check latest live run attached to this work item (skip for deferred items so stale runs
-        // from earlier attempts never pollute live DAG totals or blockers).
+        // Check latest live run attached to this work item (skip for deferred/claimed items so
+        // stale or controller-handled runs never pollute live DAG totals or blockers).
         let mut live_eta: Option<RunEta> = None;
-        if w.state != "deferred" {
+        if w.state != "deferred" && w.active_claim_for_latest_or_item(now_ts).is_none() {
             for rid in w.runs.iter().rev() {
                 if let Some(rdir) = ctx.resolve_live_run(rid, &w.run_dirs) {
                     let re = estimate_run_in(&rdir, model, ctx);
@@ -5439,6 +5552,120 @@ mod tests {
         );
         assert!(e110.focus_badge.contains("等 阶段 2 · T3.1"), "{}", e110.focus_badge);
         assert!(!e110.focus_badge.contains("20261125-215334"), "{}", e110.focus_badge);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn eta_renders_claimed_deferred_and_adopted_scout_without_stalled_on_controller() {
+        let state = std::env::temp_dir().join(format!(
+            "delegate-eta-claim-defer-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&state).unwrap();
+        let now = iso_epoch("2026-11-29T05:00:00Z").unwrap();
+        let model = populated_model(&state, "/work/norvane", now);
+
+        let make_run = |id: &str, state_str: &str, mode: &str, extra_sum: Value, extra_meta: Value| {
+            let rdir = state.join(id);
+            fs::create_dir_all(&rdir).unwrap();
+            let mut m = json!({
+                "run": id,
+                "name": id,
+                "mode": mode,
+                "workdir": "/work/norvane",
+                "startedAt": "2026-11-29T03:00:00Z",
+            });
+            if let Some(obj) = extra_meta.as_object() {
+                for (k, v) in obj {
+                    m[k] = v.clone();
+                }
+            }
+            write_json(rdir.join("meta.json"), &m).unwrap();
+            let mut s = json!({
+                "state": state_str,
+                "finishedAt": "2026-11-29T04:00:00Z",
+            });
+            if let Some(obj) = extra_sum.as_object() {
+                for (k, v) in obj {
+                    s[k] = v.clone();
+                }
+            }
+            write_json(rdir.join("summary.json"), &s).unwrap();
+            fs::write(rdir.join("exit_code"), "0\n").unwrap();
+            rdir
+        };
+
+        let r_claim = make_run("20261129-120643-6365", "rejected", "write", json!({}), json!({}));
+        let r_def = make_run(
+            "20261129-112530-742a",
+            "delivered",
+            "write",
+            json!({"review": {"verdict": "NEEDS_CONTROLLER"}}),
+            json!({}),
+        );
+        let r_scout = make_run(
+            "20261129-062918-scout",
+            "answered",
+            "read-only",
+            json!({"question": true}),
+            json!({"scoutAdoptedBy": "20261129-062918-writer"}),
+        );
+        let r_replied = make_run(
+            "20261129-100025-901a",
+            "answered",
+            "write",
+            json!({"question": true}),
+            json!({"repliedAt": "2026-11-29T04:10:00Z"}),
+        );
+
+        let work_items = vec![
+            WorkItem {
+                id: "W277".into(),
+                state: "attention".into(),
+                runs: vec!["20261129-120643-6365".into()],
+                claim_note: "工作树里跑真实评测".into(),
+                claim_at: "2026-11-29T04:48:00Z".into(),
+                claim_until: "2026-11-29T07:00:00Z".into(),
+                ..Default::default()
+            },
+            WorkItem {
+                id: "W276".into(),
+                state: "deferred".into(),
+                runs: vec!["20261129-112530-742a".into()],
+                defer_reason: "等 alpha 演练与所有者审阅".into(),
+                defer_until: "2026-11-29T07:56:00Z".into(),
+                ..Default::default()
+            },
+        ];
+
+        let ctx = LiveContext {
+            now_ts: now,
+            work_overlays: work::collect_active_run_overlays(&work_items, now),
+            no_git_fallback: true,
+            ..Default::default()
+        };
+
+        let eta_claim = estimate_run_in(&r_claim, &model, &ctx);
+        assert_eq!(eta_claim.blocker.as_ref().unwrap().kind, BlockerKind::ControllerClaimed);
+        assert_eq!(eta_claim.short_text, "主控处理中：工作树里跑真实评测（已 12 分钟）");
+        assert_eq!(eta_claim.compact_badge, "处理中");
+
+        let eta_def = estimate_run_in(&r_def, &model, &ctx);
+        assert_eq!(eta_def.blocker.as_ref().unwrap().kind, BlockerKind::Deferred);
+        assert!(eta_def.short_text.starts_with("暂缓至 "), "{}", eta_def.short_text);
+        assert!(eta_def.short_text.contains("等 alpha 演练与所有者审阅"), "{}", eta_def.short_text);
+        assert!(!eta_def.short_text.contains("卡在主控"), "{}", eta_def.short_text);
+        assert_eq!(eta_def.compact_badge, "暂缓");
+
+        let eta_scout = estimate_run_in(&r_scout, &model, &ctx);
+        assert_eq!(eta_scout.stage, Stage::Done);
+        assert_eq!(eta_scout.short_text, "地图已采用");
+
+        let eta_replied = estimate_run_in(&r_replied, &model, &ctx);
+        assert_eq!(eta_replied.stage, Stage::Done);
+        assert_eq!(eta_replied.short_text, "已回复");
 
         let _ = fs::remove_dir_all(&state);
     }

@@ -41,6 +41,7 @@ $D land <run> -m "提交说明"                    # 后续命令用 && 不要�
 1. 默认档位、思考深度、只读探路、基线同步与合入后清理都已自动选好，常规任务**不要传额外选项**；多行说明用 `--prompt-file -` 加 heredoc。设计稿任务用 `--class design`（或任务路径命中 `.delegate.json` `designPaths` 自动推断），默认 `high` 思考并优先走用户配置 `classModels.design`（定稿后产品实现仍走写入档默认模型）。
 2. 同事看不到你的上下文：写清目标、范围、验收命令和已知事实；看到 `提问` 状态用 `reply` 回答（不算返工）。
 3. `land`/`apply` 最后一行是结论，`FAILED（未合入）` 时按提示处理，不要在旧代码上跑测试；不要给 `land`/`apply` 套短 `timeout`。
+4. 主控正在某条交付/未通过 run 的工作树里亲自排查、跑评测或处理时，用 `$D work claim <run|Wxx> --note "<在做什么>" [--until 2h]` 标「主控处理中」（默认 2h 到期仅重新浮出提醒，不计入待合入/未通过/需处理，Stop hook 不催；`apply`/`reply`/`stop`/`clean`/`work close|drop|defer` 自动清除，也可 `$D work unclaim` 手动清除）。
 
 > 快照对象钉在 `refs/delegate/<run-id>/*`（`clean` 时移除），普通 `git gc` 安全；切勿执行 `git prune` 或 `git gc --prune=now|all`（见 `gc.log` 删该文件即可）。
 

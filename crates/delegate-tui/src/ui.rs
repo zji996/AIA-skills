@@ -1663,6 +1663,16 @@ fn build_detail_lines(
     if !timing_parts.is_empty() {
         push_wrapped(&mut out, &timing_parts.join(" · "), width, muted());
     }
+    if let Some(ref cl) = run.claim_label {
+        push_wrapped(
+            &mut out,
+            cl,
+            width,
+            Style::default().fg(STATUS_RUNNING),
+        );
+    } else if let Some(ref dl) = run.defer_label {
+        push_wrapped(&mut out, dl, width, muted());
+    }
     if run.interrupted_by_now {
         push_wrapped(
             &mut out,
@@ -4814,7 +4824,29 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
         }
     }
 
-    // Defer / Close / Drop evidence
+    // Claim / Defer / Close / Drop evidence
+    if item.claimed || !item.claim_note.is_empty() {
+        out.push(Line::raw(""));
+        out.push(section_header("主控处理中"));
+        let text = if !item.claim_label.is_empty() {
+            if item.claim_until.is_empty() {
+                item.claim_label.clone()
+            } else {
+                format!("{}（提醒至 {}）", item.claim_label, item.claim_until)
+            }
+        } else if item.claim_until.is_empty() {
+            item.claim_note.clone()
+        } else {
+            format!("{}（提醒至 {}）", item.claim_note, item.claim_until)
+        };
+        push_indented_wrapped(
+            &mut out,
+            "  ",
+            &text,
+            width,
+            Style::default().fg(STATUS_RUNNING),
+        );
+    }
     if item.state == "deferred" || !item.defer_reason.is_empty() {
         out.push(Line::raw(""));
         out.push(section_header("暂缓"));

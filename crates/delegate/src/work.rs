@@ -28,6 +28,7 @@ pub const WORK_CLASSES: [&str; 4] = ["feat", "unblock", "infra", "docs"];
 pub const DEFAULT_STALE_VERIFY_HOURS: f64 = 4.0;
 pub const DEFAULT_STALE_READY_HOURS: f64 = 8.0;
 pub const DEFAULT_REMIND_COOLDOWN_HOURS: f64 = 6.0;
+pub const DEFAULT_CLAIM_UNTIL: &str = "2h";
 
 pub fn work_class_priority(cls: &str) -> u8 {
     match cls {
@@ -352,6 +353,204 @@ impl RunDeferral {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunClaim {
+    pub note: String,
+    pub at: String,
+    pub until: String,
+}
+
+impl RunClaim {
+    fn from_value(v: &Value) -> Option<Self> {
+        if !v.is_object() {
+            return None;
+        }
+        let note = s(v, "note").to_string();
+        let at = s(v, "at").to_string();
+        let until = s(v, "until").to_string();
+        if note.is_empty() && until.is_empty() {
+            return None;
+        }
+        Some(Self { note, at, until })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "note": self.note,
+            "at": self.at,
+            "until": self.until,
+        })
+    }
+
+    pub fn is_active(&self, now_epoch: i64) -> bool {
+        if self.note.trim().is_empty() {
+            return false;
+        }
+        if self.until.trim().is_empty() {
+            return true;
+        }
+        parse_iso_or_date_epoch(self.until.trim()).is_some_and(|ts| ts > now_epoch)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveRunClaim {
+    pub note: String,
+    pub at: String,
+    pub until: String,
+    pub work_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveRunDefer {
+    pub reason: String,
+    pub until: String,
+    pub work_id: String,
+}
+
+pub fn active_claim_elapsed_minutes(at: &str, now_epoch: i64) -> i64 {
+    iso_epoch(at.trim())
+        .map(|ts| ((now_epoch - ts).max(0)) / 60)
+        .unwrap_or(0)
+}
+
+pub fn active_claim_label(note: &str, at: &str, now_epoch: i64) -> String {
+    let mins = active_claim_elapsed_minutes(at, now_epoch);
+    let clean = note.replace(['\n', '\r'], " ");
+    let clean = clean.trim();
+    if clean.is_empty() {
+        format!("主控处理中（已 {mins} 分钟）")
+    } else {
+        format!("主控处理中：{clean}（已 {mins} 分钟）")
+    }
+}
+
+pub fn active_defer_label(reason: &str, until: &str, now_epoch: i64) -> String {
+    let local_t = parse_iso_or_date_epoch(until.trim())
+        .map(|ts| crate::eta::format_local_short(ts, now_epoch))
+        .unwrap_or_else(|| {
+            let t = until.trim();
+            t[..t.len().min(16)].to_string()
+        });
+    let clean = reason.replace(['\n', '\r'], " ");
+    let clean = clean.trim();
+    if local_t.is_empty() {
+        if clean.is_empty() {
+            "已暂缓".into()
+        } else {
+            format!("已暂缓：{clean}")
+        }
+    } else if clean.is_empty() {
+        format!("暂缓至 {local_t}")
+    } else {
+        format!("暂缓至 {local_t}：{clean}")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ActiveRunOverlays {
+    pub run_claims: HashMap<String, ActiveRunClaim>,
+    pub work_claims: HashMap<String, ActiveRunClaim>,
+    pub run_defers: HashMap<String, ActiveRunDefer>,
+    pub work_defers: HashMap<String, ActiveRunDefer>,
+}
+
+impl ActiveRunOverlays {
+    pub fn claim_for(&self, run_id: &str, work_id: &str) -> Option<&ActiveRunClaim> {
+        if !run_id.is_empty() {
+            if let Some(c) = self.run_claims.get(run_id) {
+                return Some(c);
+            }
+        }
+        if !work_id.is_empty() {
+            if let Some(c) = self.work_claims.get(work_id) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    pub fn defer_for(&self, run_id: &str, work_id: &str) -> Option<&ActiveRunDefer> {
+        if !run_id.is_empty() {
+            if let Some(d) = self.run_defers.get(run_id) {
+                return Some(d);
+            }
+        }
+        if !work_id.is_empty() {
+            if let Some(d) = self.work_defers.get(work_id) {
+                return Some(d);
+            }
+        }
+        None
+    }
+}
+
+pub fn collect_active_run_overlays(items: &[WorkItem], now_epoch: i64) -> ActiveRunOverlays {
+    let mut ov = ActiveRunOverlays::default();
+    for w in items {
+        if w.state == "done" {
+            continue;
+        }
+        if let Some((note, at, until)) = w.active_claim(now_epoch) {
+            let ac = ActiveRunClaim {
+                note: note.to_string(),
+                at: at.to_string(),
+                until: until.to_string(),
+                work_id: w.id.clone(),
+            };
+            ov.work_claims.insert(w.id.clone(), ac.clone());
+            for rid in &w.runs {
+                if !rid.is_empty() {
+                    ov.run_claims.entry(rid.clone()).or_insert_with(|| ac.clone());
+                }
+            }
+        }
+        for (rid, rc) in &w.run_claims {
+            if !rid.is_empty() && rc.is_active(now_epoch) {
+                ov.run_claims.insert(
+                    rid.clone(),
+                    ActiveRunClaim {
+                        note: rc.note.clone(),
+                        at: rc.at.clone(),
+                        until: rc.until.clone(),
+                        work_id: w.id.clone(),
+                    },
+                );
+            }
+        }
+        if w.state == "deferred"
+            && parse_iso_or_date_epoch(w.defer_until.trim()).is_some_and(|ts| ts > now_epoch)
+        {
+            let ad = ActiveRunDefer {
+                reason: w.defer_reason.clone(),
+                until: w.defer_until.clone(),
+                work_id: w.id.clone(),
+            };
+            ov.work_defers.insert(w.id.clone(), ad.clone());
+            for rid in &w.runs {
+                if !rid.is_empty() {
+                    ov.run_defers.entry(rid.clone()).or_insert_with(|| ad.clone());
+                }
+            }
+        }
+        for (rid, rd) in &w.run_defers {
+            if !rid.is_empty()
+                && parse_iso_or_date_epoch(rd.until.trim()).is_some_and(|ts| ts > now_epoch)
+            {
+                ov.run_defers.insert(
+                    rid.clone(),
+                    ActiveRunDefer {
+                        reason: rd.reason.clone(),
+                        until: rd.until.clone(),
+                        work_id: w.id.clone(),
+                    },
+                );
+            }
+        }
+    }
+    ov
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WorkItem {
     pub id: String,
@@ -378,6 +577,10 @@ pub struct WorkItem {
     pub defer_until: String,
     pub defer_streak: u32,
     pub run_defers: BTreeMap<String, RunDeferral>,
+    pub claim_note: String,
+    pub claim_at: String,
+    pub claim_until: String,
+    pub run_claims: BTreeMap<String, RunClaim>,
     pub created_at: String,
     pub updated_at: String,
     pub state_since: String,
@@ -506,6 +709,59 @@ impl WorkItem {
         }
     }
 
+    pub fn active_claim(&self, now_epoch: i64) -> Option<(&str, &str, &str)> {
+        if self.state == "done" || self.claim_note.trim().is_empty() {
+            return None;
+        }
+        let until = self.claim_until.trim();
+        if !until.is_empty() && !parse_iso_or_date_epoch(until).is_some_and(|ts| ts > now_epoch) {
+            return None;
+        }
+        Some((self.claim_note.as_str(), self.claim_at.as_str(), self.claim_until.as_str()))
+    }
+
+    pub fn active_claim_for_latest_or_item(&self, now_epoch: i64) -> Option<(&str, &str, &str)> {
+        if let Some(c) = self.active_claim(now_epoch) {
+            return Some(c);
+        }
+        if self.state == "done" {
+            return None;
+        }
+        if let Some(rid) = self.latest_run_id() {
+            if let Some(rc) = self.run_claims.get(rid) {
+                if rc.is_active(now_epoch) {
+                    return Some((rc.note.as_str(), rc.at.as_str(), rc.until.as_str()));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn clear_claim(&mut self) -> bool {
+        let had = !self.claim_note.is_empty()
+            || !self.claim_at.is_empty()
+            || !self.claim_until.is_empty();
+        self.claim_note.clear();
+        self.claim_at.clear();
+        self.claim_until.clear();
+        had
+    }
+
+    pub fn clear_all_claims(&mut self) -> bool {
+        let had_item = self.clear_claim();
+        let had_runs = !self.run_claims.is_empty();
+        self.run_claims.clear();
+        had_item || had_runs
+    }
+
+    pub fn clear_claims_for_run(&mut self, rid: &str) -> bool {
+        let mut cleared = self.run_claims.remove(rid).is_some();
+        if self.matches_run(rid) && self.clear_claim() {
+            cleared = true;
+        }
+        cleared
+    }
+
     fn from_value(v: &Value) -> Option<Self> {
         let id = s(v, "id").trim().to_string();
         if id.is_empty() {
@@ -580,6 +836,21 @@ impl WorkItem {
                         .filter_map(|(k, val)| {
                             (!k.is_empty())
                                 .then(|| RunDeferral::from_value(val).map(|rd| (k.clone(), rd)))
+                                .flatten()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            claim_note: s(v, "claimNote").to_string(),
+            claim_at: s(v, "claimAt").to_string(),
+            claim_until: s(v, "claimUntil").to_string(),
+            run_claims: v["runClaims"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, val)| {
+                            (!k.is_empty())
+                                .then(|| RunClaim::from_value(val).map(|rc| (k.clone(), rc)))
                                 .flatten()
                         })
                         .collect()
@@ -664,6 +935,22 @@ impl WorkItem {
                 m.insert(rid.clone(), rd.to_json());
             }
             obj["runDefers"] = Value::Object(m);
+        }
+        if !self.claim_note.is_empty() {
+            obj["claimNote"] = json!(self.claim_note);
+        }
+        if !self.claim_at.is_empty() {
+            obj["claimAt"] = json!(self.claim_at);
+        }
+        if !self.claim_until.is_empty() {
+            obj["claimUntil"] = json!(self.claim_until);
+        }
+        if !self.run_claims.is_empty() {
+            let mut m = serde_json::Map::new();
+            for (rid, rc) in &self.run_claims {
+                m.insert(rid.clone(), rc.to_json());
+            }
+            obj["runClaims"] = Value::Object(m);
         }
         if !self.last_reminded_at.is_empty() {
             obj["lastRemindedAt"] = json!(self.last_reminded_at);
@@ -1485,6 +1772,12 @@ fn is_zero_change_delivered(rdir: &Path, meta: &Value, sum: &Value) -> bool {
         && delivered_pending_files(rdir, meta, sum) == 0
 }
 
+fn run_slug_part(rid: &str) -> Option<&str> {
+    let (_, rest) = rid.split_once('-')?;
+    let (_, slug) = rest.split_once('-')?;
+    (!slug.is_empty()).then_some(slug)
+}
+
 fn find_run_dir(run_ref: &str, preferred_dirs: &BTreeMap<String, String>, state: &Path) -> Option<PathBuf> {
     if let Some(p) = find_live_run_dir(run_ref, preferred_dirs, state) {
         return Some(p);
@@ -1495,6 +1788,119 @@ fn find_run_dir(run_ref: &str, preferred_dirs: &BTreeMap<String, String>, state:
         }
     }
     None
+}
+
+/// Resolve a user-supplied run reference (with optional `R:` prefix) across live runs in the
+/// current repository and all registered repositories. Supports full run IDs, unique prefixes
+/// (on either the full run ID or its trailing slug), unique names, and unique substrings.
+fn resolve_run_ref_checked(raw: &str, state: &Path) -> Res<PathBuf> {
+    let needle = raw.strip_prefix("R:").unwrap_or(raw).trim();
+    if needle.is_empty() {
+        return Err(format!(
+            "work item or run '{raw}' not found (list with: delegate work --all)"
+        ));
+    }
+
+    let mut all_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut push_dir = |p: PathBuf| {
+        if !p.join("meta.json").is_file() || is_archived_run_dir(&p) {
+            return;
+        }
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !seen_canon.insert(canon) {
+            return;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if !fname.is_empty() {
+            all_dirs.push((fname, p));
+        }
+    };
+
+    for p in runs::all_runs() {
+        push_dir(p);
+    }
+    for p in crate::launch::machine_runs(state) {
+        push_dir(p);
+    }
+    for (_, runs_dir) in registered_repo_runs(state) {
+        if let Ok(rd) = fs::read_dir(&runs_dir) {
+            for ent in rd.flatten() {
+                push_dir(ent.path());
+            }
+        }
+    }
+
+    // 1. Exact directory name or meta.run match
+    for (fname, p) in &all_dirs {
+        if fname == needle {
+            return Ok(p.clone());
+        }
+    }
+    // 2. Exact meta.name match
+    let exact_name: Vec<&(String, PathBuf)> = all_dirs
+        .iter()
+        .filter(|(_, p)| s(&json(p.join("meta.json")), "name") == needle)
+        .collect();
+    if exact_name.len() == 1 {
+        return Ok(exact_name[0].1.clone());
+    }
+    // 3. Unique prefix match on full run id OR trailing slug
+    let prefix_matches: Vec<&(String, PathBuf)> = all_dirs
+        .iter()
+        .filter(|(fname, _)| {
+            fname.starts_with(needle)
+                || run_slug_part(fname).is_some_and(|sl| sl.starts_with(needle))
+        })
+        .collect();
+    if prefix_matches.len() == 1 {
+        return Ok(prefix_matches[0].1.clone());
+    }
+    if prefix_matches.len() > 1 {
+        let preview: Vec<&str> = prefix_matches
+            .iter()
+            .take(4)
+            .map(|(f, _)| f.as_str())
+            .collect();
+        return Err(format!(
+            "ambiguous run prefix '{raw}' ({} matches: {}; pass a longer prefix or full run id)",
+            prefix_matches.len(),
+            preview.join(", ")
+        ));
+    }
+    // 4. Unique substring match on directory name
+    let sub_matches: Vec<&(String, PathBuf)> = all_dirs
+        .iter()
+        .filter(|(fname, _)| fname.contains(needle))
+        .collect();
+    if sub_matches.len() == 1 {
+        return Ok(sub_matches[0].1.clone());
+    }
+    if sub_matches.len() > 1 {
+        let preview: Vec<&str> = sub_matches
+            .iter()
+            .take(4)
+            .map(|(f, _)| f.as_str())
+            .collect();
+        return Err(format!(
+            "ambiguous run reference '{raw}' ({} matches: {}; pass a longer prefix or full run id)",
+            sub_matches.len(),
+            preview.join(", ")
+        ));
+    }
+    // 5. Fallback to runs::resolve_head (handles archived/local refs)
+    if let Ok(p) = runs::resolve_head(needle) {
+        if p.join("meta.json").is_file() {
+            return Ok(p);
+        }
+    }
+    Err(format!(
+        "work item or run '{raw}' not found (list with: delegate work --all)"
+    ))
 }
 
 fn run_id_matches(candidate: &str, needle: &str) -> bool {
@@ -2671,6 +3077,89 @@ fn reconcile_all_locked(state: &Path, items: &mut [WorkItem]) -> ReconcileOutcom
     reconcile_all_locked_full(state, items, None, None, true)
 }
 
+fn is_adopted_scout_run(
+    rid: &str,
+    rdir: &Path,
+    meta: &Value,
+    sum: &Value,
+    sibling_adopted_writer: Option<&str>,
+) -> Option<String> {
+    let explicit = s(meta, "scoutAdoptedBy").trim();
+    if !explicit.is_empty() {
+        return Some(explicit.to_string());
+    }
+    let sum_explicit = s(sum, "scoutAdoptedBy").trim();
+    if !sum_explicit.is_empty() {
+        return Some(sum_explicit.to_string());
+    }
+    if b(sum, "scoutAdopted") {
+        return Some(String::new());
+    }
+    if let Some(w) = sibling_adopted_writer {
+        return Some(w.to_string());
+    }
+    let mode = s(meta, "mode");
+    let name = s(meta, "name");
+    let looks_like_two_step_scout = mode == "read-only"
+        && (b(meta, "scoutForWrite") || name.starts_with("探路-"));
+    if looks_like_two_step_scout
+        && (!s(meta, "repliedAt").trim().is_empty()
+            || (rdir.join(".delivered").exists() && !s(meta, "resultReadAt").trim().is_empty()))
+    {
+        return Some(String::new());
+    }
+    let _ = rid;
+    None
+}
+
+fn find_sibling_reply_child_and_scout_writer(
+    rid: &str,
+    rdir: &Path,
+) -> (Option<String>, Option<String>) {
+    let Some(parent_dir) = rdir.parent() else {
+        return (None, None);
+    };
+    let Ok(rd) = fs::read_dir(parent_dir) else {
+        return (None, None);
+    };
+    let mut reply_child: Option<String> = None;
+    let mut scout_writer: Option<String> = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p == rdir || !p.join("meta.json").is_file() {
+            continue;
+        }
+        let m = json(p.join("meta.json"));
+        let cand_id = events::run_id_for(&p, &m);
+        if reply_child.is_none() && s(&m, "parent") == rid && !cand_id.is_empty() {
+            reply_child = Some(cand_id.clone());
+        }
+        if scout_writer.is_none() {
+            let sr = {
+                let d = s(&m, "scoutRun");
+                if !d.is_empty() {
+                    d
+                } else {
+                    s(&m["scout"], "run")
+                }
+            };
+            if sr == rid && !cand_id.is_empty() {
+                // Writer adopted the map unless it is still blocked on un-replied scoutQuestion.
+                let unanswered_scout_q =
+                    b(&m, "scoutQuestion") && s(&m, "repliedAt").trim().is_empty();
+                let map_accepted = s(&m["scout"], "status") == "accepted" || !unanswered_scout_q;
+                if map_accepted && !unanswered_scout_q {
+                    scout_writer = Some(cand_id);
+                }
+            }
+        }
+        if reply_child.is_some() && scout_writer.is_some() {
+            break;
+        }
+    }
+    (reply_child, scout_writer)
+}
+
 fn reconcile_all_locked_with_prefetch(
     state: &Path,
     items: &mut [WorkItem],
@@ -2726,6 +3215,25 @@ fn reconcile_all_locked_full(
                 continue;
             }
 
+            // 0. Check expired claims (re-surface as reminder; never a hard cap).
+            if !item.claim_note.is_empty() && !item.claim_until.is_empty() {
+                if let Some(until_ts) = parse_iso_or_date_epoch(&item.claim_until) {
+                    if now_epoch >= until_ts {
+                        item.clear_claim();
+                        item.updated_at = now_iso.clone();
+                        out.changed = true;
+                    }
+                }
+            }
+            if !item.run_claims.is_empty() {
+                let before = item.run_claims.len();
+                item.run_claims.retain(|_, rc| rc.is_active(now_epoch));
+                if item.run_claims.len() != before {
+                    item.updated_at = now_iso.clone();
+                    out.changed = true;
+                }
+            }
+
             // 1. Check deferred expiry first
             if item.state == "deferred" {
                 if let Some(until_ts) = parse_iso_or_date_epoch(&item.defer_until) {
@@ -2744,7 +3252,8 @@ fn reconcile_all_locked_full(
             // 2. Inspect latest live (uncleaned) run, if any.
             let mut live_state: Option<String> = None;
             let mut live_zero_change_delivered = false;
-            if let Some((_, rdir)) = latest_live_run_excluding(item, state, exclude_run) {
+            let mut auto_closed_this_item = false;
+            if let Some((live_rid, rdir)) = latest_live_run_excluding(item, state, exclude_run) {
                 let st = runs::state(&rdir);
                 let meta = json(rdir.join("meta.json"));
                 let sum = json(rdir.join("summary.json"));
@@ -2756,47 +3265,124 @@ fn reconcile_all_locked_full(
                     }
                 } else {
                     let is_applied = rdir.join(".applied").exists() || rdir.join(".applied-cleaned").exists();
-                    let is_question = b(&sum, "question");
-                    let review_verdict = {
-                        let rf = json(rdir.join("review.json"));
-                        if rf.is_object() {
-                            s(&rf, "verdict").to_string()
+                    let (sibling_child, sibling_scout_writer) =
+                        find_sibling_reply_child_and_scout_writer(&live_rid, &rdir);
+                    let adopted_writer = is_adopted_scout_run(
+                        &live_rid,
+                        &rdir,
+                        &meta,
+                        &sum,
+                        sibling_scout_writer.as_deref(),
+                    );
+                    let replied_by = {
+                        let rb = s(&meta, "repliedBy").trim();
+                        if !rb.is_empty() {
+                            Some(rb.to_string())
                         } else {
-                            s(&sum["review"], "verdict").to_string()
+                            sibling_child
                         }
                     };
-                    if is_question
-                        || b(&sum, "policyRefused")
-                        || review_verdict == "NEEDS_CONTROLLER"
-                        || matches!(
-                            st.as_str(),
-                            "rejected" | "failed" | "launch_failed" | "malformed" | "timeout" | "stalled" | "killed" | "crashed"
-                        )
-                    {
-                        if !is_applied {
-                            live_state = Some("attention".into());
+                    let is_replied = !s(&meta, "repliedAt").trim().is_empty() || replied_by.is_some();
+
+                    if let Some(writer_id) = adopted_writer {
+                        if item.owner.is_none()
+                            && !item.has_open_closure()
+                            && item.active_claim(now_epoch).is_none()
+                        {
+                            item.closed_kind = "auto".into();
+                            item.close_evidence = if writer_id.is_empty() {
+                                "地图已采用".into()
+                            } else {
+                                format!("地图已采用（{writer_id}）")
+                            };
+                            item.defer_streak = 0;
+                            item.clear_all_claims();
+                            item.set_state("done", &now_iso);
+                            any_auto_closed = true;
+                            auto_closed_this_item = true;
+                            out.changed = true;
                         }
-                    } else if st == "blocked_mainline" && !is_applied {
-                        live_state = Some("blocked".into());
-                    } else if st == "delivered" && !is_applied && s(&meta, "mode") == "write" {
-                        if delivered_pending_files(&rdir, &meta, &sum) > 0 {
-                            live_state = Some("attention".into());
-                        } else {
-                            // Zero-change delivery needs no merge; let wait_on take precedence,
-                            // otherwise show as 已收取 in verify.
-                            live_zero_change_delivered = true;
-                        }
-                    } else if st == "answered"
-                        && !rdir.join(".delivered").exists()
-                        && s(&meta, "resultReadAt").is_empty()
+                    } else if is_replied
+                        && item.origin == "materialize"
+                        && item.owner.is_none()
+                        && !item.has_open_closure()
+                        && item.active_claim(now_epoch).is_none()
                     {
-                        live_state = Some("attention".into());
-                    } else if is_applied && !item.applied {
-                        item.applied = true;
+                        item.closed_kind = "auto".into();
+                        item.close_evidence = match replied_by {
+                            Some(cid) if !cid.is_empty() => format!("replied -> {cid}"),
+                            _ => format!("replied {live_rid}"),
+                        };
+                        item.defer_streak = 0;
+                        item.clear_all_claims();
+                        item.set_state("done", &now_iso);
                         any_auto_closed = true;
+                        auto_closed_this_item = true;
                         out.changed = true;
+                    } else {
+                        let is_question = b(&sum, "question") && !is_replied;
+                        let review_verdict = {
+                            let rf = json(rdir.join("review.json"));
+                            if rf.is_object() {
+                                s(&rf, "verdict").to_string()
+                            } else {
+                                s(&sum["review"], "verdict").to_string()
+                            }
+                        };
+                        if is_question
+                            || b(&sum, "policyRefused")
+                            || review_verdict == "NEEDS_CONTROLLER"
+                            || matches!(
+                                st.as_str(),
+                                "rejected" | "failed" | "launch_failed" | "malformed" | "timeout" | "stalled" | "killed" | "crashed"
+                            )
+                        {
+                            if !is_applied && !is_replied {
+                                live_state = Some("attention".into());
+                            }
+                        } else if st == "blocked_mainline" && !is_applied {
+                            live_state = Some("blocked".into());
+                        } else if st == "delivered" && !is_applied && !is_replied && s(&meta, "mode") == "write" {
+                            if delivered_pending_files(&rdir, &meta, &sum) > 0 {
+                                live_state = Some("attention".into());
+                            } else {
+                                // Zero-change delivery needs no merge; let wait_on take precedence,
+                                // otherwise show as 已收取 in verify.
+                                live_zero_change_delivered = true;
+                            }
+                        } else if st == "answered"
+                            && !is_replied
+                            && !rdir.join(".delivered").exists()
+                            && s(&meta, "resultReadAt").is_empty()
+                        {
+                            live_state = Some("attention".into());
+                        } else if is_applied && !item.applied {
+                            item.applied = true;
+                            any_auto_closed = true;
+                            out.changed = true;
+                        }
                     }
                 }
+            } else if item.origin == "materialize"
+                && item.cleaned
+                && item.owner.is_none()
+                && !item.has_open_closure()
+                && item.wait_on.is_empty()
+                && item.active_claim(now_epoch).is_none()
+            {
+                let rid_label = item.latest_run_id().unwrap_or(&item.id).to_string();
+                item.closed_kind = "auto".into();
+                item.close_evidence = format!("cleaned {rid_label}");
+                item.defer_streak = 0;
+                item.clear_all_claims();
+                item.set_state("done", &now_iso);
+                any_auto_closed = true;
+                auto_closed_this_item = true;
+                out.changed = true;
+            }
+
+            if auto_closed_this_item {
+                continue;
             }
 
             if let Some(target_st) = live_state {
@@ -4067,8 +4653,11 @@ fn other_active_or_question_run_reasons(
         if runs::active(&st) {
             reasons.push(format!("仍有在跑中的运行 {}", short_run_id(other_rid)));
         } else {
+            let meta = json(rdir.join("meta.json"));
             let sum = json(rdir.join("summary.json"));
-            if b(&sum, "question") {
+            let is_replied = !s(&meta, "repliedAt").trim().is_empty();
+            let is_adopted = !s(&meta, "scoutAdoptedBy").trim().is_empty() || b(&sum, "scoutAdopted");
+            if b(&sum, "question") && !is_replied && !is_adopted {
                 reasons.push(format!("仍有提问中的运行 {}", short_run_id(other_rid)));
             }
         }
@@ -4230,9 +4819,12 @@ pub fn on_runs_applied_with_options(
             w.applied = true;
             w.defer_streak = 0;
             w.run_defers.remove(&er.rid);
+            w.clear_claims_for_run(&er.rid);
             for cid in &er.chain_ids {
                 w.run_defers.remove(cid);
+                w.clear_claims_for_run(cid);
             }
+            w.clear_claim();
             if let Some(dir) = &er.rdir {
                 w.add_run(&er.rid, Some(dir), None);
             }
@@ -4306,6 +4898,7 @@ pub fn on_runs_applied_with_options(
                         .is_some_and(|e| e.committed);
                     w.applied = true;
                     w.defer_streak = 0;
+                    w.clear_all_claims();
                     w.closed_kind = "closed".into();
                     w.close_evidence = format_apply_evidence(first_rid, first_head, first_committed);
                     w.set_state("done", &now_iso);
@@ -4764,6 +5357,7 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
             if is_applied {
                 entry.applied = true;
             }
+            entry.clear_claims_for_run(&rid);
             let others_live = entry.runs.iter().any(|other| {
                 other != &rid
                     && parent_dir.is_some_and(|p| {
@@ -4773,6 +5367,7 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
             });
             if !others_live {
                 entry.cleaned = true;
+                entry.clear_all_claims();
             }
             entry.updated_at = now_iso;
             changed = true;
@@ -4818,6 +5413,189 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Called after `delegate reply` (including `reply --now`) launches `child` from `parent`.
+/// - Clears any active claim/defer on `parent` (and its reply chain).
+/// - For materialized work items covering only the previous round (without explicit `workId`
+///   carry-over or open closure), automatically closes the item as `done` with `child` as evidence.
+/// - For explicit work items (`workId` carried over or `origin != "materialize"`), attaches `child`
+///   and reconciles state (`active`).
+pub fn on_run_replied(parent: &Path, child: &Path) {
+    let state = state_dir();
+    if !work_path(&state).is_file() {
+        return;
+    }
+    let parent_meta = json(parent.join("meta.json"));
+    let child_meta = json(child.join("meta.json"));
+    let parent_id = events::run_id_for(parent, &parent_meta);
+    let child_id = events::run_id_for(child, &child_meta);
+    let parent_wid = s(&parent_meta, "workId").to_string();
+    let child_wid = s(&child_meta, "workId").to_string();
+    let repo = events::repo_for_meta(&child_meta);
+    let chain_ids = run_chain_ids_from_dir(parent, &state);
+
+    let prefetch = prefetch_reconcile_for_state(&state, &[]);
+    let outcome = {
+        let Ok(_guard) = crate::locks::acquire_state(&state) else {
+            return;
+        };
+        let mut items = load_raw(&state);
+        let now_iso = iso();
+        let mut changed = false;
+        for w in &mut items {
+            if w.state == "done" {
+                continue;
+            }
+            let matched = (!parent_wid.is_empty() && w.id == parent_wid)
+                || (!child_wid.is_empty() && w.id == child_wid)
+                || w.matches_run(&parent_id)
+                || chain_ids.iter().any(|cid| w.matches_run(cid));
+            if !matched {
+                continue;
+            }
+            let mut item_changed = w.clear_claims_for_run(&parent_id);
+            for cid in &chain_ids {
+                if w.clear_claims_for_run(cid) {
+                    item_changed = true;
+                }
+                if w.run_defers.remove(cid).is_some() {
+                    item_changed = true;
+                }
+            }
+            if w.run_defers.remove(&parent_id).is_some() {
+                item_changed = true;
+            }
+            if w.clear_claim() {
+                item_changed = true;
+            }
+            let is_explicit_tracking = (!child_wid.is_empty() && w.id == child_wid)
+                || (!parent_wid.is_empty() && w.id == parent_wid)
+                || w.origin != "materialize";
+            if !is_explicit_tracking && w.owner.is_none() && !w.has_open_closure() {
+                w.closed_kind = "auto".into();
+                w.close_evidence = if !child_id.is_empty() {
+                    format!("replied -> {child_id}")
+                } else {
+                    format!("replied {parent_id}")
+                };
+                w.defer_streak = 0;
+                w.defer_until.clear();
+                w.clear_all_claims();
+                w.set_state("done", &now_iso);
+                item_changed = true;
+            } else {
+                if !child_id.is_empty() {
+                    w.add_run(&child_id, Some(child), (!repo.is_empty()).then_some(repo.as_str()));
+                    item_changed = true;
+                }
+                if w.state == "deferred" {
+                    w.defer_until.clear();
+                    item_changed = true;
+                }
+            }
+            if item_changed {
+                w.updated_at = now_iso.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            let o = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+            let _ = save_raw(&state, &items);
+            Some(o)
+        } else {
+            None
+        }
+    };
+    if let Some(o) = &outcome {
+        let _ = emit_reconcile_events_and_dispatch(&state, o);
+    }
+}
+
+/// Called by `delegate stop` to clear any active claim on the stopped run / work item.
+pub fn on_run_stopped(run: &Path) {
+    let state = state_dir();
+    if !work_path(&state).is_file() {
+        return;
+    }
+    let meta = json(run.join("meta.json"));
+    let rid = events::run_id_for(run, &meta);
+    let wid = s(&meta, "workId").to_string();
+    let chain_ids = run_chain_ids_from_dir(run, &state);
+    let Ok(_guard) = crate::locks::acquire_state(&state) else {
+        return;
+    };
+    let mut items = load_raw(&state);
+    let now_iso = iso();
+    let mut changed = false;
+    for w in &mut items {
+        if w.state == "done" {
+            continue;
+        }
+        let matched = (!wid.is_empty() && w.id == wid)
+            || w.matches_run(&rid)
+            || chain_ids.iter().any(|cid| w.matches_run(cid));
+        if !matched {
+            continue;
+        }
+        let mut item_changed = w.clear_claims_for_run(&rid);
+        for cid in &chain_ids {
+            if w.clear_claims_for_run(cid) {
+                item_changed = true;
+            }
+        }
+        if w.clear_claim() {
+            item_changed = true;
+        }
+        if item_changed {
+            w.updated_at = now_iso.clone();
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_raw(&state, &items);
+    }
+}
+
+/// Called when a two-step write run adopts a scout run's map; auto-closes any open work item
+/// attached to the scout run with evidence `地图已采用`.
+pub fn on_scout_adopted(scout_dir: &Path, writer_id: Option<&str>) {
+    let state = state_dir();
+    if !work_path(&state).is_file() {
+        return;
+    }
+    let smeta = json(scout_dir.join("meta.json"));
+    let sid = events::run_id_for(scout_dir, &smeta);
+    if sid.is_empty() {
+        return;
+    }
+    let Ok(_guard) = crate::locks::acquire_state(&state) else {
+        return;
+    };
+    let mut items = load_raw(&state);
+    let now_iso = iso();
+    let mut changed = false;
+    for w in &mut items {
+        if w.state == "done" || w.owner.is_some() || w.has_open_closure() {
+            continue;
+        }
+        if !w.matches_run(&sid) {
+            continue;
+        }
+        w.closed_kind = "auto".into();
+        w.close_evidence = match writer_id.filter(|id| !id.trim().is_empty()) {
+            Some(wid) => format!("地图已采用（{wid}）"),
+            None => "地图已采用".into(),
+        };
+        w.defer_streak = 0;
+        w.defer_until.clear();
+        w.clear_all_claims();
+        w.set_state("done", &now_iso);
+        changed = true;
+    }
+    if changed {
+        let _ = save_raw(&state, &items);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5192,6 +5970,7 @@ pub(crate) struct TableRow {
     is_ephemeral: bool,
     run_id: String,
     missing_class: bool,
+    is_claimed: bool,
 }
 
 fn state_priority(st: &str) -> u8 {
@@ -5217,6 +5996,9 @@ fn focus_for_item(item: &WorkItem, all_items: &[WorkItem], state: &Path, now_epo
 }
 
 fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, now_epoch: i64) -> String {
+    if let Some((note, at, _until)) = item.active_claim_for_latest_or_item(now_epoch) {
+        return active_claim_label(note, at, now_epoch);
+    }
     if let Some(ow) = &item.owner {
         if item.state == "done" {
             return if item.closed_kind == "dropped" {
@@ -5258,11 +6040,15 @@ fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, no
         "attention" => {
             if let Some((rid, rdir)) = latest_live_run(item, state) {
                 let st = runs::state(&rdir);
+                let meta = json(rdir.join("meta.json"));
                 let sum = json(rdir.join("summary.json"));
+                let is_replied = !s(&meta, "repliedAt").trim().is_empty();
+                let is_adopted =
+                    !s(&meta, "scoutAdoptedBy").trim().is_empty() || b(&sum, "scoutAdopted");
                 if rdir.join("stall-warning.json").is_file() {
                     return format!("run {} 卡住提醒", short_run_id(&rid));
                 }
-                if b(&sum, "question") {
+                if b(&sum, "question") && !is_replied && !is_adopted {
                     return format!("run {} 提问等决定", short_run_id(&rid));
                 }
                 let review_v = {
@@ -5405,21 +6191,20 @@ fn next_action_for(item: &WorkItem, _all_items: &[WorkItem], state: &Path) -> St
             if let Some((rid, rdir)) = latest_live_run(item, state) {
                 let st = runs::state(&rdir);
                 let sum = json(rdir.join("summary.json"));
-                let short = short_run_id(&rid);
                 if b(&sum, "question") {
-                    return format!("reply {short} \"…\"");
+                    return format!("reply {rid} \"…\"");
                 }
                 if st == "delivered" {
                     let meta = json(rdir.join("meta.json"));
                     if delivered_pending_files(&rdir, &meta, &sum) == 0 {
-                        return format!("result {short}");
+                        return format!("result {rid}");
                     }
-                    return format!("apply {short}");
+                    return format!("apply {rid}");
                 }
                 if st == "answered" {
-                    return format!("result {short}");
+                    return format!("result {rid}");
                 }
-                return format!("status {short}");
+                return format!("status {rid}");
             }
             format!("work show {}", item.id)
         }
@@ -5440,7 +6225,7 @@ fn next_action_for(item: &WorkItem, _all_items: &[WorkItem], state: &Path) -> St
         "verify" => format!("work close {} --evidence \"…\"", item.id),
         "active" => {
             if let Some((rid, _)) = latest_live_run(item, state) {
-                format!("wait {}", short_run_id(&rid))
+                format!("wait {rid}")
             } else {
                 "wait".into()
             }
@@ -5459,18 +6244,31 @@ fn next_action_for(item: &WorkItem, _all_items: &[WorkItem], state: &Path) -> St
 }
 
 fn short_run_id(rid: &str) -> String {
-    if rid.len() <= 16 {
-        return rid.to_string();
+    if let Some(slug) = run_slug_part(rid) {
+        if slug.chars().count() >= 4 {
+            return slug.to_string();
+        }
     }
-    // Format is usually YYYYMMDD-HHMMSS-<slug>: return trailing slug if >= 4 chars
-    if let Some((_, rest)) = rid.split_once('-') {
-        if let Some((_, slug)) = rest.split_once('-') {
-            if slug.chars().count() >= 4 {
-                return clip_chars(slug, 14);
+    rid.to_string()
+}
+
+/// Return a pasteable, never-truncated run reference guaranteed to resolve uniquely against
+/// `all_rids`: prefers the full trailing slug when unique across all live runs, otherwise the
+/// complete run ID.
+fn run_ref_for_command(rid: &str, all_rids: &[String]) -> String {
+    if let Some(slug) = run_slug_part(rid) {
+        if slug.chars().count() >= 4 {
+            let unique = all_rids
+                .iter()
+                .filter(|other| other.contains(slug))
+                .count()
+                == 1;
+            if unique {
+                return slug.to_string();
             }
         }
     }
-    clip_chars(rid, 14)
+    rid.to_string()
 }
 
 /// Extra metadata captured alongside each ephemeral run row for unified snapshot projection.
@@ -5502,6 +6300,11 @@ fn ephemeral_run_rows_with_info(
     let mut run_infos: HashMap<String, EphemeralRunInfo> = HashMap::new();
     let mut seen_run = HashSet::new();
 
+    // First pass across all registered repositories: collect live run directories and machine-wide
+    // run IDs so `run_ref_for_command` guarantees cross-repo uniqueness (matching
+    // `resolve_run_ref_checked`, which searches every registered repository).
+    let mut repo_batches: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut all_machine_rids: Vec<String> = Vec::new();
     for (repo_root, runs_dir) in registered_repo_runs(state) {
         if !runs_dir.is_dir() {
             continue;
@@ -5511,6 +6314,11 @@ fn ephemeral_run_rows_with_info(
             for ent in rd.flatten() {
                 let p = ent.path();
                 if p.join("meta.json").is_file() {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        if !name.is_empty() {
+                            all_machine_rids.push(name.to_string());
+                        }
+                    }
                     repo_runs.push(p);
                 }
             }
@@ -5519,10 +6327,14 @@ fn ephemeral_run_rows_with_info(
             continue;
         }
         repo_runs.sort();
+        repo_batches.push((repo_root, repo_runs));
+    }
 
+    for (repo_root, repo_runs) in repo_batches {
         // Single pass: read each run's meta.json ONCE to avoid O(N^2) chain scans.
         let mut metas: Vec<(PathBuf, String, Value)> = Vec::with_capacity(repo_runs.len());
         let mut parents: HashSet<String> = HashSet::new();
+        let mut adopted_scouts: HashMap<String, String> = HashMap::new();
         let mut by_id: HashMap<String, usize> = HashMap::with_capacity(repo_runs.len());
         for r in repo_runs {
             let meta = json(r.join("meta.json"));
@@ -5530,6 +6342,23 @@ fn ephemeral_run_rows_with_info(
             let p = s(&meta, "parent");
             if !p.is_empty() {
                 parents.insert(p.to_string());
+            }
+            let sr = {
+                let d = s(&meta, "scoutRun");
+                if !d.is_empty() {
+                    d
+                } else {
+                    s(&meta["scout"], "run")
+                }
+            };
+            if !sr.is_empty() && !rid.is_empty() {
+                let unanswered_scout_q =
+                    b(&meta, "scoutQuestion") && s(&meta, "repliedAt").trim().is_empty();
+                let map_accepted =
+                    s(&meta["scout"], "status") == "accepted" || !unanswered_scout_q;
+                if map_accepted && !unanswered_scout_q {
+                    adopted_scouts.insert(sr.to_string(), rid.clone());
+                }
             }
             let idx = metas.len();
             if !rid.is_empty() {
@@ -5583,15 +6412,25 @@ fn ephemeral_run_rows_with_info(
             let st = runs::state(r);
             let sum = json(r.join("summary.json"));
             let is_applied = r.join(".applied").exists() || r.join(".applied-cleaned").exists();
-            let is_question = b(&sum, "question");
+            let is_replied = !s(meta, "repliedAt").trim().is_empty() || parents.contains(rid);
+            let is_adopted_scout = is_adopted_scout_run(
+                rid,
+                r,
+                meta,
+                &sum,
+                adopted_scouts.get(rid).map(String::as_str),
+            )
+            .is_some();
+            let is_question = b(&sum, "question") && !is_replied && !is_adopted_scout;
 
+            let cmd_ref = run_ref_for_command(rid, &all_machine_rids);
             let (work_state, focus, next) = if runs::active(&st) {
                 let elapsed = format_age(s(meta, "startedAt"), now_epoch);
                 if r.join("stall-warning.json").is_file() {
                     (
                         "attention".to_string(),
                         format!("卡住提醒 {elapsed}"),
-                        format!("status {}", short_run_id(rid)),
+                        format!("status {cmd_ref}"),
                     )
                 } else {
                     (
@@ -5606,16 +6445,16 @@ fn ephemeral_run_rows_with_info(
                                 "运行中"
                             }
                         ),
-                        format!("wait {}", short_run_id(rid)),
+                        format!("wait {cmd_ref}"),
                     )
                 }
-            } else if is_applied {
+            } else if is_applied || is_adopted_scout {
                 continue;
             } else if is_question {
                 (
                     "attention".to_string(),
                     "提问等决定".to_string(),
-                    format!("reply {} \"…\"", short_run_id(rid)),
+                    format!("reply {cmd_ref} \"…\""),
                 )
             } else if st == "delivered" && s(meta, "mode") == "write" {
                 let files = delivered_pending_files(r, meta, &sum);
@@ -5626,42 +6465,42 @@ fn ephemeral_run_rows_with_info(
                     (
                         "verify".to_string(),
                         "已收取".to_string(),
-                        format!("clean {}", short_run_id(rid)),
+                        format!("clean {cmd_ref}"),
                     )
                 } else {
                     (
                         "attention".to_string(),
                         format!("待合 +{files}f"),
-                        format!("apply {}", short_run_id(rid)),
+                        format!("apply {cmd_ref}"),
                     )
                 }
             } else if st == "answered"
+                && !is_replied
                 && !r.join(".delivered").exists()
                 && s(meta, "resultReadAt").is_empty()
             {
                 (
                     "attention".to_string(),
                     "有新答复".to_string(),
-                    format!("result {}", short_run_id(rid)),
+                    format!("result {cmd_ref}"),
                 )
             } else if matches!(
                 st.as_str(),
                 "rejected" | "failed" | "launch_failed" | "malformed" | "timeout" | "stalled" | "crashed"
             ) {
-                if !s(meta, "resultReadAt").is_empty() {
+                if !s(meta, "resultReadAt").is_empty() || is_replied {
                     continue;
                 }
                 (
                     "attention".to_string(),
                     format!("异常 {st}"),
-                    format!("status {}", short_run_id(rid)),
+                    format!("status {cmd_ref}"),
                 )
             } else {
                 // Finished read-only run already read -> exits table cleanly!
                 continue;
             };
 
-            let short = short_run_id(rid);
             let started_at = s(meta, "startedAt").to_string();
             let updated_at = {
                 let fin = s(&sum, "finishedAt");
@@ -5681,7 +6520,7 @@ fn ephemeral_run_rows_with_info(
                 },
             );
             rows.push(TableRow {
-                id: format!("R:{short}"),
+                id: format!("R:{cmd_ref}"),
                 repo: repo_label.clone(),
                 title: chain_name,
                 state: work_state,
@@ -5690,6 +6529,7 @@ fn ephemeral_run_rows_with_info(
                 is_ephemeral: true,
                 run_id: rid.clone(),
                 missing_class: false,
+                is_claimed: false,
             });
         }
     }
@@ -5784,7 +6624,8 @@ fn clip_display_width(s: &str, max_w: usize) -> String {
     out
 }
 
-/// Detect terminal columns: explicit `COLUMNS` env -> TTY `TIOCGWINSZ` -> fallback 100.
+/// Detect terminal columns: explicit `COLUMNS` env -> TTY `TIOCGWINSZ` -> 200 when piped
+/// (so commands and run IDs in non-TTY output are never truncated with ellipses).
 fn detect_terminal_width() -> usize {
     if let Ok(raw) = std::env::var("COLUMNS") {
         if let Ok(n) = raw.trim().parse::<usize>() {
@@ -5802,7 +6643,7 @@ fn detect_terminal_width() -> usize {
             }
         }
     }
-    100
+    200
 }
 
 #[allow(dead_code)]
@@ -5848,24 +6689,20 @@ fn format_table_row_with_width(row: &TableRow, term_w: usize) -> String {
     let (title_s, focus_s, next_s) = if tw + fw + nw <= avail {
         (row.title.clone(), row.focus.clone(), row.next.clone())
     } else {
-        // Reserve space for focus and next first (capped when still overflowing), give rest to title.
-        let mut f_cap = fw.min((avail * 32 / 100).max(28));
-        let mut n_cap = nw.min((avail * 28 / 100).max(32));
-        let mut t_cap = avail.saturating_sub(f_cap + n_cap).max(20);
-        // Redistribute unused title budget back to focus and next.
+        // Keep executable `next` command untruncated so controllers can copy-paste verbatim;
+        // shrink `title` and `focus` within the remaining width.
+        let rem = avail.saturating_sub(nw);
+        let mut f_cap = fw.min((rem * 45 / 100).max(24));
+        let mut t_cap = rem.saturating_sub(f_cap).max(16);
         if tw < t_cap {
             let spare = t_cap - tw;
             t_cap = tw;
-            let f_need = fw.saturating_sub(f_cap);
-            let f_add = spare.min(f_need);
-            f_cap += f_add;
-            let spare2 = spare - f_add;
-            n_cap += spare2.min(nw.saturating_sub(n_cap));
+            f_cap += spare.min(fw.saturating_sub(f_cap));
         }
         (
             clip_display_width(&row.title, t_cap),
             clip_display_width(&row.focus, f_cap),
-            clip_display_width(&row.next, n_cap),
+            row.next.clone(),
         )
     };
 
@@ -5909,6 +6746,10 @@ fn render_layer0_summary_with_pulse(
         counts.get("verify").copied().unwrap_or(0),
         counts.get("active").copied().unwrap_or(0),
     );
+    let claimed_cnt = counts.get("claimed").copied().unwrap_or(0);
+    if claimed_cnt > 0 {
+        line.push_str(&format!(" · 处理中 {claimed_cnt}"));
+    }
     if let Some(dag) = dag_eta {
         if dag.write_chains > 0 || !dag.owner_blocked.is_empty() || dag.external_wait_count > 0 {
             line.push_str(&format!(" · {}", dag.headline));
@@ -6207,6 +7048,31 @@ fn render_card_with_eta(
                 format!(" — {}", f.anchor)
             };
             lines.push(format!("  {}. [{}] [{}] {}{}", i + 1, mark, f.kind, f.text, anc));
+        }
+    }
+    if let Some((note, at, until)) = item.active_claim(now_epoch) {
+        let label = active_claim_label(note, at, now_epoch);
+        let until_tag = if until.is_empty() {
+            String::new()
+        } else {
+            format!("，提醒至 {until}")
+        };
+        lines.push(format!("{label}{until_tag}（释放：delegate work unclaim {}）", item.id));
+    }
+    if !item.run_claims.is_empty() {
+        for (rid, rc) in &item.run_claims {
+            if rc.is_active(now_epoch) {
+                let label = active_claim_label(&rc.note, &rc.at, now_epoch);
+                lines.push(format!(
+                    "单 run 处理中：{} · {label}（提醒至 {}）",
+                    rid,
+                    if rc.until.is_empty() {
+                        "无期限"
+                    } else {
+                        rc.until.as_str()
+                    }
+                ));
+            }
         }
     }
     if item.state == "deferred" || !item.defer_reason.is_empty() {
@@ -6723,11 +7589,13 @@ pub fn command(args: &[String]) -> Res<i32> {
         "close" => close_cmd(rest),
         "drop" => drop_cmd(rest),
         "defer" => defer_cmd(rest),
+        "claim" => claim_cmd(rest),
+        "unclaim" => unclaim_cmd(rest),
         "ack-drop" => ack_drop_cmd(rest),
         "import-md" => import_md_cmd(rest),
         "import-dag" => import_dag_cmd(rest),
         other => Err(format!(
-            "unknown work subcommand: '{other}' (expected: list, show, add, wait, close, drop, defer, ack-drop, import-md, import-dag)"
+            "unknown work subcommand: '{other}' (expected: list, show, add, wait, close, drop, defer, claim, unclaim, ack-drop, import-md, import-dag)"
         )),
     }
 }
@@ -6841,7 +7709,8 @@ fn list_cmd(args: &[String]) -> Res<i32> {
             if show_all {
                 return r.state != "done";
             }
-            matches!(r.state.as_str(), "attention" | "ready" | "verify" | "active")
+            r.is_claimed
+                || matches!(r.state.as_str(), "attention" | "ready" | "verify" | "active")
         })
         .collect();
     visible.sort_by(|a, b| {
@@ -6882,6 +7751,10 @@ fn list_cmd(args: &[String]) -> Res<i32> {
                 obj["repoLabel"] = json!(r.repo);
                 obj["focus"] = json!(r.focus);
                 obj["next"] = json!(r.next);
+                if let Some((note, at, _)) = w.active_claim_for_latest_or_item(now_epoch) {
+                    obj["claimed"] = json!(true);
+                    obj["claimLabel"] = json!(active_claim_label(note, at, now_epoch));
+                }
                 if let Some(ie) = item_eta_by_id.get(w.id.as_str()) {
                     obj["eta"] = ie.to_json();
                 }
@@ -6895,6 +7768,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
             "active": counts.get("active").copied().unwrap_or(0),
             "blocked": counts.get("blocked").copied().unwrap_or(0),
             "deferred": counts.get("deferred").copied().unwrap_or(0),
+            "claimed": counts.get("claimed").copied().unwrap_or(0),
             "done": counts.get("done").copied().unwrap_or(0),
             "ownerOpen": work_pulse.owner_open,
             "activePool": work_pulse.active_pool,
@@ -6986,16 +7860,6 @@ pub(crate) struct UnifiedWorkView {
     pub(crate) snapshot_items_json: Vec<Value>,
 }
 
-/// Strictly read-only, zero-lock loader of non-done work items as JSON Values
-/// for shared `pulse::split_pending_runs` alignment in `delegate status`.
-pub(crate) fn load_open_work_json_readonly(state: &Path) -> Vec<Value> {
-    load_readonly_in(state)
-        .into_iter()
-        .filter(|w| w.state != "done")
-        .map(|w| w.to_json())
-        .collect()
-}
-
 pub(crate) fn build_unified_work_view(
     items: Vec<WorkItem>,
     state: &Path,
@@ -7046,10 +7910,18 @@ pub(crate) fn build_unified_work_view(
     let mut all_rows: Vec<TableRow> = items
         .iter()
         .map(|w| {
+            let active_claim_opt = w.active_claim_for_latest_or_item(now_epoch);
+            let is_claimed = active_claim_opt.is_some();
             let base_focus = focus_for_item(w, &items, state, now_epoch);
-            let next_act = next_action_for(w, &items, state);
+            let next_act = if is_claimed {
+                format!("work unclaim {}", w.id)
+            } else {
+                next_action_for(w, &items, state)
+            };
             let repo_lbl = w.repo_label();
-            let focus = if w.owner.is_none() {
+            let focus = if is_claimed {
+                base_focus.clone()
+            } else if w.owner.is_none() {
                 if let Some(ie) = item_eta_by_id.get(w.id.as_str()) {
                     embed_focus_eta(&base_focus, &w.state, &ie.focus_badge)
                 } else {
@@ -7063,6 +7935,19 @@ pub(crate) fn build_unified_work_view(
                 obj["repoLabel"] = json!(repo_lbl);
                 obj["focus"] = json!(base_focus);
                 obj["next"] = json!(next_act);
+                if let Some((note, at, until)) = active_claim_opt {
+                    obj["claimed"] = json!(true);
+                    obj["claimLabel"] = json!(active_claim_label(note, at, now_epoch));
+                    if !until.is_empty() {
+                        obj["claimUntil"] = json!(until);
+                    }
+                    if !note.is_empty() {
+                        obj["claimNote"] = json!(note);
+                    }
+                    if !at.is_empty() {
+                        obj["claimAt"] = json!(at);
+                    }
+                }
                 let is_closed = w.state == "done" || w.closed_kind == "dropped";
                 if !is_closed && !w.wait_on.is_empty() {
                     obj["waitOnStatus"] = json!(w
@@ -7117,6 +8002,7 @@ pub(crate) fn build_unified_work_view(
                 is_ephemeral: false,
                 run_id: w.latest_run_id().unwrap_or("").to_string(),
                 missing_class: w.is_missing_class(),
+                is_claimed,
             }
         })
         .collect();
@@ -7159,6 +8045,10 @@ pub(crate) fn build_unified_work_view(
 
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
     for r in &all_rows {
+        if r.is_claimed && r.state != "done" {
+            *counts.entry("claimed").or_insert(0) += 1;
+            continue;
+        }
         for &st in &STATES {
             if r.state == st {
                 *counts.entry(st).or_insert(0) += 1;
@@ -7582,14 +8472,8 @@ fn show_cmd(args: &[String]) -> Res<i32> {
         return Ok(0);
     }
 
-    // Support `R:<short>` or bare run id
-    let run_ref = raw.strip_prefix("R:").unwrap_or(&raw);
-    let empty_dirs = BTreeMap::new();
-    let Some(rdir) = find_run_dir(run_ref, &empty_dirs, &state) else {
-        return Err(format!(
-            "work item or run '{raw}' not found (list with: delegate work --all)"
-        ));
-    };
+    // Support `R:<ref>`, full run id, or unique run prefix
+    let rdir = resolve_run_ref_checked(&raw, &state)?;
     let mut st = runs::status(&rdir);
     let eta_model = crate::speed::load_or_refresh_eta_model_in(&state, now_epoch, true);
     let eta_ctx = crate::eta::LiveContext::capture(&state, now_epoch, std::slice::from_ref(&rdir));
@@ -8680,6 +9564,60 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
     Ok(0)
 }
 
+/// When a work item (or direct run) is explicitly closed or dropped, mark every live non-archived
+/// run associated with it as resolved (`workClosedAt` in `meta.json`, clearing any lingering
+/// `question` flag in `summary.json`, marking `.delivered` and `resultReadAt`, and updating the
+/// index) so `status`, TUI, and Stop hook stop nagging about resolved questions/items.
+fn mark_work_closed_runs(
+    state: &Path,
+    item: &WorkItem,
+    extra_rdir: Option<&Path>,
+    now_iso: &str,
+) {
+    let empty_dirs = BTreeMap::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    if let Some(d) = extra_rdir {
+        if d.is_dir() && !crate::archive::is_record(d) && seen.insert(d.to_path_buf()) {
+            dirs.push(d.to_path_buf());
+        }
+    }
+    for rid in &item.runs {
+        if let Some(d) = find_run_dir(rid, &empty_dirs, state) {
+            if d.is_dir() && !crate::archive::is_record(&d) && seen.insert(d.clone()) {
+                dirs.push(d);
+            }
+        }
+    }
+    for rdir in dirs {
+        let meta_path = rdir.join("meta.json");
+        if meta_path.is_file() {
+            let mut meta = json(&meta_path);
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("workClosedAt".into(), json!(now_iso));
+                obj.insert("workClosedId".into(), json!(&item.id));
+                if !item.closed_kind.is_empty() {
+                    obj.insert("workClosedKind".into(), json!(&item.closed_kind));
+                }
+                let _ = write_json(&meta_path, &meta);
+            }
+        }
+        let sum_path = rdir.join("summary.json");
+        if sum_path.is_file() {
+            let mut sum = json(&sum_path);
+            if let Some(obj) = sum.as_object_mut() {
+                if obj.remove("question").is_some() {
+                    obj.insert("questionResolvedAt".into(), json!(now_iso));
+                    let _ = write_json(&sum_path, &sum);
+                }
+            }
+        }
+        touch(rdir.join(".delivered"));
+        crate::mark_result_read(&rdir);
+        crate::index::upsert_run(&rdir);
+    }
+}
+
 fn close_cmd(args: &[String]) -> Res<i32> {
     let mut id_raw: Option<String> = None;
     let mut evidence: Option<String> = None;
@@ -8724,31 +9662,89 @@ fn close_cmd(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    let raw = id_raw.ok_or("usage: delegate work close <Wxx> [--evidence] \"<commit/测试/截图记录>\"")?;
-    let norm = normalize_work_id(&raw)
-        .ok_or_else(|| format!("invalid work id '{raw}' (expected W001...)"))?;
+    let raw = id_raw.ok_or("usage: delegate work close <Wxx|run> [--evidence] \"<commit/测试/截图记录>\"")?;
     let ev = evidence
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            format!("work close requires --evidence \"<依据>\" (e.g. delegate work close {norm} --evidence \"<sha>, 验证已通过\")")
+            format!("work close requires --evidence \"<依据>\" (e.g. delegate work close {raw} --evidence \"<sha>, 验证已通过\")")
         })?;
 
     let state = state_dir();
+    fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let now_iso = iso();
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
+    let mut closed_run_dir: Option<PathBuf> = None;
     let (closed_item, outcome) = {
         let _guard = crate::locks::acquire_state(&state).map_err(|e| e.to_string())?;
         let mut items = load_raw(&state);
         let _ = migrate_legacy_locked(&state, &mut items);
-        let Some(pos) = items.iter().position(|w| w.id == norm) else {
-            return Err(format!(
-                "work item '{norm}' not found (list with: delegate work --all)"
-            ));
+        let pos = if let Some(norm) = normalize_work_id(&raw) {
+            items.iter().position(|w| w.id == norm).ok_or_else(|| {
+                format!("work item '{norm}' not found (list with: delegate work --all)")
+            })?
+        } else {
+            // Target is a run id, unique prefix, or `R:<ref>`.
+            let run_needle = raw.strip_prefix("R:").unwrap_or(&raw).trim();
+            match resolve_run_ref_checked(&raw, &state) {
+                Ok(rdir) => {
+                    let meta = json(rdir.join("meta.json"));
+                    let rid = events::run_id_for(&rdir, &meta);
+                    let repo = events::repo_for_meta(&meta);
+                    closed_run_dir = Some(rdir.clone());
+                    if let Some(p) = items
+                        .iter()
+                        .position(|w| w.state != "done" && w.matches_run(&rid))
+                        .or_else(|| items.iter().position(|w| w.matches_run(&rid)))
+                    {
+                        p
+                    } else {
+                        let id = next_id_locked(&state, &items);
+                        let (chain_name, _) = notes::chain_display_info(&rdir);
+                        let mut w = WorkItem {
+                            id,
+                            title: chain_name,
+                            repo: repo.clone(),
+                            state: "done".into(),
+                            created_at: now_iso.clone(),
+                            updated_at: now_iso.clone(),
+                            state_since: now_iso.clone(),
+                            origin: "materialize".into(),
+                            ..Default::default()
+                        };
+                        w.add_run(&rid, Some(&rdir), Some(&repo));
+                        items.push(w);
+                        items.len() - 1
+                    }
+                }
+                Err(resolve_err) => {
+                    // Fallback: match open work item whose run matches `run_needle` uniquely (e.g. already cleaned).
+                    let matched: Vec<usize> = items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, w)| {
+                            w.state != "done"
+                                && w.runs.iter().any(|r| {
+                                    r == run_needle
+                                        || r.starts_with(run_needle)
+                                        || run_slug_part(r)
+                                            .is_some_and(|sl| sl.starts_with(run_needle))
+                                })
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if matched.len() == 1 {
+                        matched[0]
+                    } else {
+                        return Err(resolve_err);
+                    }
+                }
+            }
         };
         items[pos].closed_kind = "closed".into();
         items[pos].close_evidence = ev;
         items[pos].defer_streak = 0;
+        items[pos].clear_all_claims();
         items[pos].set_state("done", &now_iso);
         let snap = items[pos].clone();
         let _ = crate::owner_drop::ack_matched_for_work_locked(&state, &snap);
@@ -8757,6 +9753,8 @@ fn close_cmd(args: &[String]) -> Res<i32> {
         save_raw(&state, &items)?;
         (snap, rec)
     };
+
+    mark_work_closed_runs(&state, &closed_item, closed_run_dir.as_deref(), &now_iso);
 
     let dispatched = emit_reconcile_events_and_dispatch(&state, &outcome);
     if !closed_item.runs.is_empty() {
@@ -8860,6 +9858,7 @@ fn drop_cmd(args: &[String]) -> Res<i32> {
         items[pos].closed_kind = "dropped".into();
         items[pos].close_reason = r;
         items[pos].defer_streak = 0;
+        items[pos].clear_all_claims();
         items[pos].set_state("done", &now_iso);
         let snap = items[pos].clone();
         let _ = crate::owner_drop::ack_matched_for_work_locked(&state, &snap);
@@ -8883,6 +9882,7 @@ fn drop_cmd(args: &[String]) -> Res<i32> {
         (snap, deps)
     };
 
+    mark_work_closed_runs(&state, &dropped_item, None, &now_iso);
     if !dropped_item.runs.is_empty() {
         events::mark_runs_read(&dropped_item.runs);
         crate::gc::spawn_worker();
@@ -8992,6 +9992,7 @@ fn defer_cmd(args: &[String]) -> Res<i32> {
             items[pos].defer_reason = r;
             items[pos].defer_until = until_iso;
             items[pos].defer_streak = items[pos].defer_streak.saturating_add(1);
+            items[pos].clear_all_claims();
             if let Some(ow) = items[pos].owner.as_mut() {
                 ow.last_drop_hint.clear();
             }
@@ -9000,19 +10001,20 @@ fn defer_cmd(args: &[String]) -> Res<i32> {
             save_raw(&state, &items)?;
             (snap, None)
         } else {
-            // Target is a run id/name.
-            let run_ref = raw.strip_prefix("R:").unwrap_or(&raw);
-            let empty_dirs = BTreeMap::new();
-            let rdir = find_run_dir(run_ref, &empty_dirs, &state).ok_or_else(|| {
-                format!("work item or run '{raw}' not found (list with: delegate work --all)")
-            })?;
+            // Target is a run id/name/unique prefix (optionally `R:` prefixed).
+            let rdir = resolve_run_ref_checked(&raw, &state)?;
             let meta = json(rdir.join("meta.json"));
             let rid = events::run_id_for(&rdir, &meta);
             let repo = events::repo_for_meta(&meta);
-            if let Some(pos) = items.iter().position(|w| w.matches_run(&rid)) {
+            if let Some(pos) = items
+                .iter()
+                .position(|w| w.state != "done" && w.matches_run(&rid))
+                .or_else(|| items.iter().position(|w| w.matches_run(&rid)))
+            {
                 let run_only = items[pos].runs.len() > 1 || items[pos].origin != "materialize";
                 if run_only {
                     // Defer ONLY this run's unmerged reminder; leave the work item's state untouched.
+                    items[pos].clear_claims_for_run(&rid);
                     items[pos].run_defers.insert(
                         rid.clone(),
                         RunDeferral {
@@ -9029,6 +10031,7 @@ fn defer_cmd(args: &[String]) -> Res<i32> {
                     items[pos].defer_reason = r;
                     items[pos].defer_until = until_iso;
                     items[pos].defer_streak = items[pos].defer_streak.saturating_add(1);
+                    items[pos].clear_all_claims();
                     items[pos].set_state("deferred", &now_iso);
                     let snap = items[pos].clone();
                     save_raw(&state, &items)?;
@@ -9098,6 +10101,294 @@ fn defer_cmd(args: &[String]) -> Res<i32> {
             deferred_item.defer_reason,
             deferred_item.id
         );
+    }
+    Ok(0)
+}
+
+fn claim_cmd(args: &[String]) -> Res<i32> {
+    let mut target_raw: Option<String> = None;
+    let mut note: Option<String> = None;
+    let mut until_raw: Option<String> = None;
+    let mut json_mode = crate::output::json_enabled();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let (key, inline) = a
+            .split_once('=')
+            .map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+        match key {
+            "--note" => {
+                note = Some(match inline {
+                    Some(v) => v.to_string(),
+                    None => {
+                        i += 1;
+                        args.get(i)
+                            .cloned()
+                            .ok_or("argument --note: expected one argument")?
+                    }
+                });
+            }
+            "--until" => {
+                until_raw = Some(match inline {
+                    Some(v) => v.to_string(),
+                    None => {
+                        i += 1;
+                        args.get(i)
+                            .cloned()
+                            .ok_or("argument --until: expected one argument")?
+                    }
+                });
+            }
+            "--json" => json_mode = true,
+            other if other.starts_with('-') => {
+                return Err(unrecognized_arg(
+                    a,
+                    &["--note", "--until", "--json"],
+                    "delegate work claim <run|Wxx> --note \"<在做什么>\" [--until <2h|4h|ISO>] [--json]",
+                ));
+            }
+            other => {
+                if target_raw.is_none() {
+                    target_raw = Some(other.to_string());
+                } else {
+                    return Err(format!("unexpected positional argument: {other}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw = target_raw
+        .ok_or("usage: delegate work claim <run|Wxx> --note \"<在做什么>\" [--until <2h|4h|ISO>]")?;
+    let note_text = note
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("work claim requires --note \"<在做什么>\" (e.g. delegate work claim {raw} --note \"工作树里跑真实评测\")")
+        })?;
+    let until_spec = until_raw
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_CLAIM_UNTIL.to_string());
+    let now_epoch = epoch() as i64;
+    let until_iso = parse_time_spec(&until_spec, now_epoch)?;
+
+    let state = state_dir();
+    fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    let now_iso = iso();
+
+    let (claimed_item, claimed_run_only): (WorkItem, Option<String>) = {
+        let _guard = crate::locks::acquire_state(&state).map_err(|e| e.to_string())?;
+        let mut items = load_raw(&state);
+        let _ = migrate_legacy_locked(&state, &mut items);
+        let _ = crate::owner_drop::sync_locked(&state, &mut items, None);
+
+        if let Some(norm) = normalize_work_id(&raw) {
+            let pos = items.iter().position(|w| w.id == norm).ok_or_else(|| {
+                format!("work item '{norm}' not found (list with: delegate work --all)")
+            })?;
+            if items[pos].state == "done" {
+                return Err(format!("work item '{norm}' is already done"));
+            }
+            items[pos].claim_note = note_text;
+            items[pos].claim_at = now_iso.clone();
+            items[pos].claim_until = until_iso;
+            if items[pos].state == "deferred" {
+                items[pos].defer_until.clear();
+            }
+            items[pos].updated_at = now_iso;
+            let snap = items[pos].clone();
+            save_raw(&state, &items)?;
+            (snap, None)
+        } else {
+            let rdir = resolve_run_ref_checked(&raw, &state)?;
+            let meta = json(rdir.join("meta.json"));
+            let rid = events::run_id_for(&rdir, &meta);
+            let repo = events::repo_for_meta(&meta);
+            if let Some(pos) = items
+                .iter()
+                .position(|w| w.state != "done" && w.matches_run(&rid))
+            {
+                let run_only = items[pos].runs.len() > 1 || items[pos].origin != "materialize";
+                if run_only {
+                    items[pos].run_defers.remove(&rid);
+                    items[pos].run_claims.insert(
+                        rid.clone(),
+                        RunClaim {
+                            note: note_text,
+                            at: now_iso.clone(),
+                            until: until_iso,
+                        },
+                    );
+                    items[pos].updated_at = now_iso;
+                    let snap = items[pos].clone();
+                    save_raw(&state, &items)?;
+                    (snap, Some(rid))
+                } else {
+                    items[pos].claim_note = note_text;
+                    items[pos].claim_at = now_iso.clone();
+                    items[pos].claim_until = until_iso;
+                    if items[pos].state == "deferred" {
+                        items[pos].defer_until.clear();
+                    }
+                    items[pos].updated_at = now_iso;
+                    let snap = items[pos].clone();
+                    save_raw(&state, &items)?;
+                    (snap, None)
+                }
+            } else {
+                let id = next_id_locked(&state, &items);
+                let (chain_name, _) = notes::chain_display_info(&rdir);
+                let mut w = WorkItem {
+                    id,
+                    title: chain_name,
+                    repo: repo.clone(),
+                    state: "attention".into(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                    state_since: now_iso.clone(),
+                    origin: "materialize".into(),
+                    claim_note: note_text,
+                    claim_at: now_iso.clone(),
+                    claim_until: until_iso,
+                    ..Default::default()
+                };
+                w.add_run(&rid, Some(&rdir), Some(&repo));
+                let snap = w.clone();
+                items.push(w);
+                save_raw(&state, &items)?;
+                (snap, None)
+            }
+        }
+    };
+
+    if let Some(ref rid) = claimed_run_only {
+        events::mark_runs_read(std::slice::from_ref(rid));
+    } else if !claimed_item.runs.is_empty() {
+        events::mark_runs_read(&claimed_item.runs);
+    }
+
+    if json_mode {
+        let mut out = claimed_item.to_json();
+        if let Some(ref rid) = claimed_run_only {
+            out["claimedRun"] = json!(rid);
+            out["runOnly"] = json!(true);
+        }
+        println!("{out}");
+    } else if let Some(ref rid) = claimed_run_only {
+        let rc = claimed_item.run_claims.get(rid);
+        let label = rc
+            .map(|c| active_claim_label(&c.note, &c.at, now_epoch))
+            .unwrap_or_else(|| "主控处理中".into());
+        let until_str = rc.map(|c| c.until.as_str()).unwrap_or("");
+        println!(
+            "已标记 run {} · {label}（提醒至 {until_str} · 释放：delegate work unclaim {rid}）",
+            rid
+        );
+    } else {
+        let label = active_claim_label(&claimed_item.claim_note, &claimed_item.claim_at, now_epoch);
+        println!(
+            "已标记 [{}] {} · {label}（提醒至 {} · 释放：delegate work unclaim {}）",
+            claimed_item.id, claimed_item.title, claimed_item.claim_until, claimed_item.id
+        );
+    }
+    Ok(0)
+}
+
+fn unclaim_cmd(args: &[String]) -> Res<i32> {
+    let mut target_raw: Option<String> = None;
+    let mut json_mode = crate::output::json_enabled();
+
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            other if other.starts_with('-') => {
+                return Err(unrecognized_arg(
+                    a,
+                    &["--json"],
+                    "delegate work unclaim <run|Wxx> [--json]",
+                ));
+            }
+            other => {
+                if target_raw.is_none() {
+                    target_raw = Some(other.to_string());
+                } else {
+                    return Err(format!("unexpected positional argument: {other}"));
+                }
+            }
+        }
+    }
+
+    let raw = target_raw.ok_or("usage: delegate work unclaim <run|Wxx> [--json]")?;
+    let state = state_dir();
+    let now_iso = iso();
+    let prefetch = prefetch_reconcile_for_state(&state, &[]);
+
+    let (unclaimed_item, unclaimed_run, had_claim): (WorkItem, Option<String>, bool) = {
+        let _guard = crate::locks::acquire_state(&state).map_err(|e| e.to_string())?;
+        let mut items = load_raw(&state);
+        let _ = migrate_legacy_locked(&state, &mut items);
+
+        if let Some(norm) = normalize_work_id(&raw) {
+            let pos = items.iter().position(|w| w.id == norm).ok_or_else(|| {
+                format!("work item '{norm}' not found (list with: delegate work --all)")
+            })?;
+            let had = items[pos].clear_all_claims();
+            if had {
+                items[pos].updated_at = now_iso;
+                let _ = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+                save_raw(&state, &items)?;
+            }
+            (items[pos].clone(), None, had)
+        } else {
+            let run_ref = raw.strip_prefix("R:").unwrap_or(&raw).trim();
+            let resolved_rid = resolve_run_ref_checked(&raw, &state)
+                .ok()
+                .map(|rdir| {
+                    let meta = json(rdir.join("meta.json"));
+                    events::run_id_for(&rdir, &meta)
+                })
+                .unwrap_or_else(|| run_ref.to_string());
+            let pos = items
+                .iter()
+                .position(|w| {
+                    w.run_claims.contains_key(&resolved_rid)
+                        || w.matches_run(&resolved_rid)
+                        || w.matches_run(run_ref)
+                })
+                .ok_or_else(|| {
+                    format!("work item or claimed run '{raw}' not found (list with: delegate work --all)")
+                })?;
+            let had = items[pos].clear_claims_for_run(&resolved_rid)
+                | items[pos].clear_claims_for_run(run_ref);
+            if had {
+                items[pos].updated_at = now_iso;
+                let _ = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+                save_raw(&state, &items)?;
+            }
+            (items[pos].clone(), Some(resolved_rid), had)
+        }
+    };
+
+    if json_mode {
+        let mut out = unclaimed_item.to_json();
+        out["unclaimed"] = json!(had_claim);
+        if let Some(ref rid) = unclaimed_run {
+            out["unclaimedRun"] = json!(rid);
+        }
+        println!("{out}");
+    } else if had_claim {
+        if let Some(ref rid) = unclaimed_run {
+            println!("已清除处理中标记：{}（[{}] · 状态：{}）", rid, unclaimed_item.id, unclaimed_item.state);
+        } else {
+            println!(
+                "已清除处理中标记：[{}] {}（状态：{}）",
+                unclaimed_item.id, unclaimed_item.title, unclaimed_item.state
+            );
+        }
+    } else {
+        println!("{} 当前未处于主控处理中", raw);
     }
     Ok(0)
 }
@@ -10092,6 +11383,7 @@ mod tests {
             is_ephemeral: false,
             run_id: String::new(),
             missing_class: false,
+            is_claimed: false,
         };
         let rendered = format_table_row(&row);
         assert!(rendered.chars().count() <= 100, "row too long: {rendered}");
@@ -11319,6 +12611,7 @@ mod tests {
             is_ephemeral: false,
             run_id: String::new(),
             missing_class: items[0].is_missing_class(),
+            is_claimed: false,
         };
         let rendered = format_table_row(&row);
         assert!(rendered.ends_with(" · 缺类别"), "{rendered}");
@@ -11459,6 +12752,7 @@ mod tests {
             is_ephemeral: false,
             run_id: String::new(),
             missing_class: true,
+            is_claimed: false,
         };
         let rendered = format_table_row(&row);
         assert!(rendered.chars().count() <= 100, "len={} {rendered}", rendered.chars().count());
@@ -12086,5 +13380,418 @@ mod tests {
             true,
         )
         .is_err());
+    }
+
+    #[test]
+    fn claim_display_expiry_resurface_and_auto_clear_hooks() {
+        let dir = temp_dir("claim-lifecycle");
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        let now = epoch() as i64;
+        let claimed_at = format_epoch(now - 15 * 60, false, "%Y-%m-%dT%H:%M:%SZ");
+        let future_until = format_epoch(now + 7200, false, "%Y-%m-%dT%H:%M:%SZ");
+        let expired_until = format_epoch(now - 60, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        let r1_id = "20261129-120643-6365";
+        let r1 = runs_dir.join(r1_id);
+        fs::create_dir_all(&r1).unwrap();
+        write_json(
+            r1.join("meta.json"),
+            &json!({
+                "run": r1_id,
+                "name": "host-wrapper-english",
+                "mode": "write",
+                "workdir": repo,
+                "startedAt": claimed_at,
+            }),
+        )
+        .unwrap();
+        write_json(r1.join("summary.json"), &json!({"state": "rejected"})).unwrap();
+        fs::write(r1.join("exit_code"), "1\n").unwrap();
+
+        let mut w = WorkItem {
+            id: "W301".into(),
+            title: "host-wrapper-english".into(),
+            repo: repo.to_string_lossy().into_owned(),
+            state: "attention".into(),
+            origin: "materialize".into(),
+            claim_note: "工作树里跑真实评测".into(),
+            claim_at: claimed_at.clone(),
+            claim_until: future_until.clone(),
+            created_at: claimed_at.clone(),
+            updated_at: claimed_at.clone(),
+            state_since: claimed_at.clone(),
+            ..Default::default()
+        };
+        w.add_run(r1_id, Some(&r1), Some(&repo.to_string_lossy()));
+
+        // Active claim displays 「主控处理中：<note>（已 N 分钟）」 and is excluded from attention count.
+        let focus = focus_for_item(&w, std::slice::from_ref(&w), &state, now);
+        assert_eq!(focus, "主控处理中：工作树里跑真实评测（已 15 分钟）");
+        let model = crate::speed::load_or_refresh_eta_model_in(&state, now, false);
+        let ctx = crate::eta::LiveContext::capture_readonly_with_work(
+            &state,
+            now,
+            std::slice::from_ref(&r1),
+            HashMap::new(),
+            None,
+            std::slice::from_ref(&w),
+        );
+        let view = build_unified_work_view(vec![w.clone()], &state, now, None, &model, &ctx, true);
+        assert_eq!(view.counts.get("attention").copied().unwrap_or(0), 0);
+        assert_eq!(view.counts.get("claimed").copied().unwrap_or(0), 1);
+        assert_eq!(view.all_rows[0].focus, "主控处理中：工作树里跑真实评测（已 15 分钟）");
+        assert!(!view.all_rows[0].focus.contains("卡主控"));
+        assert_eq!(view.snapshot_items_json[0]["claimed"], json!(true));
+        assert_eq!(
+            view.snapshot_items_json[0]["claimLabel"],
+            json!("主控处理中：工作树里跑真实评测（已 15 分钟）")
+        );
+
+        // Claim expiry clears claim on reconcile and re-surfaces item in attention.
+        let mut expired_items = vec![WorkItem {
+            claim_until: expired_until,
+            ..w.clone()
+        }];
+        let rec = reconcile_all_locked_full(&state, &mut expired_items, None, None, false);
+        assert!(rec.changed);
+        assert!(expired_items[0].claim_note.is_empty());
+        assert_eq!(expired_items[0].state, "attention");
+        let focus_after = focus_for_item(&expired_items[0], &expired_items, &state, now);
+        assert!(!focus_after.contains("主控处理中"), "got: {focus_after}");
+
+        // Clear claim helper (used by apply/reply/stop/clean/close/drop/defer).
+        let mut w_clear = w.clone();
+        w_clear.run_claims.insert(
+            r1_id.into(),
+            RunClaim {
+                note: "run-level".into(),
+                at: claimed_at.clone(),
+                until: future_until.clone(),
+            },
+        );
+        assert!(w_clear.clear_claims_for_run(r1_id));
+        assert!(w_clear.claim_note.is_empty());
+        assert!(w_clear.run_claims.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopted_scout_runs_do_not_produce_question_and_auto_close() {
+        let dir = temp_dir("scout-adopted-close");
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+        write_json(
+            state.join("repos.json"),
+            &json!([{ "path": repo, "runsDir": runs_dir }]),
+        )
+        .unwrap();
+
+        let now = epoch() as i64;
+        let ts = format_epoch(now - 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        // 1) Legacy scout run: `探路-*` with `question: true` in summary.json + `repliedAt` & `.delivered`
+        //    (writer already cleaned/archived, matching the 6 real norvane scout runs).
+        let s1_id = "20261129-062918-探路-step3-base-agent";
+        let s1 = runs_dir.join(s1_id);
+        fs::create_dir_all(&s1).unwrap();
+        write_json(
+            s1.join("meta.json"),
+            &json!({
+                "run": s1_id,
+                "name": "探路-step3-base-agent",
+                "mode": "read-only",
+                "workdir": repo,
+                "startedAt": ts,
+                "repliedAt": ts,
+                "resultReadAt": ts,
+            }),
+        )
+        .unwrap();
+        write_json(s1.join("summary.json"), &json!({"state": "answered", "question": true})).unwrap();
+        fs::write(s1.join("exit_code"), "0\n").unwrap();
+        touch(s1.join(".delivered"));
+
+        // 2) Live two-step scout run whose sibling writer adopted the map (no `repliedAt` on scout yet).
+        let s2_id = "20261129-100000-探路-live-feature";
+        let s2 = runs_dir.join(s2_id);
+        fs::create_dir_all(&s2).unwrap();
+        write_json(
+            s2.join("meta.json"),
+            &json!({
+                "run": s2_id,
+                "name": "探路-live-feature",
+                "mode": "read-only",
+                "scoutForWrite": true,
+                "workdir": repo,
+                "startedAt": ts,
+            }),
+        )
+        .unwrap();
+        write_json(s2.join("summary.json"), &json!({"state": "answered", "question": true})).unwrap();
+        fs::write(s2.join("exit_code"), "0\n").unwrap();
+
+        let w2_id = "20261129-100001-live-feature";
+        let w2 = runs_dir.join(w2_id);
+        fs::create_dir_all(&w2).unwrap();
+        write_json(
+            w2.join("meta.json"),
+            &json!({
+                "run": w2_id,
+                "name": "live-feature",
+                "mode": "write",
+                "scoutRun": s2_id,
+                "scout": { "run": s2_id, "status": "accepted" },
+                "workdir": repo,
+                "startedAt": ts,
+            }),
+        )
+        .unwrap();
+        write_json(w2.join("summary.json"), &json!({"state": "delivered"})).unwrap();
+        fs::write(w2.join("exit_code"), "0\n").unwrap();
+        touch(w2.join(".applied"));
+
+        // Neither s1 nor s2 may appear as ephemeral attention rows!
+        let eph = ephemeral_run_rows(&[], &state, now);
+        assert!(
+            !eph.iter().any(|r| r.run_id == s1_id || r.run_id == s2_id),
+            "adopted scout runs must not appear in ephemeral table: {:?}",
+            eph.iter().map(|r| (&r.id, &r.state, &r.focus)).collect::<Vec<_>>()
+        );
+
+        // If a persistent work item references s1, reconcile / --rebuild auto-closes it as 地图已采用.
+        let mut work_s1 = WorkItem {
+            id: "W401".into(),
+            title: "探路-step3-base-agent".into(),
+            repo: repo.to_string_lossy().into_owned(),
+            state: "attention".into(),
+            origin: "materialize".into(),
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            state_since: ts.clone(),
+            ..Default::default()
+        };
+        work_s1.add_run(s1_id, Some(&s1), Some(&repo.to_string_lossy()));
+        let mut items = vec![work_s1];
+        let rec = reconcile_all_locked_full(&state, &mut items, None, None, false);
+        assert!(rec.changed);
+        assert_eq!(items[0].state, "done");
+        assert_eq!(items[0].closed_kind, "auto");
+        assert!(items[0].close_evidence.contains("地图已采用"), "{}", items[0].close_evidence);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replied_round_and_cleaned_materialized_items_auto_close() {
+        let dir = temp_dir("replied-round-close");
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        let now = epoch() as i64;
+        let ts = format_epoch(now - 1800, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        // Parent round asked a question and was materialized (like W273); controller replied opening child.
+        let p_id = "20261129-100025-901a";
+        let c_id = "20261129-100700-d8f6";
+        let p_dir = runs_dir.join(p_id);
+        let c_dir = runs_dir.join(c_id);
+        fs::create_dir_all(&p_dir).unwrap();
+        fs::create_dir_all(&c_dir).unwrap();
+        write_json(
+            p_dir.join("meta.json"),
+            &json!({
+                "run": p_id,
+                "name": "host-wrapper-english",
+                "mode": "write",
+                "workdir": repo,
+                "startedAt": ts,
+                "repliedAt": ts,
+                "repliedBy": c_id,
+            }),
+        )
+        .unwrap();
+        write_json(p_dir.join("summary.json"), &json!({"state": "answered", "question": true})).unwrap();
+        fs::write(p_dir.join("exit_code"), "0\n").unwrap();
+
+        write_json(
+            c_dir.join("meta.json"),
+            &json!({
+                "run": c_id,
+                "name": "reply to host-wrapper-english",
+                "parent": p_id,
+                "mode": "write",
+                "workdir": repo,
+                "startedAt": ts,
+            }),
+        )
+        .unwrap();
+        write_json(c_dir.join("summary.json"), &json!({"state": "delivered"})).unwrap();
+        fs::write(c_dir.join("exit_code"), "0\n").unwrap();
+
+        // 1) Reconcile on materialized work item for replied parent auto-closes with child run id evidence.
+        let mut w_mat = WorkItem {
+            id: "W273".into(),
+            title: "host-wrapper-english".into(),
+            repo: repo.to_string_lossy().into_owned(),
+            state: "attention".into(),
+            origin: "materialize".into(),
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            state_since: ts.clone(),
+            ..Default::default()
+        };
+        w_mat.add_run(p_id, Some(&p_dir), Some(&repo.to_string_lossy()));
+
+        // 2) Materialized item whose run was cleaned (no live dir) also auto-closes instead of turning ready.
+        let w_cleaned = WorkItem {
+            id: "W274".into(),
+            title: "cleaned-question".into(),
+            repo: repo.to_string_lossy().into_owned(),
+            state: "attention".into(),
+            origin: "materialize".into(),
+            runs: vec!["20261128-010000-old-q".into()],
+            cleaned: true,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            state_since: ts.clone(),
+            ..Default::default()
+        };
+
+        // 3) Replied rejected run on non-materialize work item does not keep attention.
+        let rej_id = "20261129-110000-rej";
+        let rej_dir = runs_dir.join(rej_id);
+        fs::create_dir_all(&rej_dir).unwrap();
+        write_json(
+            rej_dir.join("meta.json"),
+            &json!({
+                "run": rej_id,
+                "name": "rej-task",
+                "mode": "write",
+                "workdir": repo,
+                "startedAt": ts,
+                "repliedAt": ts,
+            }),
+        )
+        .unwrap();
+        write_json(rej_dir.join("summary.json"), &json!({"state": "rejected"})).unwrap();
+        fs::write(rej_dir.join("exit_code"), "1\n").unwrap();
+
+        let mut items = vec![w_mat, w_cleaned];
+        let rec = reconcile_all_locked_full(&state, &mut items, None, None, false);
+        assert!(rec.changed);
+        assert_eq!(items[0].state, "done");
+        assert_eq!(items[0].closed_kind, "auto");
+        assert!(
+            items[0].close_evidence.contains(c_id),
+            "evidence must record continuation run id: {}",
+            items[0].close_evidence
+        );
+        assert_eq!(items[1].state, "done");
+        assert_eq!(items[1].closed_kind, "auto");
+        assert!(items[1].close_evidence.contains("cleaned"));
+
+        // `other_active_or_question_run_reasons` ignores replied question runs.
+        let mut w_check = WorkItem {
+            id: "W900".into(),
+            title: "chain".into(),
+            repo: repo.to_string_lossy().into_owned(),
+            state: "active".into(),
+            ..Default::default()
+        };
+        w_check.add_run(p_id, Some(&p_dir), Some(&repo.to_string_lossy()));
+        let reasons = other_active_or_question_run_reasons(
+            &w_check,
+            &HashSet::new(),
+            std::slice::from_ref(&runs_dir),
+            &state,
+        );
+        assert!(reasons.is_empty(), "replied question must not block apply auto-close: {reasons:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pasteable_run_refs_prefix_resolution_and_untruncated_next_command() {
+        let r1 = "20261129-120643-探路-host-wrapper-english".to_string();
+        let r2 = "20261129-120800-探路-host-wrapper-chinese".to_string();
+        let r_dup1 = "20261129-120900-same-slug".to_string();
+        let r_dup2 = "20261129-121000-same-slug".to_string();
+        let all = vec![r1.clone(), r2.clone(), r_dup1.clone(), r_dup2.clone()];
+
+        // Unique slug is returned in full with NO ellipsis truncation.
+        assert_eq!(run_ref_for_command(&r1, &all), "探路-host-wrapper-english");
+        assert!(!run_ref_for_command(&r1, &all).contains('…'));
+        // Duplicate slug falls back to full run id (never ambiguous or truncated).
+        assert_eq!(run_ref_for_command(&r_dup1, &all), r_dup1);
+        assert_eq!(run_ref_for_command(&r_dup2, &all), r_dup2);
+
+        // Non-TTY default width (200) keeps full runnable `next` command untruncated.
+        let row = TableRow {
+            id: "R:探路-host-wrapper-english".into(),
+            repo: "norvane".into(),
+            title: "探路-host-wrapper-english".into(),
+            state: "attention".into(),
+            focus: "提问等决定 卡主控".into(),
+            next: "delegate reply 探路-host-wrapper-english".into(),
+            is_ephemeral: true,
+            run_id: r1.clone(),
+            missing_class: false,
+            is_claimed: false,
+        };
+        let rendered = format_table_row_with_width(&row, 200);
+        assert!(
+            rendered.contains("R:探路-host-wrapper-english"),
+            "row id must not be truncated: {rendered}"
+        );
+        assert!(
+            rendered.contains("delegate reply 探路-host-wrapper-english"),
+            "next command must remain executable verbatim: {rendered}"
+        );
+        assert!(!rendered.contains("…"));
+
+        // Prefix resolution in a temp runs dir: unique prefix succeeds, ambiguous fails clearly.
+        let dir = std::env::temp_dir().join(format!("delegate-work-prefix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let runs_dir = dir.join("runs");
+        fs::create_dir_all(&state).unwrap();
+        for rid in [&r1, &r2] {
+            let rd = runs_dir.join(rid);
+            fs::create_dir_all(&rd).unwrap();
+            write_json(
+                rd.join("meta.json"),
+                &json!({"run": rid, "name": run_slug_part(rid)}),
+            )
+            .unwrap();
+        }
+        write_json(
+            state.join("repos.json"),
+            &json!({"repos": {runs_dir.to_string_lossy().to_string(): {"repo": dir.to_string_lossy().to_string(), "runs": runs_dir.to_string_lossy().to_string()}}}),
+        )
+        .unwrap();
+
+        // Unique prefix on slug and R: prefix both resolve cleanly.
+        let resolved = resolve_run_ref_checked("探路-host-wrapper-eng", &state).unwrap();
+        assert_eq!(resolved.file_name().unwrap().to_str().unwrap(), r1);
+        let resolved_r = resolve_run_ref_checked("R:探路-host-wrapper-eng", &state).unwrap();
+        assert_eq!(resolved_r.file_name().unwrap().to_str().unwrap(), r1);
+
+        // Ambiguous prefix produces a clear error instead of guessing.
+        let err = resolve_run_ref_checked("探路-host-wrapper", &state).unwrap_err();
+        assert!(err.contains("ambiguous"), "expected ambiguity error, got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
