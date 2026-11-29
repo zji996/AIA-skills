@@ -1986,17 +1986,29 @@ pub fn show_command(args: &[String]) -> Res<i32> {
     }
 
     let original_expired = disk_dir.is_none();
-    let (wt_info, interrupted_by_now, reply_now) = if let Some(ref dir) = disk_dir {
-        let meta = json(dir.join("meta.json"));
-        let sum = json(dir.join("summary.json"));
-        (
-            crate::worktree::display_info(dir, &meta),
-            b(&sum, "interruptedByNow"),
-            b(&meta, "replyNow"),
-        )
-    } else {
-        (None, false, false)
-    };
+    let (wt_info, interrupted_by_now, reply_now, agy_account_switch, review_agy_account_switch) =
+        if let Some(ref dir) = disk_dir {
+            let meta = json(dir.join("meta.json"));
+            let sum = json(dir.join("summary.json"));
+            let pick_switch = |key: &str| {
+                if meta[key].is_object() {
+                    meta[key].clone()
+                } else if sum[key].is_object() {
+                    sum[key].clone()
+                } else {
+                    Value::Null
+                }
+            };
+            (
+                crate::worktree::display_info(dir, &meta),
+                b(&sum, "interruptedByNow"),
+                b(&meta, "replyNow"),
+                pick_switch("agyAccountSwitch"),
+                pick_switch("reviewAgyAccountSwitch"),
+            )
+        } else {
+            (None, false, false, Value::Null, Value::Null)
+        };
 
     // Gather unified fields from disk_dir (authoritative when present) + history fallback.
     let (
@@ -2317,6 +2329,12 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         if reply_now {
             out["replyNow"] = json!(true);
         }
+        if agy_account_switch.is_object() {
+            out["agyAccountSwitch"] = agy_account_switch.clone();
+        }
+        if review_agy_account_switch.is_object() {
+            out["reviewAgyAccountSwitch"] = review_agy_account_switch.clone();
+        }
         if tokens_delta.as_object().is_some_and(|o| !o.is_empty()) {
             out["tokensDelta"] = tokens_delta;
         }
@@ -2366,6 +2384,16 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         println!("中断：本轮被 delegate reply --now 打断");
     } else if reply_now {
         println!("续做来源：由 delegate reply --now 打断上一轮后在同会话发起");
+    }
+    if let Some(line) =
+        crate::agy_accounts::format_account_switch_line(&agy_account_switch, false)
+    {
+        println!("换号：{line}");
+    }
+    if let Some(line) =
+        crate::agy_accounts::format_account_switch_line(&review_agy_account_switch, true)
+    {
+        println!("换号：{line}");
     }
 
     if !started_at.is_empty() || !finished_at.is_empty() {

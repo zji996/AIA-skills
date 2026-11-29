@@ -1987,6 +1987,8 @@ pub fn run_agent_cancellable(
         let is_extra_reviewer = b(meta, "isExtraReviewer");
         let fresh_agy = b(meta, "freshAgySession");
         let is_handoff = b(meta, "isAgyHandoff");
+        let is_model_fallback = meta["agyModelFallback"].is_object();
+        let preserve_switch = is_handoff || is_model_fallback;
         let preferred_acct = {
             let p = s(meta, "preferredAgyAccount");
             (!p.is_empty()).then_some(p)
@@ -2031,9 +2033,51 @@ pub fn run_agent_cancellable(
             preferred_acct,
             Some(run),
         )?;
-        let effective_switched = if prep.switched.is_some() {
+        let sticky_missing = if !preserve_switch
+            && !is_reviewer
+            && !is_extra_reviewer
+            && meta["stickyModelMissing"].is_object()
+        {
+            let from = s(&meta["stickyModelMissing"], "from");
+            let model_label = s(&meta["stickyModelMissing"], "model");
+            match prep.account_id.as_deref() {
+                Some(to) if !from.is_empty() && from != to => {
+                    let eff = if !model_label.is_empty() {
+                        model_label.to_string()
+                    } else {
+                        crate::agy_accounts::effective_agy_model_id(
+                            s(meta, "model"),
+                            s(meta, "thinking"),
+                        )
+                    };
+                    let reason = if eff.is_empty() {
+                        format!("原账号 {from} 不含所选模型，已换到 {to} 开新会话")
+                    } else {
+                        format!("原账号 {from} 不含 {eff}，已换到 {to} 开新会话")
+                    };
+                    Some(crate::agy_accounts::AgyAccountSwitch {
+                        kind: "model_missing".to_string(),
+                        from: from.to_string(),
+                        to: to.to_string(),
+                        model: (!eff.is_empty()).then_some(eff),
+                        reason,
+                        pool: crate::agy_accounts::classify_model_pool(s(meta, "model"))
+                            .map(|p| p.key().to_string()),
+                        from_quota: None,
+                        to_quota: None,
+                        cache_age_secs: None,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let effective_switched = if sticky_missing.is_some() {
+            sticky_missing
+        } else if prep.switched.is_some() {
             prep.switched.clone()
-        } else if !is_handoff
+        } else if !preserve_switch
             && !is_reviewer
             && !is_extra_reviewer
             && pinned_id.is_none()
@@ -2047,6 +2091,7 @@ pub fn run_agent_cancellable(
                         kind: "auto".to_string(),
                         from: from.to_string(),
                         to: to.to_string(),
+                        model: None,
                         reason: "新会话按 auto 选号".to_string(),
                         pool: crate::agy_accounts::classify_model_pool(s(meta, "model"))
                             .map(|p| p.key().to_string()),
@@ -2073,7 +2118,7 @@ pub fn run_agent_cancellable(
                         disk[pin_key] = json!(acct);
                         dirty = true;
                     }
-                    if !is_handoff {
+                    if !preserve_switch {
                         if let Some(ref sw) = effective_switched {
                             let mut sw_obj = json!({
                                 "kind": sw.kind,
@@ -2082,12 +2127,17 @@ pub fn run_agent_cancellable(
                                 "reason": sw.reason,
                                 "at": iso(),
                             });
+                            if let Some(ref model) = sw.model {
+                                sw_obj["model"] = json!(model);
+                            }
                             if let Some(ref pool) = sw.pool {
                                 sw_obj["pool"] = json!(pool);
                             }
                             disk[switch_key] = sw_obj;
                             dirty = true;
-                        } else if fresh_agy && disk.get(switch_key).is_some() {
+                        } else if (fresh_agy || meta["stickyModelMissing"].is_object())
+                            && disk.get(switch_key).is_some()
+                        {
                             if let Some(obj) = disk.as_object_mut() {
                                 obj.remove(switch_key);
                                 dirty = true;

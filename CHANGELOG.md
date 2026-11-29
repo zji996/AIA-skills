@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：修复 agy 续作粘号遇到原账号不含所选模型时秒退死循环——在 `agy-quota.json` 保留各账号模型目录缓存（`availableModels`/`unsupportedModels`，跨额度刷新保留），`reply` 启动前若已知粘号账号缺所选模型则自动转 `--fresh` 落到当前选号（固定号或 `auto`）并在同一工作区保留改动；无缓存时启动期捕获 agy「模型不认识」错误后写缓存并按同工作区 `--fresh` 换号重试一次（不无限重试，不影响模型可用时的粘号与其他失败类型），并在 `delegate status` 状态行与 `delegate show` 显示 `原账号 <id> 不含 <model>，已换到 <id> 开新会话`。
+
 - `delegate`：适配 agy 1.5.20 的模型目录——同一模型按档位分别列出（`gemini-4-neon-high`），裸名加 `--effort` 会被拒（`--effort is not supported for model`）；派发与探测改为把 thinking 档位并进模型名，已带档位的模型名原样传，不再单独传 `--effort`。
 
 - `delegate`：修复续作链旧轮次被误判为已合入/已交付的 bug：`run_applied:`、`work_applied:`（`--after-applied <Wxx>`）、`run_delivered:`（`--after-delivered`）与 DAG 队列均统一沿续作链追到最新一轮，旧轮次（含已 `reply` 自动转 `done` 的物化工作项、已有 `repliedAt`/`repliedBy` 或传播 `.applied` 的旧轮次）永不单独满足前置或触发 `detect_applied`；`delegate show` 与 `history` 对被续作轮次显示「已续作 → `<新 run>`」而非「已交付/已合入」。

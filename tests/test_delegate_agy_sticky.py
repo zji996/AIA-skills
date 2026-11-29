@@ -533,6 +533,222 @@ class DelegateAgyStickyTests(unittest.TestCase):
         self.assertIn(header, calls[-1]["content"])
         self.assertIn("ORIGINAL-RAW-BRIEF-W235", calls[-1]["content"])
 
+    def test_sticky_reply_cached_missing_model_switches_fresh_and_present_stays_sticky(self):
+        """W287: when sticky account's cached catalog lacks the selected model, reply
+        automatically turns fresh onto current selected account in the same worktree and
+        prints the reason in status + delegate show; when model is present, stays sticky."""
+        self._seed_three_accounts()
+        repo = self.repo({"src/app.txt": "v0\n"})
+        self._install_scripted_agy(
+            "p = Path('src/app.txt')\n"
+            "prev = p.read_text(encoding='utf-8') if p.is_file() else ''\n"
+            "p.write_text(prev + f'round-{call_idx}\\n', encoding='utf-8')\n"
+            "emit_agy(f'done {call_idx}', cid=f'conv-w287-{call_idx}')\n"
+        )
+
+        run1, dir1 = self._start_and_wait(
+            repo, "ORIGINAL-BRIEF-W287", "--worktree", "--no-scout", "--thinking", "high"
+        )
+        wt_path = Path(json.loads((dir1 / "meta.json").read_text(encoding="utf-8"))["worktree"]["path"])
+        self.assertEqual((wt_path / "src/app.txt").read_text(encoding="utf-8"), "v0\nround-1\n")
+
+        # Switch active account to beta.
+        self.assertEqual(self.cli("agy", "account", "use", "beta").returncode, 0)
+
+        quota_path = Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-quota.json"
+        quota_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Case 1: alpha's cached catalog CONTAINS gemini-4-neon-high -> stays sticky on alpha.
+        quota_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "accounts": {
+                        "alpha": {
+                            "ok": True,
+                            "availableModels": ["gemini-4-neon-high", "gemini-3-pro-high"],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        run2, dir2 = self._reply_and_wait(run1, "followup when model present", "--minor")
+        meta2 = json.loads((dir2 / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta2.get("agyAccount"), "alpha")
+        self.assertNotIn("agyAccountSwitch", meta2)
+        calls = self._read_calls()
+        self.assertEqual(calls[-1]["account"], "alpha")
+        self.assertEqual(calls[-1]["conv"], "conv-w287-1")
+
+        # Case 2: alpha's cached catalog LACKS gemini-4-neon-high -> auto fresh onto beta,
+        # same worktree changes preserved, status + show include switch reason.
+        quota_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "accounts": {
+                        "alpha": {
+                            "ok": True,
+                            "availableModels": ["gemini-3-pro-high", "claude-sonnet-4-6"],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        run3, dir3 = self._reply_and_wait(run2, "followup when model missing", "--minor")
+        meta3 = json.loads((dir3 / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta3.get("agyAccount"), "beta")
+        self.assertEqual(meta3["worktree"]["path"], str(wt_path))
+        self.assertEqual(
+            (wt_path / "src/app.txt").read_text(encoding="utf-8"),
+            "v0\nround-1\nround-2\nround-3\n",
+        )
+        sw = meta3.get("agyAccountSwitch") or {}
+        self.assertEqual(sw.get("kind"), "model_missing")
+        self.assertEqual(sw.get("from"), "alpha")
+        self.assertEqual(sw.get("to"), "beta")
+        self.assertEqual(sw.get("model"), "gemini-4-neon-high")
+
+        calls = self._read_calls()
+        self.assertEqual(calls[-1]["account"], "beta")
+        self.assertEqual(calls[-1]["conv"], "")
+        self.assertIn("ORIGINAL-BRIEF-W287", calls[-1]["content"])
+
+        expected_reason = "原账号 alpha 不含 gemini-4-neon-high，已换到 beta 开新会话"
+        st = self._run_raw("status", run3)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn(expected_reason, st.stdout)
+        sh = self._run_raw("show", run3)
+        self.assertEqual(sh.returncode, 0, sh.stderr)
+        self.assertIn(expected_reason, sh.stdout)
+
+    def test_sticky_reply_uncached_unrecognized_model_retries_fresh_once_and_caches(self):
+        """W287: without prior model catalog cache, sticky reply catches agy's startup
+        unrecognized-model error, caches the catalog, retries ONCE as fresh on current
+        selected account without losing worktree changes, and never retries infinitely."""
+        self._seed_three_accounts()
+        repo = self.repo({"src/app.txt": "v0\n"})
+        self._install_scripted_agy(
+            "acct = os.environ.get('DELEGATE_AGY_ACCOUNT', '')\n"
+            "if call_idx >= 2 and acct == 'alpha':\n"
+            "    sys.stderr.write(\n"
+            "        'invalid model selection (--model \"gemini-4-neon-high\" --effort \"\"): '\n"
+            "        'model gemini-4-neon-high is not recognized as a known model or custom model in settings\\n'\n"
+            "        'Available models:\\n'\n"
+            "        '  Gemini 4 Hydrogen (High)\\n'\n"
+            "        '  Gemini 4 Hydrogen (XHigh)\\n'\n"
+            "        '  Gemini 4 Hydrogen (Medium)\\n'\n"
+            "        '  Gemini 4 Hydrogen (Low)\\n'\n"
+            "        '  Gemini 3.8 Flash (High)\\n'\n"
+            "        '  Claude Sonnet 4.6 (Thinking)\\n'\n"
+            "        '  Claude Opus 4.6 (Thinking)\\n'\n"
+            "        '  GPT-OSS 120B (Medium)\\n'\n"
+            "    )\n"
+            "    sys.exit(1)\n"
+            "p = Path('src/app.txt')\n"
+            "prev = p.read_text(encoding='utf-8') if p.is_file() else ''\n"
+            "p.write_text(prev + f'call-{call_idx}-{acct}\\n', encoding='utf-8')\n"
+            "emit_agy(f'done {call_idx} on {acct}', cid=f'conv-r-{call_idx}')\n"
+        )
+
+        run1, dir1 = self._start_and_wait(
+            repo,
+            "ORIGINAL-BRIEF-RUNTIME",
+            "--worktree",
+            "--no-scout",
+            "--accept",
+            "true",
+            "--thinking",
+            "high",
+        )
+        wt_path = Path(json.loads((dir1 / "meta.json").read_text(encoding="utf-8"))["worktree"]["path"])
+        self.assertEqual(self.cli("agy", "account", "use", "beta").returncode, 0)
+
+        # Reply without any catalog cache: attempt 1 fails on alpha, attempt 2 succeeds fresh on beta.
+        run2, dir2 = self._reply_and_wait(run1, "continue after ultra drop", "--minor")
+        sum2 = json.loads((dir2 / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(sum2.get("state"), "delivered")
+        meta2 = json.loads((dir2 / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta2.get("agyAccount"), "beta")
+        self.assertEqual(meta2["worktree"]["path"], str(wt_path))
+        self.assertEqual(
+            (wt_path / "src/app.txt").read_text(encoding="utf-8"),
+            "v0\ncall-1-alpha\ncall-3-beta\n",
+        )
+
+        calls = self._read_calls()
+        self.assertEqual([c["account"] for c in calls], ["alpha", "alpha", "beta"])
+        self.assertEqual(calls[1]["conv"], "conv-r-1")
+        self.assertEqual(calls[2]["conv"], "")
+        self.assertIn("ORIGINAL-BRIEF-RUNTIME", calls[2]["content"])
+
+        expected_reason = "原账号 alpha 不含 gemini-4-neon-high，已换到 beta 开新会话"
+        st = self._run_raw("status", run2)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn(expected_reason, st.stdout)
+        sh = self._run_raw("show", run2)
+        self.assertEqual(sh.returncode, 0, sh.stderr)
+        self.assertIn(expected_reason, sh.stdout)
+
+        # Catalog cache was written for alpha with normalized display names.
+        quota_path = Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-quota.json"
+        qdoc = json.loads(quota_path.read_text(encoding="utf-8"))
+        alpha_q = qdoc["accounts"]["alpha"]
+        self.assertIn("gemini-4-hydrogen-high", alpha_q.get("availableModels", []))
+        self.assertIn("gemini-3-8-flash-high", alpha_q.get("availableModels", []))
+        self.assertIn("gpt-oss-120b-medium", alpha_q.get("availableModels", []))
+        self.assertIn("gemini-4-neon-high", alpha_q.get("unsupportedModels", []))
+
+        # Verify no infinite retry when the fallback account ALSO rejects the model.
+        self._install_scripted_agy(
+            "acct = os.environ.get('DELEGATE_AGY_ACCOUNT', '')\n"
+            "if call_idx == 1:\n"
+            "    emit_agy('initial ok', cid='conv-cap-1')\n"
+            "else:\n"
+            "    sys.stderr.write(\n"
+            "        'invalid model selection (--model \"gemini-4-neon-high\" --effort \"\"): '\n"
+            "        'model gemini-4-neon-high is not recognized as a known model or custom model in settings\\n'\n"
+            "        'Available models:\\n  Gemini 3.8 Flash (High)\\n  Gemini 4 Hydrogen (High)\\n'\n"
+            "    )\n"
+            "    sys.exit(1)\n"
+        )
+        # Reset cache & start a fresh chain on alpha, then switch to auto.
+        quota_path.unlink()
+        self.assertEqual(self.cli("agy", "account", "use", "alpha").returncode, 0)
+        run_cap1, _ = self._start_and_wait(repo, "cap test", "--no-scout", "--thinking", "high")
+        self.assertEqual(self.cli("agy", "account", "use", "auto").returncode, 0)
+        run_cap2, dir_cap2 = self._reply_and_wait(run_cap1, "should retry once then fail", "--minor")
+        sum_cap2 = json.loads((dir_cap2 / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(sum_cap2.get("state"), "failed")
+        cap_calls = self._read_calls()
+        # 1 initial call (run_cap1) + 1 failed sticky call (alpha) + 1 failed fresh retry (beta) = 3 total.
+        self.assertEqual(len(cap_calls), 3, f"expected at most 1 retry, got calls: {cap_calls}")
+        self.assertEqual(cap_calls[1]["account"], "alpha")
+        self.assertNotEqual(cap_calls[2]["account"], "alpha")
+
+        # Verify unrelated startup failures do NOT trigger model-missing account switch.
+        self._install_scripted_agy(
+            "if call_idx == 1:\n"
+            "    emit_agy('initial ok', cid='conv-other-1')\n"
+            "else:\n"
+            "    sys.stderr.write('fatal: unexpected internal crash\\n')\n"
+            "    sys.exit(1)\n"
+        )
+        if quota_path.exists():
+            quota_path.unlink()
+        self.assertEqual(self.cli("agy", "account", "use", "alpha").returncode, 0)
+        run_other1, _ = self._start_and_wait(repo, "other err test", "--no-scout", "--thinking", "high")
+        self.assertEqual(self.cli("agy", "account", "use", "beta").returncode, 0)
+        run_other2, dir_other2 = self._reply_and_wait(run_other1, "unrelated fail", "--minor")
+        sum_other2 = json.loads((dir_other2 / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(sum_other2.get("state"), "failed")
+        other_calls = self._read_calls()
+        self.assertEqual([c["account"] for c in other_calls], ["alpha", "alpha"])
+        meta_other2 = json.loads((dir_other2 / "meta.json").read_text(encoding="utf-8"))
+        self.assertNotIn("agyAccountSwitch", meta_other2)
+
 
 if __name__ == "__main__":
     unittest.main()

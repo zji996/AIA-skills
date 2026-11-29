@@ -2358,7 +2358,7 @@ const FRESH_REPLY_HEADER: &str = "（这是同一任务的新会话：原任务�
 /// Compose the prompt for a `--fresh` reply: header, root run's original brief
 /// (`raw-brief.md`, falling back to extracted `prompt.md` when non-scout-first),
 /// root run's `scout-map.md` if present, and finally the current reply text.
-fn compose_fresh_reply_prompt(parent: &Path, parent_meta: &Value, raw_prompt: &str) -> String {
+pub(crate) fn compose_fresh_reply_prompt(parent: &Path, parent_meta: &Value, raw_prompt: &str) -> String {
     let ancestors = crate::runs::chain_ancestors_to_run(parent);
     let root = ancestors.first().map(PathBuf::as_path).unwrap_or(parent);
     let root_meta = if root == parent {
@@ -2459,7 +2459,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
             s(&meta, "agent")
         );
     }
-    let session = if o.fresh {
+    let mut session = if o.fresh {
         None
     } else {
         summary
@@ -2575,7 +2575,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         protected_paths_in_prompt(&raw_prompt, allow_top, &o.protect, &o.allow)
     };
     note_prompt_protected_paths(&prompt_protected);
-    let prompt = if compose_after_apply {
+    let mut prompt = if compose_after_apply {
         format!(
             "原任务说明：\n{}\n\n上次答复：\n{}\n\n这次的追加说明：\n{}",
             read(parent.join("prompt.md")).trim(),
@@ -2636,6 +2636,49 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
             o.thinking = Some(level.into());
         }
     }
+    let mut sticky_model_missing: Option<(String, String, String)> = None;
+    if !o.fresh
+        && session.is_some()
+        && crate::agy::is_agy(o.model.as_deref().unwrap_or(""))
+        && crate::agy::colleague(s(&meta, "model")) == crate::agy::BIN
+    {
+        let target_model = o.model.as_deref().unwrap_or("");
+        let target_thinking = o.thinking.as_deref().unwrap_or("");
+        let pinned = s(&meta, "agyAccount");
+        let inherited = if !pinned.is_empty() {
+            pinned
+        } else {
+            s(&summary, "agyAccount")
+        };
+        if !inherited.is_empty()
+            && crate::agy_accounts::account_known_missing_model(
+                inherited,
+                target_model,
+                target_thinking,
+            )
+        {
+            if let Some(target_acct) = crate::agy_accounts::select_account_for_missing_model(
+                inherited,
+                target_model,
+                target_thinking,
+                None,
+            ) {
+                if target_acct != inherited {
+                    let eff_model = crate::agy_accounts::effective_agy_model_id(
+                        target_model,
+                        target_thinking,
+                    );
+                    o.fresh = true;
+                    session = None;
+                    prompt = compose_fresh_reply_prompt(&parent, &meta, &raw_prompt);
+                    eprintln!(
+                        "delegate: 原账号 {inherited} 不含 {eff_model}，已换到 {target_acct} 开新会话"
+                    );
+                    sticky_model_missing = Some((inherited.to_string(), target_acct, eff_model));
+                }
+            }
+        }
+    }
     let deny_accept_conflicts =
         crate::deny::conflicts(o.accept.as_deref(), &prompt, &meta["agentDeny"]);
     for command in &deny_accept_conflicts {
@@ -2676,7 +2719,6 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         Some(worktree::SyncMode::Auto) => (None, Some(worktree::SyncMode::Auto)),
         None => (None, None),
     };
-    let mut prompt = prompt;
     if let Some((mode, report)) = &synced {
         let (notices, updated_prompt) = worktree::format_sync_feedback(*mode, report, &prompt);
         for notice in notices {
@@ -2872,6 +2914,14 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
             } else if o.fresh {
                 extra["parentAgyAccount"] = json!(inherited);
             }
+        }
+        if let Some((ref from_acct, ref to_acct, ref eff_model)) = sticky_model_missing {
+            extra["preferredAgyAccount"] = json!(to_acct);
+            extra["stickyModelMissing"] = json!({
+                "from": from_acct,
+                "to": to_acct,
+                "model": eff_model,
+            });
         }
     }
     if o.fresh {
@@ -3970,6 +4020,36 @@ pub fn launch(
     }
     if !s(extra, "parentAgyAccount").is_empty() {
         meta["parentAgyAccount"] = extra["parentAgyAccount"].clone();
+    }
+    if !s(extra, "preferredAgyAccount").is_empty() {
+        meta["preferredAgyAccount"] = extra["preferredAgyAccount"].clone();
+    }
+    if extra["stickyModelMissing"].is_object() {
+        meta["stickyModelMissing"] = extra["stickyModelMissing"].clone();
+        let from_acct = s(&extra["stickyModelMissing"], "from");
+        let to_acct = s(&extra["stickyModelMissing"], "to");
+        let eff_model = s(&extra["stickyModelMissing"], "model");
+        if !from_acct.is_empty() && !to_acct.is_empty() && from_acct != to_acct {
+            let reason = if eff_model.is_empty() {
+                format!("原账号 {from_acct} 不含所选模型，已换到 {to_acct} 开新会话")
+            } else {
+                format!("原账号 {from_acct} 不含 {eff_model}，已换到 {to_acct} 开新会话")
+            };
+            let mut sw = json!({
+                "kind": "model_missing",
+                "from": from_acct,
+                "to": to_acct,
+                "reason": reason,
+                "at": started_at,
+            });
+            if !eff_model.is_empty() {
+                sw["model"] = json!(eff_model);
+            }
+            if let Some(pool) = crate::agy_accounts::classify_model_pool(s(&meta, "model")) {
+                sw["pool"] = json!(pool.key());
+            }
+            meta["agyAccountSwitch"] = sw;
+        }
     }
     meta["resultDisplayChars"] = extra["resultChars"].clone();
     if let Some(limit) = o.max_answer {

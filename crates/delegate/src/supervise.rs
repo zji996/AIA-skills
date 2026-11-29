@@ -759,6 +759,8 @@ pub(crate) fn continuation_with_file(meta: &Value, run: &Path, prompt_file: &Pat
     // must keep the slot pinned by the first attempt rather than re-running as a fresh session.
     if let Some(obj) = next.as_object_mut() {
         obj.remove("freshAgySession");
+        obj.remove("preferredAgyAccount");
+        obj.remove("stickyModelMissing");
     }
     Some(next)
 }
@@ -1521,6 +1523,200 @@ pub(crate) fn try_agy_exhaustion_handoff(
     (v, a, att)
 }
 
+/// Build the fresh-reply prompt used when a sticky `agy` continuation fails at startup because
+/// the original account's catalog does not include the selected model.
+fn build_model_missing_fresh_prompt(run: &Path, meta: &Value) -> String {
+    let reply_body = read(run.join("prompt.md"));
+    let reply_trimmed = reply_body.trim();
+    let ancestors = crate::runs::chain_ancestors_to_run(run);
+    if ancestors.len() >= 2 {
+        let parent = &ancestors[ancestors.len() - 2];
+        let parent_meta = json(parent.join("meta.json"));
+        let composed = crate::launch::compose_fresh_reply_prompt(parent, &parent_meta, reply_trimmed);
+        return format!("{composed}\n");
+    }
+    let parent_id = s(meta, "parent");
+    if !parent_id.is_empty() {
+        if let Some(base) = run.parent() {
+            let parent = base.join(parent_id);
+            if parent.join("meta.json").is_file() {
+                let parent_meta = json(parent.join("meta.json"));
+                let composed =
+                    crate::launch::compose_fresh_reply_prompt(&parent, &parent_meta, reply_trimmed);
+                return format!("{composed}\n");
+            }
+        }
+    }
+    if reply_trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "（这是同一任务的新会话：worktree 里保留着前几轮的改动，先看清现状再接着做。）\n\n{reply_trimmed}\n"
+        )
+    }
+}
+
+/// Handle startup-time `agy` unrecognized-model failure on a sticky `reply` continuation
+/// (at most once per run):
+/// - Triggers ONLY when `verdict == "failed"`, the attempt was a sticky `agy` continuation
+///   (`fork` + `agyAccount` non-empty), not a reviewer, not already retried (`agyModelFallback`),
+///   and `attempt_unrecognized_model_error` matches the strict unrecognized-model message.
+/// - Records the discovered model catalog in `agy-quota.json` so subsequent replies switch
+///   pre-launch without wasting a startup attempt.
+/// - Switches to the current selected account (`use <id>` or `auto`), keeping the same worktree
+///   and opening a fresh session with the fresh-reply prompt.
+pub(crate) fn try_agy_model_missing_fresh_retry(
+    meta: &mut Value,
+    run: &Path,
+    first: (String, String, i64),
+    holder: Arc<AtomicI32>,
+    grace: Arc<Mutex<Option<f64>>>,
+) -> (String, String, i64) {
+    let (verdict, answer, attempts) = first;
+    if verdict != "failed" || lane::stopped() {
+        return (verdict, answer, attempts);
+    }
+    let model = s(meta, "model").to_string();
+    let is_agy = crate::agy::is_agy(&model) || s(meta, "agent") == crate::agy::BIN;
+    if !is_agy || b(meta, "isReviewer") || b(meta, "isExtraReviewer") {
+        return (verdict, answer, attempts);
+    }
+    sync_agy_account_fields(run, meta);
+    if meta["agyModelFallback"].is_object() {
+        return (verdict, answer, attempts);
+    }
+    let fork = s(meta, "fork").to_string();
+    let from_acct = s(meta, "agyAccount").to_string();
+    if fork.is_empty() || from_acct.is_empty() {
+        return (verdict, answer, attempts);
+    }
+    let Some(unrec) = crate::agy_accounts::attempt_unrecognized_model_error(run, attempts) else {
+        return (verdict, answer, attempts);
+    };
+    let thinking = s(meta, "thinking").to_string();
+    let eff_model = crate::agy_accounts::effective_agy_model_id(&model, &thinking);
+    let now_ep = epoch() as i64;
+    let _ = crate::agy_accounts::record_account_model_catalog(
+        &from_acct,
+        &eff_model,
+        &unrec.available_models,
+        now_ep,
+    );
+
+    let Some(to_acct) = crate::agy_accounts::select_account_for_missing_model(
+        &from_acct,
+        &model,
+        &thinking,
+        Some(run),
+    ) else {
+        return (verdict, answer, attempts);
+    };
+    if to_acct == from_acct {
+        return (verdict, answer, attempts);
+    }
+
+    let prompt_file = run.join("fresh-reply-prompt.md");
+    let body = build_model_missing_fresh_prompt(run, meta);
+    if write(&prompt_file, body).is_err() {
+        return (verdict, answer, attempts);
+    }
+
+    let reason = if eff_model.is_empty() {
+        format!("原账号 {from_acct} 不含所选模型，已换到 {to_acct} 开新会话")
+    } else {
+        format!("原账号 {from_acct} 不含 {eff_model}，已换到 {to_acct} 开新会话")
+    };
+    let at = iso();
+    let pool_key = crate::agy_accounts::classify_model_pool(&model).map(|p| p.key().to_string());
+    let fallback_record = json!({
+        "from": from_acct,
+        "to": to_acct,
+        "model": eff_model,
+        "reason": reason,
+        "error": clip(&unrec.detail, 200),
+        "at": at,
+    });
+    let mut sw_record = json!({
+        "kind": "model_missing",
+        "from": from_acct,
+        "to": to_acct,
+        "reason": reason,
+        "at": at,
+    });
+    if !eff_model.is_empty() {
+        sw_record["model"] = json!(&eff_model);
+    }
+    if let Some(ref pk) = pool_key {
+        sw_record["pool"] = json!(pk);
+    }
+
+    meta["agyModelFallback"] = fallback_record.clone();
+    meta["agyAccountSwitch"] = sw_record.clone();
+    let mut disk = json(run.join("meta.json"));
+    if disk.is_object() {
+        disk["agyModelFallback"] = fallback_record.clone();
+        disk["agyAccountSwitch"] = sw_record;
+        let _ = write_json(run.join("meta.json"), &disk);
+    }
+
+    let run_id = crate::events::run_id_for(run, meta);
+    let repo = crate::events::repo_for_meta(meta);
+    let mut ev_payload = json!({
+        "from": from_acct,
+        "to": to_acct,
+        "model": model,
+        "effectiveModel": eff_model,
+        "reason": reason,
+    });
+    if let Some(ref pk) = pool_key {
+        ev_payload["pool"] = json!(pk);
+    }
+    let mut run_ev = ev_payload.clone();
+    run_ev["e"] = json!("agy_account_model_fallback");
+    run_ev["run"] = json!(&run_id);
+    log_event(run, run_ev);
+    crate::events::emit(&run_id, &repo, "agy_account_model_fallback", ev_payload);
+
+    let mut next_meta = meta.clone();
+    next_meta["fork"] = Value::Null;
+    next_meta["agentPromptFile"] = json!(prompt_file);
+    next_meta["freshAgySession"] = json!(true);
+    next_meta["preferredAgyAccount"] = json!(&to_acct);
+    next_meta["agyModelFallback"] = fallback_record;
+    if let Some(obj) = next_meta.as_object_mut() {
+        obj.remove("agyAccount");
+    }
+
+    let stderr_offset = fs::metadata(run.join("stderr.log"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let (v, a, att) = attempts_from(&next_meta, run, attempts + 1, holder.clone(), grace.clone());
+    sync_agy_account_fields(run, meta);
+    if v == "failed" {
+        if let Some(unrec2) =
+            crate::agy_accounts::attempt_unrecognized_model_error_since(run, att, stderr_offset)
+        {
+            let _ = crate::agy_accounts::record_account_model_catalog(
+                &to_acct,
+                &eff_model,
+                &unrec2.available_models,
+                epoch() as i64,
+            );
+            return (v, a, att);
+        }
+    }
+    let resumed = resume_transient(&next_meta, run, (v, a, att), holder.clone(), grace.clone());
+    let (v, a, att) = resume_stalled(
+        &next_meta,
+        run,
+        (resumed.verdict, resumed.answer, resumed.attempts),
+        holder,
+        grace,
+    );
+    sync_agy_account_fields(run, meta);
+    (v, a, att)
+}
+
 fn sync_agy_account_fields(run: &Path, meta: &mut Value) {
     let disk = json(run.join("meta.json"));
     if !disk.is_object() {
@@ -1530,6 +1726,7 @@ fn sync_agy_account_fields(run: &Path, meta: &mut Value) {
         "agyAccount",
         "agyAccountSwitch",
         "agyHandoff",
+        "agyModelFallback",
         "reviewAgyAccount",
         "reviewAgyAccountSwitch",
     ] {
@@ -2339,6 +2536,14 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
         (resumes, transient_error, auth_failed) =
             (resumed.resumes, resumed.error, resumed.auth_failed);
         sync_agy_account_fields(run, &mut meta);
+        (verdict, answer, attempts) = try_agy_model_missing_fresh_retry(
+            &mut meta,
+            run,
+            (verdict, answer, attempts),
+            holder.clone(),
+            grace.clone(),
+        );
+        sync_agy_account_fields(run, &mut meta);
         (verdict, answer, attempts) = try_agy_exhaustion_handoff(
             &mut meta,
             run,
@@ -3090,6 +3295,62 @@ mod token_tests {
         assert!(disk.get("agyAccount").is_none());
         assert!(disk.get("agyAccountSwitch").is_none());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn continuation_strips_preferred_and_sticky_model_missing_fields() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-cont-strip-model-missing-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        write(
+            base.join("events.jsonl"),
+            format!("{}\n", json!({"e":"session","id":"conv-mm-1"})),
+        )
+        .unwrap();
+        let prompt_file = base.join("resume.md");
+        write(&prompt_file, "continue\n").unwrap();
+        let meta = json!({
+            "model": "agy/gemini-4-neon",
+            "freshAgySession": true,
+            "preferredAgyAccount": "acct-b",
+            "stickyModelMissing": {"from": "acct-a", "to": "acct-b", "model": "gemini-4-neon-high"}
+        });
+        let next = continuation_with_file(&meta, &base, &prompt_file).expect("continuation meta");
+        assert!(next.get("freshAgySession").is_none());
+        assert!(next.get("preferredAgyAccount").is_none());
+        assert!(next.get("stickyModelMissing").is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_model_missing_fresh_prompt_uses_parent_chain_raw_brief() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-mm-fresh-prompt-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let root = base.join("20261129-010000-root");
+        let child = base.join("20261129-010500-child");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        write_json(root.join("meta.json"), &json!({"run": "20261129-010000-root"})).unwrap();
+        write(root.join("raw-brief.md"), "ROOT-BRIEF-W287").unwrap();
+        let child_meta = json!({
+            "run": "20261129-010500-child",
+            "parent": "20261129-010000-root",
+            "dir": child
+        });
+        write_json(child.join("meta.json"), &child_meta).unwrap();
+        write(child.join("prompt.md"), "FOLLOWUP-REPLY-W287\n").unwrap();
+
+        let composed = build_model_missing_fresh_prompt(&child, &child_meta);
+        assert!(composed.contains("ROOT-BRIEF-W287"), "{composed}");
+        assert!(composed.contains("FOLLOWUP-REPLY-W287"), "{composed}");
+        assert!(composed.contains("新会话"), "{composed}");
         let _ = fs::remove_dir_all(&base);
     }
 }
