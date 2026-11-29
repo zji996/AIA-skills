@@ -424,7 +424,7 @@ fn render_attention_card(
             OverviewAttentionEntry::StaleFold { count } => {
                 let arrow = if app.overview_stale_expanded { "▾" } else { "▸" };
                 let txt = format!(
-                    "{arrow} 更早陈旧待处理 {count} 条（静默 >24h，Space 展开或按 3 查看）"
+                    "{arrow} 更早陈旧待处理 {count} 条（静默 >24h，Space 展开或按 1 查看）"
                 );
                 style_overview_row(&txt, Color::DarkGray, is_sel, inner_w)
             }
@@ -665,7 +665,7 @@ fn render_running_card(
 
     if show_footer {
         let footer = if dag_pending > 0 {
-            format!("待续派 {dag_pending} 项（按 3 查看续派队列）")
+            format!("待续派 {dag_pending} 项（按 1 查看续派队列）")
         } else if pulse.queued_runs > 0 {
             format!("容量排队 {} 项 · 无待触发续派", pulse.queued_runs)
         } else {
@@ -691,7 +691,7 @@ fn render_work_chains_card(
     let wc = app.snapshot.work_counts();
     let we = &app.snapshot.eta.work;
 
-    let mut tparts = vec![format!("推进 {} 项", pulse.work_active_pool)];
+    let mut tparts = vec![format!("推进 {} 项", wc.active_pool())];
     if we.write_chains > 0 {
         tparts.push(format!("{} 条活跃链", we.write_chains));
     }
@@ -724,7 +724,7 @@ fn render_work_chains_card(
             let mut lines = vec![Line::from(Span::styled(
                 truncate(
                     &format!(
-                        " 当前无推进中工作链（共完成 {} 项，按 2 查看工作表）",
+                        " 当前无推进中工作链（共完成 {} 项，按 1 查看工作表）",
                         wc.done_total
                     ),
                     inner_w,
@@ -848,7 +848,7 @@ fn build_timed_deferred_footnote(app: &App, inner_w: usize) -> Line<'static> {
             None => parts.push(format!("暂缓 {} 项", pulse.work_deferred)),
         }
     }
-    let txt = format!(" 另有 {}（不入 ETA）→ 按 2 详", parts.join(" · "));
+    let txt = format!(" 另有 {}（不入 ETA）→ 按 1 详", parts.join(" · "));
     Line::from(Span::styled(truncate(&txt, inner_w), muted()))
 }
 
@@ -948,7 +948,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             if let Some(q) = &acct.quota {
                 if q.identity_mismatch {
                     lines.push(Line::from(Span::styled(
-                        truncate("  ⚠ 身份不符，未更新（按 4 核对）", inner_w),
+                        truncate("  ⚠ 身份不符，未更新（按 3 核对）", inner_w),
                         Style::default().fg(STATUS_PENDING),
                     )));
                 } else if q.ok && !q.entries.is_empty() {
@@ -1006,7 +1006,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
     );
     let (merged_7d, median_s, pass_pct) = summarize_7d_trend(&an.daily_7d);
     let t_line = format!(
-        "7d 走势: 合入 {merged_7d} 单 · 派发→合入中位 {} · 一轮通过率 {} → 按 4 详",
+        "7d 走势: 合入 {merged_7d} 单 · 派发→合入中位 {} · 一轮通过率 {} → 按 3 详",
         median_s
             .map(|s| format_duration(Some(s)))
             .unwrap_or_else(|| "-".to_string()),
@@ -1595,7 +1595,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
                     )
                 }
                 OverviewAttentionEntry::StaleFold { count } => {
-                    format!("  ▸ 更早陈旧待处理 {count} 条（按 3 展开）")
+                    format!("  ▸ 更早陈旧待处理 {count} 条（按 1 展开）")
                 }
             };
             lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
@@ -1748,11 +1748,12 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     lines.push(Line::raw(""));
 
     // ③ 工作表推进链
+    let wc = app.snapshot.work_counts();
     lines.push(Line::from(Span::styled(
         truncate(
             &format!(
                 "▸ 工作表推进链 (推进 {} · 定时/暂缓 {})",
-                pulse.work_active_pool,
+                wc.active_pool(),
                 pulse.work_timed + pulse.work_deferred
             ),
             inner_w,
@@ -1764,7 +1765,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     let wrows = app.overview_work_chain_rows();
     if wrows.is_empty() {
         lines.push(Line::from(Span::styled(
-            truncate("  当前无推进中工作链（按 2 查看工作表）", inner_w),
+            truncate("  当前无推进中工作链（按 1 查看工作表）", inner_w),
             muted(),
         )));
     } else {

@@ -780,8 +780,8 @@ pub fn compute_pulse_and_alerts(
                         "run_failure".to_string()
                     },
                     label: "失败/冲突".to_string(),
-                    message: format!("{name} {reason} → 按 3 查审查卡处理"),
-                    target_tab: 3,
+                    message: format!("{name} {reason} → 按 1 查审查卡处理"),
+                    target_tab: 1,
                     target_id: Some(rid.to_string()),
                 },
             ));
@@ -815,8 +815,8 @@ pub fn compute_pulse_and_alerts(
 
     // 3. Active `agy` account P0 drift alerts (ADVISORY ONLY, never auto-switch).
     //    `quota_depletion` and `quota_low` intentionally stay out of the global top alert banner
-    //    to avoid layout jitter; they remain visible on the `4 额度` tab, the Overview quota card,
-    //    the `4 额度(!)` tab badge (`pulse.quota_alert`), and `delegate status`.
+    //    to avoid layout jitter; they remain visible on the `3 额度` tab, the Overview quota card,
+    //    the `3 额度(!)` tab badge (`pulse.quota_alert`), and `delegate status`.
     let quota_alert = compute_quota_alert_flag(agy_accounts_snap);
     if agy_accounts_snap.is_object() {
         let active_acct = agy_accounts_snap["accounts"]
@@ -830,8 +830,8 @@ pub fn compute_pulse_and_alerts(
                 level: AlertLevel::P0,
                 kind: "quota_drift".to_string(),
                 label: "额度·登录态漂移".to_string(),
-                message: format!("★{active_short} 当前本机登录态与记录不一致 → 按 4 核对"),
-                target_tab: 4,
+                message: format!("★{active_short} 当前本机登录态与记录不一致 → 按 3 核对"),
+                target_tab: 3,
                 target_id: (!active_id.is_empty()).then(|| active_id.to_string()),
             });
         } else if active_acct.is_some_and(|a| b(&a["quota"], "identityMismatch")) {
@@ -839,8 +839,8 @@ pub fn compute_pulse_and_alerts(
                 level: AlertLevel::P0,
                 kind: "quota_drift".to_string(),
                 label: "额度·身份不匹配".to_string(),
-                message: format!("★{active_short} 额度缓存账号身份不匹配 → 按 4 核对"),
-                target_tab: 4,
+                message: format!("★{active_short} 额度缓存账号身份不匹配 → 按 3 核对"),
+                target_tab: 3,
                 target_id: (!active_id.is_empty()).then(|| active_id.to_string()),
             });
         }
@@ -887,8 +887,8 @@ pub fn compute_pulse_and_alerts(
             level: AlertLevel::P1,
             kind: "owner_blocked".to_string(),
             label: "等你拍板".to_string(),
-            message: format!("[{wid}] {title}{extra}（{detail}）→ 按 2 处理"),
-            target_tab: 2,
+            message: format!("[{wid}] {title}{extra}（{detail}）→ 按 1 处理"),
+            target_tab: 1,
             target_id: Some(wid.clone()),
         });
     }
@@ -913,8 +913,8 @@ pub fn compute_pulse_and_alerts(
             level: AlertLevel::P1,
             kind: "controller_stalled".to_string(),
             label: format!("卡主控 {dur}"),
-            message: format!("{}{extra} {status_note} → 按 3", top.name),
-            target_tab: 3,
+            message: format!("{}{extra} {status_note} → 按 1", top.name),
+            target_tab: 1,
             target_id: Some(top.run.clone()),
         });
     }
@@ -959,7 +959,7 @@ pub fn append_disk_alerts(
                     kind: "disk_critical".to_string(),
                     label: "磁盘临界".to_string(),
                     message: format!("{line} → 运行 delegate disk prune"),
-                    target_tab: 1,
+                    target_tab: 2,
                     target_id: None,
                 },
             );
@@ -972,7 +972,7 @@ pub fn append_disk_alerts(
                 kind: "disk_high".to_string(),
                 label: "磁盘高水位".to_string(),
                 message: format!("{line} → 可运行 delegate disk prune"),
-                target_tab: 1,
+                target_tab: 2,
                 target_id: None,
             });
         }
@@ -995,7 +995,7 @@ pub fn append_disk_alerts(
                 top.idle_hours,
                 format_bytes(top.bytes)
             ),
-            target_tab: 3,
+            target_tab: 1,
             target_id: Some(top.run.clone()),
         });
     }
@@ -1123,13 +1123,22 @@ mod tests {
         assert!(pulse.quota_alert);
         assert!(pulse.p0_alert);
 
-        assert!(alerts.iter().any(|a| a.level == AlertLevel::P0 && a.kind == "premerge_conflict"));
+        assert!(alerts.iter().any(|a| a.level == AlertLevel::P0
+            && a.kind == "premerge_conflict"
+            && a.target_tab == 1
+            && a.message.contains("→ 按 1 查审查卡处理")));
         assert!(
             !alerts.iter().any(|a| a.kind == "quota_depletion"),
             "quota_depletion must not enter top alert banner: {alerts:?}"
         );
-        assert!(alerts.iter().any(|a| a.level == AlertLevel::P1 && a.kind == "owner_blocked"));
-        assert!(alerts.iter().any(|a| a.level == AlertLevel::P1 && a.kind == "controller_stalled"));
+        assert!(alerts.iter().any(|a| a.level == AlertLevel::P1
+            && a.kind == "owner_blocked"
+            && a.target_tab == 1
+            && a.message.contains("→ 按 1 处理")));
+        assert!(alerts.iter().any(|a| a.level == AlertLevel::P1
+            && a.kind == "controller_stalled"
+            && a.target_tab == 1
+            && a.message.ends_with("→ 按 1")));
     }
 
     #[test]

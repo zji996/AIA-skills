@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：TUI 合并工作表与运行表并去掉独立「运行」页签（4 页签：`1 工作 / 2 总览 / 3 额度 / 4 事件`，默认打开 `1 工作`）——工作项行新增「用量」合计与展开指示，按 `→`/`Enter` 展开名下按时间顺序排列的缩进运行子行（侦察、写手、审查状态与 reply 各轮，含阶段/状态、开始时间、耗时、用量与是否已合入；正在跑的工作项默认展开、其余默认收起），未挂工作项的运行统一归入末尾可展开的「未登记」组（剔除重复的 `ephemeral` 虚拟项）；原运行页的详情审查卡、全文（`Enter`）、Diff（`d`）、命令弹窗（`a/c/s/p`）、复制（`y`）与过滤（`/`）全部可在运行子行直接使用，并新增 `u` 快捷键按「仅看在跑」筛选。
+
 - `delegate`：修复工作项状态与合入不同步并新增 `work reopen`——已合入未结项的工作项不再退回 `ready`，统一保持 `verify` 并展示「已合入待结项」，Stop hook 提示 `delegate work close <W> --evidence "…"` 且 `UnreadEvent` 的 `events --since` 游标改为指向当前事件（`seq - 1`）而非旧全局游标；`apply --merge` 留下冲突标记时不自动关闭工作项、不误解锁下游且不写 `applied` 事件/历史，工作项落 `attention` 标「合入中（有冲突）」并提示解冲突后 `work close` 或撤销后 `reply --sync=agent`；新增 `delegate work reopen <W> --reason "…"` 恢复误关项并记录原因。
 
 - `delegate`：修复在 `.gitignore` 忽略或未跟踪空子目录下执行 `delegate start` 时映射到 worktree 子目录不存在导致 1 秒内以裸 `No such file or directory` 失败的问题——启动期预判目标子目录不会出现在工作区时（并由 supervisor 在 `worktree::prepare` 后兜底）自动退回工作区根目录，记录 `meta["workdirFallback"]`（同步写入历史记录），并在启动输出与 `delegate show` 显示「工作目录 `<相对路径>` 在工作区里不存在（未纳入 git），已改在工作区根目录启动」；同时为 agent/supervisor 进程启动与关键文件读写报错补上缺失的具体路径，避免 `summary.json["error"]` 出现裸 `os error 2`。

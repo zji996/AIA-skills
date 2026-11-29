@@ -106,6 +106,9 @@ pub struct ChainRoundInfo {
     pub question: bool,
     pub interrupted_by_now: bool,
     pub elapsed_seconds: Option<u64>,
+    pub started_at: Option<String>,
+    pub tokens_total: Option<u64>,
+    pub applied: bool,
     pub path: Option<String>,
     pub total_lines: Option<usize>,
     pub total_chars: Option<usize>,
@@ -812,10 +815,12 @@ pub struct RunItem {
     pub has_result: bool,
     pub has_worktree: bool,
     pub result_read_at: Option<String>,
+    pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub tokens_input: Option<u64>,
     pub tokens_output: Option<u64>,
     pub tokens_cache_read: Option<u64>,
+    pub tokens_total: Option<u64>,
     pub work_id: Option<String>,
     pub eta: Option<RunEtaInfo>,
     pub card_l0: Option<CardL0Info>,
@@ -838,6 +843,107 @@ impl RunItem {
         } else {
             self.display_name.clone()
         }
+    }
+
+    /// Role/stage short Chinese label for Work sub-rows (`侦察` / `审查` / `写手` / `运行`).
+    pub fn role_label(&self) -> &'static str {
+        if self.tier.as_deref() == Some("scout") || self.state == "scouting" {
+            "侦察"
+        } else if self.tier.as_deref() == Some("review") {
+            "审查"
+        } else if self.mode == "write" || self.tier.as_deref() == Some("write") {
+            "写手"
+        } else if self.mode == "read-only" {
+            "侦察"
+        } else {
+            "运行"
+        }
+    }
+
+    /// Single-character role tag for compact Work sub-rows (`侦` / `审` / `写` / `运`).
+    pub fn role_short(&self) -> &'static str {
+        if self.tier.as_deref() == Some("scout") || self.state == "scouting" {
+            "侦"
+        } else if self.tier.as_deref() == Some("review") {
+            "审"
+        } else if self.mode == "write" || self.tier.as_deref() == Some("write") {
+            "写"
+        } else if self.mode == "read-only" {
+            "侦"
+        } else {
+            "运"
+        }
+    }
+
+    /// Total tokens consumed across this run (and all chain rounds when present).
+    pub fn effective_tokens_total(&self) -> Option<u64> {
+        let head_tokens = self.tokens_total.or_else(|| {
+            if self.tokens_input.is_some()
+                || self.tokens_output.is_some()
+                || self.tokens_cache_read.is_some()
+            {
+                Some(
+                    self.tokens_input.unwrap_or(0)
+                        .saturating_add(self.tokens_output.unwrap_or(0))
+                        .saturating_add(self.tokens_cache_read.unwrap_or(0)),
+                )
+            } else {
+                None
+            }
+        });
+        if self.chain_rounds.len() > 1
+            && self.chain_rounds.iter().any(|r| r.tokens_total.is_some())
+        {
+            let mut sum = 0u64;
+            let mut any = false;
+            let mut seen_runs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            // Iterate in reverse so if multiple intra-run rework rounds share the same `run` ID,
+            // only the last/current round's run-level token total is counted once.
+            for r in self.chain_rounds.iter().rev() {
+                let t = r
+                    .tokens_total
+                    .or(if r.current { head_tokens } else { None });
+                if let Some(v) = t {
+                    if !r.run.is_empty() && !seen_runs.insert(r.run.as_str()) {
+                        continue;
+                    }
+                    sum = sum.saturating_add(v);
+                    any = true;
+                }
+            }
+            if any {
+                return Some(sum);
+            }
+        }
+        head_tokens
+    }
+
+    /// Chronological sort key (oldest first) based on earliest round start time or run ID timestamp.
+    pub fn sort_start_key(&self) -> String {
+        if let Some(first) = self.chain_rounds.first() {
+            if let Some(ref st) = first.started_at {
+                if !st.is_empty() {
+                    return st.clone();
+                }
+            }
+            if let Some(ts) = run_id_to_sort_iso(&first.run) {
+                return ts;
+            }
+            if !first.run.is_empty() {
+                return first.run.clone();
+            }
+        }
+        if let Some(ref st) = self.started_at {
+            if !st.is_empty() {
+                return st.clone();
+            }
+        }
+        if let Some(first_id) = self.chain_ids.first() {
+            if let Some(ts) = run_id_to_sort_iso(first_id) {
+                return ts;
+            }
+        }
+        run_id_to_sort_iso(&self.run).unwrap_or_else(|| self.run.clone())
     }
 
     /// Short <= 6-col ETA badge for Runs rows (`~03:40`, `<5m`, `卡主控`, ...).
@@ -2045,6 +2151,9 @@ impl AppSnapshot {
     pub fn work_counts(&self) -> WorkCounts {
         let mut c = WorkCounts::default();
         for w in &self.work {
+            if w.ephemeral {
+                continue;
+            }
             if self.work_item_stale_info(w).is_some() {
                 c.stale += 1;
             }
@@ -2280,8 +2389,8 @@ impl AppSnapshot {
                             "run_failure".to_string()
                         },
                         label: "失败/冲突".to_string(),
-                        message: format!("{} {reason} → 按 3 查审查卡处理", r.display_name),
-                        target_tab: 3,
+                        message: format!("{} {reason} → 按 1 查审查卡处理", r.display_name),
+                        target_tab: 1,
                         target_id: Some(r.run.clone()),
                     });
                 } else {
@@ -2297,7 +2406,7 @@ impl AppSnapshot {
 
         // P0: active agy account drift / identity mismatch only (advisory).
         // Quota depletion and <15% low quota stay out of the global top alert strip to avoid layout jitter;
-        // they remain visible on the `4 额度` tab, the Overview quota card, and the `4 额度(!)` badge.
+        // they remain visible on the `3 额度` tab, the Overview quota card, and the `3 额度(!)` badge.
         if let Some(active) = self.agy_accounts.accounts.iter().find(|a| a.active) {
             let short = mask_account_name(&active.id);
             if self.agy_accounts.live_drifted {
@@ -2305,8 +2414,8 @@ impl AppSnapshot {
                     level: AlertLevel::P0,
                     kind: "quota_drift".to_string(),
                     label: "额度·登录态漂移".to_string(),
-                    message: format!("★{short} 当前本机登录态与记录不一致 → 按 4 核对"),
-                    target_tab: 4,
+                    message: format!("★{short} 当前本机登录态与记录不一致 → 按 3 核对"),
+                    target_tab: 3,
                     target_id: Some(active.id.clone()),
                 });
             } else if active.quota.as_ref().is_some_and(|q| q.identity_mismatch) {
@@ -2314,8 +2423,8 @@ impl AppSnapshot {
                     level: AlertLevel::P0,
                     kind: "quota_drift".to_string(),
                     label: "额度·身份不匹配".to_string(),
-                    message: format!("★{short} 额度缓存账号身份不匹配 → 按 4 核对"),
-                    target_tab: 4,
+                    message: format!("★{short} 额度缓存账号身份不匹配 → 按 3 核对"),
+                    target_tab: 3,
                     target_id: Some(active.id.clone()),
                 });
             }
@@ -2367,8 +2476,8 @@ impl AppSnapshot {
                 level: AlertLevel::P1,
                 kind: "owner_blocked".to_string(),
                 label: "等你拍板".to_string(),
-                message: format!("[{}] {}（{detail}）→ 按 2 处理", top.id, top.display_title()),
-                target_tab: 2,
+                message: format!("[{}] {}（{detail}）→ 按 1 处理", top.id, top.display_title()),
+                target_tab: 1,
                 target_id: Some(top.id.clone()),
             });
         }
@@ -2397,8 +2506,8 @@ impl AppSnapshot {
                 level: AlertLevel::P1,
                 kind: "controller_stalled".to_string(),
                 label: format!("卡主控 {dur}"),
-                message: format!("{}{extra} {note} → 按 3", top.display_name),
-                target_tab: 3,
+                message: format!("{}{extra} {note} → 按 1", top.display_name),
+                target_tab: 1,
                 target_id: Some(top.run.clone()),
             });
         }
@@ -2412,7 +2521,7 @@ impl AppSnapshot {
                         kind: "disk_critical".to_string(),
                         label: "磁盘临界".to_string(),
                         message: "磁盘水位临界 → 运行 delegate disk prune".to_string(),
-                        target_tab: 1,
+                        target_tab: 2,
                         target_id: None,
                     },
                 );
@@ -2422,7 +2531,7 @@ impl AppSnapshot {
                     kind: "disk_high".to_string(),
                     label: "磁盘高水位".to_string(),
                     message: "磁盘超过高水位 → 可运行 delegate disk prune".to_string(),
-                    target_tab: 1,
+                    target_tab: 2,
                     target_id: None,
                 });
             }
@@ -2438,7 +2547,7 @@ impl AppSnapshot {
                         top.idle_hours,
                         top.bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     ),
-                    target_tab: 3,
+                    target_tab: 1,
                     target_id: Some(top.run.clone()),
                 });
             }
@@ -2536,6 +2645,103 @@ impl AppSnapshot {
         fallback
     }
 
+    /// Return all `(repo_idx, run_idx)` linked to a registered work item, deduplicated and sorted
+    /// chronologically (oldest start first).
+    pub fn runs_for_work(&self, item: &WorkItem) -> Vec<(usize, usize)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for rid in &item.runs {
+            if let Some((ri, run_i, _)) = self.find_run_by_id(rid) {
+                if seen.insert((ri, run_i)) {
+                    out.push((ri, run_i));
+                }
+            }
+        }
+        for (ri, repo) in self.repos.iter().enumerate() {
+            for (run_i, run) in repo.runs.iter().enumerate() {
+                if run.work_id.as_deref() == Some(item.id.as_str()) && seen.insert((ri, run_i)) {
+                    out.push((ri, run_i));
+                }
+            }
+        }
+        out.sort_by(|&(ra, ia), &(rb, ib)| {
+            let a = &self.repos[ra].runs[ia];
+            let b = &self.repos[rb].runs[ib];
+            a.sort_start_key()
+                .cmp(&b.sort_start_key())
+                .then_with(|| a.run.cmp(&b.run))
+        });
+        out
+    }
+
+    /// True if any run linked to `item` is currently running or queued.
+    pub fn work_has_active_run(&self, item: &WorkItem) -> bool {
+        self.runs_for_work(item).into_iter().any(|(ri, rj)| {
+            matches!(
+                self.repos[ri].runs[rj].group,
+                GroupKind::Running | GroupKind::Queued
+            )
+        })
+    }
+
+    /// Total tokens across all runs linked to `item`.
+    pub fn work_tokens_total(&self, item: &WorkItem) -> Option<u64> {
+        let mut sum = 0u64;
+        let mut any = false;
+        for (ri, rj) in self.runs_for_work(item) {
+            if let Some(tok) = self.repos[ri].runs[rj].effective_tokens_total() {
+                sum = sum.saturating_add(tok);
+                any = true;
+            }
+        }
+        any.then_some(sum)
+    }
+
+    /// Registered (non-ephemeral) work item ID owning `run`, if that work item exists in `self.work`.
+    pub fn registered_work_id_for_run(&self, run: &RunItem) -> Option<String> {
+        if let Some(wid) = &run.work_id {
+            if !wid.is_empty()
+                && self
+                    .work
+                    .iter()
+                    .any(|w| !w.ephemeral && w.id == *wid)
+            {
+                return Some(wid.clone());
+            }
+        }
+        for w in &self.work {
+            if w.ephemeral {
+                continue;
+            }
+            if w.runs.iter().any(|r| {
+                r == &run.run || run.chain_ids.iter().any(|cid| cid == r)
+            }) {
+                return Some(w.id.clone());
+            }
+        }
+        None
+    }
+
+    /// All `(repo_idx, run_idx)` not owned by any non-ephemeral work item, sorted chronologically.
+    pub fn unregistered_runs(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (ri, repo) in self.repos.iter().enumerate() {
+            for (run_i, run) in repo.runs.iter().enumerate() {
+                if self.registered_work_id_for_run(run).is_none() {
+                    out.push((ri, run_i));
+                }
+            }
+        }
+        out.sort_by(|&(ra, ia), &(rb, ib)| {
+            let a = &self.repos[ra].runs[ia];
+            let b = &self.repos[rb].runs[ib];
+            a.sort_start_key()
+                .cmp(&b.sort_start_key())
+                .then_with(|| a.run.cmp(&b.run))
+        });
+        out
+    }
+
     pub fn work_id_for_run(&self, run: &RunItem) -> Option<String> {
         if let Some(wid) = &run.work_id {
             if !wid.is_empty() {
@@ -2543,6 +2749,9 @@ impl AppSnapshot {
             }
         }
         for w in &self.work {
+            if w.ephemeral {
+                continue;
+            }
             if w.runs.iter().any(|r| {
                 r == &run.run || run.chain_ids.iter().any(|cid| cid == r)
             }) {
@@ -2959,6 +3168,56 @@ pub fn format_iso_local_short(iso: &str, today_ymd: &str) -> Option<String> {
             tm.tm_min
         ))
     }
+}
+
+/// Extract `YYYY-MM-DDTHH:MM:SS` from a `YYYYMMDD-HHMMSS-...` run ID for chronological sorting.
+pub fn run_id_to_sort_iso(run_id: &str) -> Option<String> {
+    let b = run_id.as_bytes();
+    if b.len() < 15
+        || b[8] != b'-'
+        || !b[0..8].iter().all(|c| c.is_ascii_digit())
+        || !b[9..15].iter().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}T{}:{}:{}",
+        &run_id[0..4],
+        &run_id[4..6],
+        &run_id[6..8],
+        &run_id[9..11],
+        &run_id[11..13],
+        &run_id[13..15],
+    ))
+}
+
+/// Format a run/round start time compactly (`HH:MM` when today or compact, `MM-DD HH:MM` otherwise).
+/// Prefers explicit ISO `started_at`, falling back to `YYYYMMDD-HHMMSS` prefix in `run_id`.
+pub fn format_run_start_clock(started_at: Option<&str>, run_id: &str, today_ymd: &str, compact_hhmm: bool) -> String {
+    if let Some(iso) = started_at.filter(|s| !s.trim().is_empty()) {
+        if let Some(short) = format_iso_local_short(iso, today_ymd) {
+            if compact_hhmm && short.len() > 5 {
+                if let Some((_, hhmm)) = short.split_once(' ') {
+                    return hhmm.to_string();
+                }
+            }
+            return short;
+        }
+    }
+    let b = run_id.as_bytes();
+    if b.len() >= 15
+        && b[8] == b'-'
+        && b[0..8].iter().all(|c| c.is_ascii_digit())
+        && b[9..15].iter().all(|c| c.is_ascii_digit())
+    {
+        let ymd = format!("{}-{}-{}", &run_id[0..4], &run_id[4..6], &run_id[6..8]);
+        let hhmm = format!("{}:{}", &run_id[9..11], &run_id[11..13]);
+        if compact_hhmm || today_ymd.is_empty() || ymd == today_ymd {
+            return hhmm;
+        }
+        return format!("{}-{} {hhmm}", &run_id[4..6], &run_id[6..8]);
+    }
+    "-".to_string()
 }
 
 /// Format an ISO-8601 UTC timestamp in local time with seconds:

@@ -195,6 +195,6 @@ fn main() {
         "Generated HTML snapshots in {} (repos: {}, rows: {})",
         out_dir.display(),
         app.snapshot.repos.len(),
-        app.rows.len()
+        app.work_rows.len()
     );
 }

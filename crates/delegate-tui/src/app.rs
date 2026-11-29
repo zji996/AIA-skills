@@ -15,18 +15,16 @@ pub enum FocusPane {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewTab {
-    Overview,
     Work,
-    Runs,
+    Overview,
     Quota,
     Events,
 }
 
 impl ViewTab {
-    pub const ALL: [ViewTab; 5] = [
-        ViewTab::Overview,
+    pub const ALL: [ViewTab; 4] = [
         ViewTab::Work,
-        ViewTab::Runs,
+        ViewTab::Overview,
         ViewTab::Quota,
         ViewTab::Events,
     ];
@@ -40,12 +38,6 @@ impl ViewTab {
         let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
         Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunsGroupMode {
-    ByStatus,
-    ByRepo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +78,7 @@ pub enum OverviewAttentionEntry {
 pub enum WorkFilterMode {
     All,
     OwnerOnly,
+    RunningOnly,
     DroppedOnly,
 }
 
@@ -95,6 +88,9 @@ pub enum WorkFoldKind {
     Candidates,
     Done,
     Dropped,
+    Unregistered,
+    DagQueue,
+    Merges,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +99,6 @@ pub enum WorkRow {
         bucket: WorkBucket,
         own_count: usize,
         attached_downstream: usize,
-        ephemeral_count: usize,
     },
     Item {
         work_idx: usize,
@@ -113,6 +108,21 @@ pub enum WorkRow {
         is_last_sibling: bool,
         /// Number of additional prerequisites beyond the parent this item is attached to.
         extra_deps: usize,
+        /// Number of linked runs under this work item.
+        run_count: usize,
+        /// True when linked runs are expanded as indented sub-rows below this work item.
+        runs_expanded: bool,
+    },
+    RunSub {
+        /// Owning work item index in `snapshot.work`, or `None` when inside the「未登记」group.
+        work_idx: Option<usize>,
+        repo_idx: usize,
+        run_idx: usize,
+        /// Index into `run.chain_rounds` when multi-round reply chains are flattened chronologically.
+        round_idx: Option<usize>,
+        parent_depth: usize,
+        branch_guides: Vec<bool>,
+        is_last: bool,
     },
     FoldToggle {
         kind: WorkFoldKind,
@@ -122,13 +132,24 @@ pub enum WorkRow {
     Candidate {
         cand_idx: usize,
     },
+    DagQueueEntry {
+        idx: usize,
+    },
+    MergeEntry {
+        idx: usize,
+    },
 }
 
 impl WorkRow {
     pub fn is_selectable(&self) -> bool {
         matches!(
             self,
-            WorkRow::Item { .. } | WorkRow::FoldToggle { .. } | WorkRow::Candidate { .. }
+            WorkRow::Item { .. }
+                | WorkRow::RunSub { .. }
+                | WorkRow::FoldToggle { .. }
+                | WorkRow::Candidate { .. }
+                | WorkRow::DagQueueEntry { .. }
+                | WorkRow::MergeEntry { .. }
         )
     }
 }
@@ -186,72 +207,6 @@ pub enum Overlay {
     Help,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CollapseKind {
-    StalePending,
-    Merges,
-    Collected,
-    MergedUncleaned,
-    Stopped,
-    DispatchedQueue,
-    StaleRepos,
-}
-
-const GLOBAL_FOLD_SENTINEL: &str = "__global__";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ListRow {
-    RepoHeader {
-        repo_idx: usize,
-    },
-    GroupHeader {
-        repo_idx: usize,
-        group: GroupKind,
-        count: usize,
-    },
-    ToggleFold {
-        repo_idx: usize,
-        kind: CollapseKind,
-        count: usize,
-        newest_ago_seconds: Option<u64>,
-        expanded: bool,
-        standalone: bool,
-    },
-    Run {
-        repo_idx: usize,
-        run_idx: usize,
-    },
-    DagQueueHeader {
-        count: usize,
-    },
-    DagQueueEntry {
-        idx: usize,
-    },
-    MergeEntry {
-        idx: usize,
-    },
-}
-
-impl ListRow {
-    pub fn is_selectable(&self) -> bool {
-        matches!(
-            self,
-            ListRow::Run { .. }
-                | ListRow::ToggleFold { .. }
-                | ListRow::DagQueueEntry { .. }
-                | ListRow::MergeEntry { .. }
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SelectionKey {
-    Run(PathBuf, String),
-    Fold(PathBuf, CollapseKind),
-    DagQueue(String),
-    Merge(String),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     None,
@@ -272,13 +227,9 @@ pub enum AppAction {
 pub struct App {
     pub snapshot: AppSnapshot,
     pub last_fingerprint: u64,
-    pub rows: Vec<ListRow>,
-    pub selected_row: Option<usize>,
-    pub list_scroll: usize,
     pub detail_scroll: usize,
     pub focus: FocusPane,
     pub tab: ViewTab,
-    pub runs_group_mode: RunsGroupMode,
     pub filtered_events: Vec<usize>,
     pub selected_event: Option<usize>,
     pub events_scroll: usize,
@@ -318,14 +269,17 @@ pub struct App {
     pub selected_work_row: Option<usize>,
     pub work_scroll_line: usize,
     pub work_filter_mode: WorkFilterMode,
+    pub work_item_expanded: HashMap<String, bool>,
+    pub work_unregistered_expanded: Option<bool>,
     pub work_deferred_expanded: bool,
     pub work_candidates_expanded: bool,
     pub work_done_expanded: bool,
     pub work_dropped_expanded: bool,
+    pub work_dag_queue_expanded: Option<bool>,
+    pub work_merges_expanded: bool,
     pub filter: String,
     pub filter_mode: bool,
     pub show_all: bool,
-    pub expanded_folds: HashSet<(PathBuf, CollapseKind)>,
     pub overlay: Overlay,
     pub result_cache: HashMap<String, Result<String, String>>,
     pub diff_cache: HashMap<String, Result<String, String>>,
@@ -350,13 +304,9 @@ impl App {
         let mut app = Self {
             snapshot,
             last_fingerprint: fp,
-            rows: Vec::new(),
-            selected_row: None,
-            list_scroll: 0,
             detail_scroll: 0,
             focus: FocusPane::List,
-            tab: ViewTab::Overview,
-            runs_group_mode: RunsGroupMode::ByStatus,
+            tab: ViewTab::Work,
             filtered_events: Vec::new(),
             selected_event: None,
             events_scroll: 0,
@@ -396,14 +346,17 @@ impl App {
             selected_work_row: None,
             work_scroll_line: 0,
             work_filter_mode: WorkFilterMode::All,
+            work_item_expanded: HashMap::new(),
+            work_unregistered_expanded: None,
             work_deferred_expanded: false,
             work_candidates_expanded: false,
             work_done_expanded: false,
             work_dropped_expanded: false,
+            work_dag_queue_expanded: None,
+            work_merges_expanded: false,
             filter: String::new(),
             filter_mode: false,
             show_all: false,
-            expanded_folds: HashSet::new(),
             overlay: Overlay::None,
             result_cache: HashMap::new(),
             diff_cache: HashMap::new(),
@@ -431,601 +384,25 @@ impl App {
         if new_fp == self.last_fingerprint && !force_update_time && !was_loading {
             return false;
         }
-        let prev_key = self.current_selection_key();
+        let prev_work_key = self.current_work_selection_id();
         self.snapshot = incoming;
         self.last_fingerprint = new_fp;
-        self.rebuild_rows_inner(prev_key);
+        self.rebuild_side_lists();
+        self.rebuild_work_rows(prev_work_key);
         self.dirty = true;
         true
     }
 
-    fn current_selection_key(&self) -> Option<SelectionKey> {
-        let row_idx = self.selected_row?;
-        match self.rows.get(row_idx)? {
-            ListRow::Run { repo_idx, run_idx } => {
-                let r = self.snapshot.repos.get(*repo_idx)?.runs.get(*run_idx)?;
-                Some(SelectionKey::Run(r.repo_path.clone(), r.run.clone()))
-            }
-            ListRow::ToggleFold { repo_idx, kind, .. } => {
-                let path = self
-                    .snapshot
-                    .repos
-                    .get(*repo_idx)
-                    .map(|r| r.path.clone())
-                    .unwrap_or_else(|| PathBuf::from(GLOBAL_FOLD_SENTINEL));
-                Some(SelectionKey::Fold(path, *kind))
-            }
-            ListRow::DagQueueEntry { idx } => {
-                let q = self.snapshot.dag_queue.get(*idx)?;
-                Some(SelectionKey::DagQueue(q.name.clone()))
-            }
-            ListRow::MergeEntry { idx } => {
-                let m = self.snapshot.merges.get(*idx)?;
-                Some(SelectionKey::Merge(m.merge_run.clone()))
-            }
-            _ => None,
-        }
-    }
-
     pub fn rebuild_rows(&mut self, preserve: Option<(PathBuf, String)>) {
-        self.rebuild_rows_inner(preserve.map(|(p, id)| SelectionKey::Run(p, id)));
+        let prev_key = preserve
+            .map(|(_, run_id)| format!("__run_id__{run_id}"))
+            .or_else(|| self.current_work_selection_id());
+        self.rebuild_side_lists();
+        self.rebuild_work_rows(prev_key);
     }
 
-    fn is_stale_other_repo(&self, repo: &RepoGroup) -> bool {
-        if self.cwd.starts_with(&repo.path) || repo.path.starts_with(&self.cwd) {
-            return false;
-        }
-        if repo
-            .runs
-            .iter()
-            .any(|r| matches!(r.group, GroupKind::Running | GroupKind::Queued))
-        {
-            return false;
-        }
-        let newest = repo
-            .runs
-            .iter()
-            .map(RunItem::last_activity_seconds)
-            .filter(|&s| s != u64::MAX)
-            .min();
-        newest.is_some_and(|s| s > STALE_REPO_SECS)
-    }
-
-    fn append_repo_rows(
-        &self,
-        repo_idx: usize,
-        repo: &RepoGroup,
-        query: &str,
-        filtering: bool,
-        rows: &mut Vec<ListRow>,
-    ) {
-        let mut matching_by_group: Vec<(GroupKind, Vec<usize>)> = Vec::new();
-        for group in GroupKind::ALL {
-            let idxs: Vec<usize> = repo
-                .runs
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.group == group && r.matches_filter(query))
-                .map(|(i, _)| i)
-                .collect();
-            if !idxs.is_empty() {
-                matching_by_group.push((group, idxs));
-            }
-        }
-        if matching_by_group.is_empty() {
-            return;
-        }
-
-        rows.push(ListRow::RepoHeader { repo_idx });
-
-        for (group, idxs) in matching_by_group {
-            if filtering {
-                rows.push(ListRow::GroupHeader {
-                    repo_idx,
-                    group,
-                    count: idxs.len(),
-                });
-                for run_idx in idxs {
-                    rows.push(ListRow::Run { repo_idx, run_idx });
-                }
-                continue;
-            }
-
-            match group {
-                GroupKind::Pending => {
-                    let mut recent = Vec::new();
-                    let mut stale = Vec::new();
-                    for run_idx in idxs {
-                        if !self.show_all && repo.runs[run_idx].is_stale_pending() {
-                            stale.push(run_idx);
-                        } else {
-                            recent.push(run_idx);
-                        }
-                    }
-                    if !recent.is_empty() {
-                        rows.push(ListRow::GroupHeader {
-                            repo_idx,
-                            group: GroupKind::Pending,
-                            count: recent.len() + stale.len(),
-                        });
-                        for run_idx in recent {
-                            rows.push(ListRow::Run { repo_idx, run_idx });
-                        }
-                        if !stale.is_empty() {
-                            let expanded = self
-                                .expanded_folds
-                                .contains(&(repo.path.clone(), CollapseKind::StalePending));
-                            let newest_ago = stale
-                                .iter()
-                                .map(|&i| repo.runs[i].last_activity_seconds())
-                                .filter(|&s| s != u64::MAX)
-                                .min();
-                            rows.push(ListRow::ToggleFold {
-                                repo_idx,
-                                kind: CollapseKind::StalePending,
-                                count: stale.len(),
-                                newest_ago_seconds: newest_ago,
-                                expanded,
-                                standalone: false,
-                            });
-                            if expanded {
-                                for run_idx in stale {
-                                    rows.push(ListRow::Run { repo_idx, run_idx });
-                                }
-                            }
-                        }
-                    } else if !stale.is_empty() {
-                        let expanded = self
-                            .expanded_folds
-                            .contains(&(repo.path.clone(), CollapseKind::StalePending));
-                        let newest_ago = stale
-                            .iter()
-                            .map(|&i| repo.runs[i].last_activity_seconds())
-                            .filter(|&s| s != u64::MAX)
-                            .min();
-                        rows.push(ListRow::ToggleFold {
-                            repo_idx,
-                            kind: CollapseKind::StalePending,
-                            count: stale.len(),
-                            newest_ago_seconds: newest_ago,
-                            expanded,
-                            standalone: true,
-                        });
-                        if expanded {
-                            for run_idx in stale {
-                                rows.push(ListRow::Run { repo_idx, run_idx });
-                            }
-                        }
-                    }
-                }
-                GroupKind::Running | GroupKind::Queued => {
-                    rows.push(ListRow::GroupHeader {
-                        repo_idx,
-                        group,
-                        count: idxs.len(),
-                    });
-                    for run_idx in idxs {
-                        rows.push(ListRow::Run { repo_idx, run_idx });
-                    }
-                }
-                GroupKind::Collected | GroupKind::MergedUncleaned | GroupKind::Stopped => {
-                    let kind = match group {
-                        GroupKind::Collected => CollapseKind::Collected,
-                        GroupKind::MergedUncleaned => CollapseKind::MergedUncleaned,
-                        _ => CollapseKind::Stopped,
-                    };
-                    let expanded = self.expanded_folds.contains(&(repo.path.clone(), kind));
-                    let newest_ago = idxs
-                        .iter()
-                        .map(|&i| repo.runs[i].last_activity_seconds())
-                        .filter(|&s| s != u64::MAX)
-                        .min();
-                    rows.push(ListRow::ToggleFold {
-                        repo_idx,
-                        kind,
-                        count: idxs.len(),
-                        newest_ago_seconds: newest_ago,
-                        expanded,
-                        standalone: true,
-                    });
-                    if expanded {
-                        for run_idx in idxs {
-                            rows.push(ListRow::Run { repo_idx, run_idx });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn build_runs_rows_by_status(
-        &self,
-        query: &str,
-        filtering: bool,
-        rows: &mut Vec<ListRow>,
-        active_queue: &[usize],
-        dispatched_queue: &[usize],
-        matching_merges: &[usize],
-    ) {
-        let global_path = PathBuf::from(GLOBAL_FOLD_SENTINEL);
-
-        let open_work_ids: HashSet<&str> = self
-            .snapshot
-            .work
-            .iter()
-            .filter(|w| !w.ephemeral && w.state != "done")
-            .map(|w| w.id.as_str())
-            .collect();
-        let open_work_runs: HashSet<&str> = self
-            .snapshot
-            .work
-            .iter()
-            .filter(|w| !w.ephemeral && w.state != "done")
-            .flat_map(|w| w.runs.iter().map(String::as_str))
-            .collect();
-
-        let mut fresh_pending: Vec<(usize, usize)> = Vec::new();
-        let mut stale_pending: Vec<(usize, usize)> = Vec::new();
-        let mut running: Vec<(usize, usize)> = Vec::new();
-        let mut queued: Vec<(usize, usize)> = Vec::new();
-        let mut collected: Vec<(usize, usize)> = Vec::new();
-        let mut merged_uncleaned: Vec<(usize, usize)> = Vec::new();
-        let mut stopped: Vec<(usize, usize)> = Vec::new();
-
-        for (repo_idx, repo) in self.snapshot.repos.iter().enumerate() {
-            for (run_idx, r) in repo.runs.iter().enumerate() {
-                if !r.matches_filter(query) {
-                    continue;
-                }
-                match r.group {
-                    GroupKind::Pending => {
-                        let attached = open_work_runs.contains(r.run.as_str())
-                            || r.work_id
-                                .as_deref()
-                                .is_some_and(|wid| open_work_ids.contains(wid));
-                        if !self.show_all && !filtering && r.is_stale_pending() && !attached {
-                            stale_pending.push((repo_idx, run_idx));
-                        } else {
-                            fresh_pending.push((repo_idx, run_idx));
-                        }
-                    }
-                    GroupKind::Running => running.push((repo_idx, run_idx)),
-                    GroupKind::Queued => queued.push((repo_idx, run_idx)),
-                    GroupKind::Collected => collected.push((repo_idx, run_idx)),
-                    GroupKind::MergedUncleaned => merged_uncleaned.push((repo_idx, run_idx)),
-                    GroupKind::Stopped => stopped.push((repo_idx, run_idx)),
-                }
-            }
-        }
-
-        // Sort each bucket cross-repo: urgent/newest first.
-        fresh_pending.sort_by(|&(ra, ia), &(rb, ib)| {
-            let a = &self.snapshot.repos[ra].runs[ia];
-            let b = &self.snapshot.repos[rb].runs[ib];
-            b.is_urgent_pending()
-                .cmp(&a.is_urgent_pending())
-                .then_with(|| a.last_activity_seconds().cmp(&b.last_activity_seconds()))
-                .then_with(|| b.run.cmp(&a.run))
-        });
-        stale_pending.sort_by(|&(ra, ia), &(rb, ib)| {
-            let a = &self.snapshot.repos[ra].runs[ia];
-            let b = &self.snapshot.repos[rb].runs[ib];
-            a.last_activity_seconds()
-                .cmp(&b.last_activity_seconds())
-                .then_with(|| b.run.cmp(&a.run))
-        });
-        running.sort_by(|&(ra, ia), &(rb, ib)| {
-            let a = &self.snapshot.repos[ra].runs[ia];
-            let b = &self.snapshot.repos[rb].runs[ib];
-            a.idle_seconds
-                .unwrap_or(u64::MAX)
-                .cmp(&b.idle_seconds.unwrap_or(u64::MAX))
-                .then_with(|| b.run.cmp(&a.run))
-        });
-        queued.sort_by(|&(ra, ia), &(rb, ib)| {
-            let a = &self.snapshot.repos[ra].runs[ia];
-            let b = &self.snapshot.repos[rb].runs[ib];
-            a.age_seconds
-                .unwrap_or(u64::MAX)
-                .cmp(&b.age_seconds.unwrap_or(u64::MAX))
-                .then_with(|| b.run.cmp(&a.run))
-        });
-        for list in [&mut collected, &mut merged_uncleaned, &mut stopped] {
-            list.sort_by(|&(ra, ia), &(rb, ib)| {
-                let a = &self.snapshot.repos[ra].runs[ia];
-                let b = &self.snapshot.repos[rb].runs[ib];
-                a.last_activity_seconds()
-                    .cmp(&b.last_activity_seconds())
-                    .then_with(|| b.run.cmp(&a.run))
-            });
-        }
-
-        // 1. 待主控处理
-        if !fresh_pending.is_empty() || !stale_pending.is_empty() {
-            if !fresh_pending.is_empty() {
-                rows.push(ListRow::GroupHeader {
-                    repo_idx: usize::MAX,
-                    group: GroupKind::Pending,
-                    count: fresh_pending.len(),
-                });
-                for (repo_idx, run_idx) in fresh_pending {
-                    rows.push(ListRow::Run { repo_idx, run_idx });
-                }
-            }
-            if !stale_pending.is_empty() {
-                let expanded = self
-                    .expanded_folds
-                    .contains(&(global_path.clone(), CollapseKind::StalePending));
-                let newest_ago = stale_pending
-                    .iter()
-                    .map(|&(ri, rj)| self.snapshot.repos[ri].runs[rj].last_activity_seconds())
-                    .filter(|&s| s != u64::MAX)
-                    .min();
-                rows.push(ListRow::ToggleFold {
-                    repo_idx: usize::MAX,
-                    kind: CollapseKind::StalePending,
-                    count: stale_pending.len(),
-                    newest_ago_seconds: newest_ago,
-                    expanded,
-                    standalone: rows.is_empty(),
-                });
-                if expanded {
-                    for (repo_idx, run_idx) in stale_pending {
-                        rows.push(ListRow::Run { repo_idx, run_idx });
-                    }
-                }
-            }
-        }
-
-        // 2. 运行与返工
-        if !running.is_empty() {
-            rows.push(ListRow::GroupHeader {
-                repo_idx: usize::MAX,
-                group: GroupKind::Running,
-                count: running.len(),
-            });
-            for (repo_idx, run_idx) in running {
-                rows.push(ListRow::Run { repo_idx, run_idx });
-            }
-        }
-
-        // 3. 排队与待续派 (hidden when 0; dispatched items hidden unless filtering / show_all / expanded)
-        let queue_total = queued.len() + active_queue.len();
-        if queue_total > 0 {
-            rows.push(ListRow::GroupHeader {
-                repo_idx: usize::MAX,
-                group: GroupKind::Queued,
-                count: queue_total,
-            });
-            for (repo_idx, run_idx) in queued {
-                rows.push(ListRow::Run { repo_idx, run_idx });
-            }
-            for &idx in active_queue {
-                rows.push(ListRow::DagQueueEntry { idx });
-            }
-        }
-        if !dispatched_queue.is_empty() {
-            let show_dispatched_directly = self.show_all || filtering;
-            let dispatched_expanded = show_dispatched_directly
-                || self
-                    .expanded_folds
-                    .contains(&(global_path.clone(), CollapseKind::DispatchedQueue));
-            if show_dispatched_directly {
-                for &idx in dispatched_queue {
-                    rows.push(ListRow::DagQueueEntry { idx });
-                }
-            } else {
-                rows.push(ListRow::ToggleFold {
-                    repo_idx: usize::MAX,
-                    kind: CollapseKind::DispatchedQueue,
-                    count: dispatched_queue.len(),
-                    newest_ago_seconds: None,
-                    expanded: dispatched_expanded,
-                    standalone: queue_total == 0,
-                });
-                if dispatched_expanded {
-                    for &idx in dispatched_queue {
-                        rows.push(ListRow::DagQueueEntry { idx });
-                    }
-                }
-            }
-        }
-
-        // 4. 合入批次 (hidden when 0)
-        if !matching_merges.is_empty() {
-            let expanded = filtering
-                || self
-                    .expanded_folds
-                    .contains(&(global_path.clone(), CollapseKind::Merges));
-            rows.push(ListRow::ToggleFold {
-                repo_idx: usize::MAX,
-                kind: CollapseKind::Merges,
-                count: matching_merges.len(),
-                newest_ago_seconds: None,
-                expanded,
-                standalone: true,
-            });
-            if expanded {
-                for &idx in matching_merges {
-                    rows.push(ListRow::MergeEntry { idx });
-                }
-            }
-        }
-
-        // 5. 近期已收取 / 已合未清 / 已停止 (folded at bottom)
-        for (kind, list) in [
-            (CollapseKind::Collected, collected),
-            (CollapseKind::MergedUncleaned, merged_uncleaned),
-            (CollapseKind::Stopped, stopped),
-        ] {
-            if list.is_empty() {
-                continue;
-            }
-            let expanded = filtering
-                || self
-                    .expanded_folds
-                    .contains(&(global_path.clone(), kind));
-            let newest_ago = list
-                .iter()
-                .map(|&(ri, rj)| self.snapshot.repos[ri].runs[rj].last_activity_seconds())
-                .filter(|&s| s != u64::MAX)
-                .min();
-            rows.push(ListRow::ToggleFold {
-                repo_idx: usize::MAX,
-                kind,
-                count: list.len(),
-                newest_ago_seconds: newest_ago,
-                expanded,
-                standalone: true,
-            });
-            if expanded {
-                for (repo_idx, run_idx) in list {
-                    rows.push(ListRow::Run { repo_idx, run_idx });
-                }
-            }
-        }
-    }
-
-    fn rebuild_rows_inner(&mut self, preserve: Option<SelectionKey>) {
+    fn rebuild_side_lists(&mut self) {
         let query = self.filter.trim().to_lowercase();
-        let filtering = !query.is_empty();
-        let mut rows = Vec::new();
-        let global_path = PathBuf::from(GLOBAL_FOLD_SENTINEL);
-
-        let mut active_queue: Vec<usize> = Vec::new();
-        let mut dispatched_queue: Vec<usize> = Vec::new();
-        for (i, q) in self.snapshot.dag_queue.iter().enumerate() {
-            if q.status == "cancelled" || !q.matches_filter(&query) {
-                continue;
-            }
-            if q.status == "dispatched" {
-                dispatched_queue.push(i);
-            } else {
-                active_queue.push(i);
-            }
-        }
-        let matching_merges: Vec<usize> = self
-            .snapshot
-            .merges
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.matches_filter(&query))
-            .map(|(i, _)| i)
-            .collect();
-
-        if self.runs_group_mode == RunsGroupMode::ByStatus {
-            self.build_runs_rows_by_status(
-                &query,
-                filtering,
-                &mut rows,
-                &active_queue,
-                &dispatched_queue,
-                &matching_merges,
-            );
-        } else {
-            let mut stale_repo_indices: Vec<usize> = Vec::new();
-            for (repo_idx, repo) in self.snapshot.repos.iter().enumerate() {
-                if !self.show_all && !filtering && self.is_stale_other_repo(repo) {
-                    stale_repo_indices.push(repo_idx);
-                    continue;
-                }
-                self.append_repo_rows(repo_idx, repo, &query, filtering, &mut rows);
-            }
-
-            if !active_queue.is_empty() || !dispatched_queue.is_empty() {
-                let show_dispatched_directly = self.show_all || filtering;
-                let dispatched_expanded = show_dispatched_directly
-                    || self
-                        .expanded_folds
-                        .contains(&(global_path.clone(), CollapseKind::DispatchedQueue));
-                let header_count = if show_dispatched_directly || dispatched_expanded {
-                    active_queue.len() + dispatched_queue.len()
-                } else {
-                    active_queue.len()
-                };
-                if !active_queue.is_empty() || show_dispatched_directly {
-                    rows.push(ListRow::DagQueueHeader {
-                        count: header_count,
-                    });
-                    for idx in &active_queue {
-                        rows.push(ListRow::DagQueueEntry { idx: *idx });
-                    }
-                }
-                if !dispatched_queue.is_empty() {
-                    if show_dispatched_directly {
-                        for idx in dispatched_queue {
-                            rows.push(ListRow::DagQueueEntry { idx });
-                        }
-                    } else {
-                        rows.push(ListRow::ToggleFold {
-                            repo_idx: usize::MAX,
-                            kind: CollapseKind::DispatchedQueue,
-                            count: dispatched_queue.len(),
-                            newest_ago_seconds: None,
-                            expanded: dispatched_expanded,
-                            standalone: active_queue.is_empty(),
-                        });
-                        if dispatched_expanded {
-                            for idx in dispatched_queue {
-                                rows.push(ListRow::DagQueueEntry { idx });
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !matching_merges.is_empty() {
-                let expanded = filtering
-                    || self
-                        .expanded_folds
-                        .contains(&(global_path.clone(), CollapseKind::Merges));
-                rows.push(ListRow::ToggleFold {
-                    repo_idx: usize::MAX,
-                    kind: CollapseKind::Merges,
-                    count: matching_merges.len(),
-                    newest_ago_seconds: None,
-                    expanded,
-                    standalone: true,
-                });
-                if expanded {
-                    for &idx in &matching_merges {
-                        rows.push(ListRow::MergeEntry { idx });
-                    }
-                }
-            }
-
-            if !stale_repo_indices.is_empty() {
-                let expanded = self
-                    .expanded_folds
-                    .contains(&(global_path, CollapseKind::StaleRepos));
-                let newest_ago = stale_repo_indices
-                    .iter()
-                    .flat_map(|&ri| self.snapshot.repos[ri].runs.iter())
-                    .map(RunItem::last_activity_seconds)
-                    .filter(|&s| s != u64::MAX)
-                    .min();
-                rows.push(ListRow::ToggleFold {
-                    repo_idx: usize::MAX,
-                    kind: CollapseKind::StaleRepos,
-                    count: stale_repo_indices.len(),
-                    newest_ago_seconds: newest_ago,
-                    expanded,
-                    standalone: true,
-                });
-                if expanded {
-                    for repo_idx in stale_repo_indices {
-                        self.append_repo_rows(
-                            repo_idx,
-                            &self.snapshot.repos[repo_idx],
-                            &query,
-                            filtering,
-                            &mut rows,
-                        );
-                    }
-                }
-            }
-        }
-        self.rows = rows;
 
         // Rebuild filtered events list and keep follow cursor synced.
         // Hide noisy `lane_acquired`/`lane_released` events by default unless toggled on (`l`)
@@ -1181,69 +558,6 @@ impl App {
                 })
                 .or(Some(0));
         }
-
-        // Restore prior selection if present; else prefer first visible Run, falling back to first selectable.
-        let mut next_sel = None;
-        if let Some(key) = preserve {
-            for (row_idx, row) in self.rows.iter().enumerate() {
-                match (&key, row) {
-                    (
-                        SelectionKey::Run(prev_repo, prev_run),
-                        ListRow::Run { repo_idx, run_idx },
-                    ) => {
-                        let r = &self.snapshot.repos[*repo_idx].runs[*run_idx];
-                        if &r.repo_path == prev_repo && &r.run == prev_run {
-                            next_sel = Some(row_idx);
-                            break;
-                        }
-                    }
-                    (
-                        SelectionKey::Fold(prev_repo, prev_kind),
-                        ListRow::ToggleFold { repo_idx, kind, .. },
-                    ) if self
-                        .snapshot
-                        .repos
-                        .get(*repo_idx)
-                        .map(|r| r.path.as_path())
-                        .unwrap_or_else(|| Path::new(GLOBAL_FOLD_SENTINEL))
-                        == prev_repo.as_path()
-                        && kind == prev_kind =>
-                    {
-                        next_sel = Some(row_idx);
-                        break;
-                    }
-                    (SelectionKey::DagQueue(prev_name), ListRow::DagQueueEntry { idx })
-                        if &self.snapshot.dag_queue[*idx].name == prev_name =>
-                    {
-                        next_sel = Some(row_idx);
-                        break;
-                    }
-                    (SelectionKey::Merge(prev_id), ListRow::MergeEntry { idx })
-                        if &self.snapshot.merges[*idx].merge_run == prev_id =>
-                    {
-                        next_sel = Some(row_idx);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if next_sel.is_none() {
-            next_sel = self
-                .rows
-                .iter()
-                .position(|r| matches!(r, ListRow::Run { .. }))
-                .or_else(|| self.rows.iter().position(ListRow::is_selectable));
-        }
-        if next_sel != self.selected_row {
-            self.selected_row = next_sel;
-            self.detail_scroll = 0;
-        }
-        if self.selected_row.is_none() {
-            self.list_scroll = 0;
-        }
-
-        self.rebuild_work_rows(None);
     }
 
     pub fn selected_work_item(&self) -> Option<&WorkItem> {
@@ -1262,31 +576,239 @@ impl App {
         }
     }
 
-    fn current_work_selection_id(&self) -> Option<String> {
+    pub fn selected_run_indices(&self) -> Option<(usize, usize)> {
         let row_idx = self.selected_work_row?;
         match self.work_rows.get(row_idx)? {
+            WorkRow::RunSub {
+                repo_idx, run_idx, ..
+            } => Some((*repo_idx, *run_idx)),
+            _ => None,
+        }
+    }
+
+    pub fn selected_run_parent_work_id(&self) -> Option<String> {
+        let row_idx = self.selected_work_row?;
+        match self.work_rows.get(row_idx)? {
+            WorkRow::RunSub {
+                work_idx: Some(widx),
+                ..
+            } => self.snapshot.work.get(*widx).map(|w| w.id.clone()),
+            _ => None,
+        }
+    }
+
+    fn work_row_selection_key(&self, row: &WorkRow) -> Option<String> {
+        match row {
             WorkRow::Item { work_idx, .. } => {
                 self.snapshot.work.get(*work_idx).map(|w| w.id.clone())
+            }
+            WorkRow::RunSub {
+                work_idx,
+                repo_idx,
+                run_idx,
+                round_idx,
+                ..
+            } => {
+                let run = self.snapshot.repos.get(*repo_idx)?.runs.get(*run_idx)?;
+                let owner = work_idx
+                    .and_then(|wi| self.snapshot.work.get(wi))
+                    .map(|w| w.id.as_str())
+                    .unwrap_or("__unreg__");
+                let r_part = round_idx.map(|i| i.to_string()).unwrap_or_default();
+                Some(format!("__run__{owner}::{}::{r_part}", run.run))
             }
             WorkRow::Candidate { cand_idx } => self
                 .snapshot
                 .candidates
                 .get(*cand_idx)
                 .map(|c| format!("__cand__{}", c.id)),
+            WorkRow::DagQueueEntry { idx } => self
+                .snapshot
+                .dag_queue
+                .get(*idx)
+                .map(|q| format!("__dag__{}", q.name)),
+            WorkRow::MergeEntry { idx } => self
+                .snapshot
+                .merges
+                .get(*idx)
+                .map(|m| format!("__merge__{}", m.merge_run)),
             WorkRow::FoldToggle { kind, .. } => Some(match kind {
                 WorkFoldKind::Deferred => "__fold_deferred__".to_string(),
                 WorkFoldKind::Candidates => "__fold_candidates__".to_string(),
                 WorkFoldKind::Done => "__fold_done__".to_string(),
                 WorkFoldKind::Dropped => "__fold_dropped__".to_string(),
+                WorkFoldKind::Unregistered => "__fold_unregistered__".to_string(),
+                WorkFoldKind::DagQueue => "__fold_dag_queue__".to_string(),
+                WorkFoldKind::Merges => "__fold_merges__".to_string(),
             }),
             WorkRow::GroupHeader { .. } => None,
         }
     }
 
-    /// Rebuild the L1 Work View row list with status grouping, owner pinning,
-    /// dependency chain indentation (`work_closed` / `run_applied`), own-bucket counts (never
-    /// absorbing attached downstream waiting items into parent bucket headers), and folded
-    /// deferred/candidates/done/dropped sections.
+    fn current_work_selection_id(&self) -> Option<String> {
+        let row_idx = self.selected_work_row?;
+        self.work_row_selection_key(self.work_rows.get(row_idx)?)
+    }
+
+    fn is_work_item_runs_expanded(
+        &self,
+        item: &WorkItem,
+        runs: &[(usize, usize)],
+        query: &str,
+    ) -> bool {
+        if runs.is_empty() {
+            return false;
+        }
+        if !query.is_empty()
+            && runs
+                .iter()
+                .any(|&(ri, rj)| self.snapshot.repos[ri].runs[rj].matches_filter(query))
+        {
+            return true;
+        }
+        if let Some(&explicit) = self.work_item_expanded.get(&item.id) {
+            return explicit;
+        }
+        runs.iter().any(|&(ri, rj)| {
+            matches!(
+                self.snapshot.repos[ri].runs[rj].group,
+                GroupKind::Running | GroupKind::Queued
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_run_sub_rows(
+        &self,
+        work_idx: Option<usize>,
+        runs: &[(usize, usize)],
+        parent_depth: usize,
+        branch_guides: &[bool],
+        rows: &mut Vec<WorkRow>,
+    ) {
+        let mut flat: Vec<(usize, usize, Option<usize>)> = Vec::new();
+        for &(repo_idx, run_idx) in runs {
+            let run = &self.snapshot.repos[repo_idx].runs[run_idx];
+            if run.chain_rounds.len() > 1 {
+                for r_idx in 0..run.chain_rounds.len() {
+                    flat.push((repo_idx, run_idx, Some(r_idx)));
+                }
+            } else {
+                flat.push((repo_idx, run_idx, None));
+            }
+        }
+        let total = flat.len();
+        for (pos, (repo_idx, run_idx, round_idx)) in flat.into_iter().enumerate() {
+            rows.push(WorkRow::RunSub {
+                work_idx,
+                repo_idx,
+                run_idx,
+                round_idx,
+                parent_depth,
+                branch_guides: branch_guides.to_vec(),
+                is_last: pos + 1 == total,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_single_work_item_with_runs(
+        &self,
+        work_idx: usize,
+        depth: usize,
+        branch_guides: &[bool],
+        is_last_sibling: bool,
+        extra_deps: usize,
+        query: &str,
+        rows: &mut Vec<WorkRow>,
+    ) {
+        let item = &self.snapshot.work[work_idx];
+        let all_runs = self.snapshot.runs_for_work(item);
+        let filtering = !query.is_empty();
+        let display_runs: Vec<(usize, usize)> = if filtering && !item.matches_filter(query) {
+            all_runs
+                .iter()
+                .copied()
+                .filter(|&(ri, rj)| self.snapshot.repos[ri].runs[rj].matches_filter(query))
+                .collect()
+        } else {
+            all_runs
+        };
+        let run_count = display_runs.len();
+        let runs_expanded = self.is_work_item_runs_expanded(item, &display_runs, query);
+        rows.push(WorkRow::Item {
+            work_idx,
+            depth,
+            branch_guides: branch_guides.to_vec(),
+            is_last_sibling,
+            extra_deps,
+            run_count,
+            runs_expanded,
+        });
+        if runs_expanded && !display_runs.is_empty() {
+            let mut sub_guides = branch_guides.to_vec();
+            if depth > 0 {
+                sub_guides.push(!is_last_sibling);
+            }
+            self.push_run_sub_rows(Some(work_idx), &display_runs, depth, &sub_guides, rows);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_work_subtree_with_runs(
+        &self,
+        idx: usize,
+        depth: usize,
+        guides: &mut Vec<bool>,
+        is_last_sibling: bool,
+        children_of: &HashMap<usize, Vec<usize>>,
+        extra_deps_of: &HashMap<usize, usize>,
+        query: &str,
+        emitted: &mut HashSet<usize>,
+        rows: &mut Vec<WorkRow>,
+    ) {
+        if !emitted.insert(idx) {
+            return;
+        }
+        let extra_deps = extra_deps_of.get(&idx).copied().unwrap_or(0);
+        self.emit_single_work_item_with_runs(
+            idx,
+            depth,
+            guides,
+            is_last_sibling,
+            extra_deps,
+            query,
+            rows,
+        );
+        if let Some(kids) = children_of.get(&idx) {
+            let len = kids.len();
+            for (pos, &kid) in kids.iter().enumerate() {
+                let kid_last = pos + 1 == len;
+                if depth > 0 {
+                    guides.push(!is_last_sibling);
+                }
+                self.emit_work_subtree_with_runs(
+                    kid,
+                    depth + 1,
+                    guides,
+                    kid_last,
+                    children_of,
+                    extra_deps_of,
+                    query,
+                    emitted,
+                    rows,
+                );
+                if depth > 0 {
+                    guides.pop();
+                }
+            }
+        }
+    }
+
+    /// Rebuild the unified Work + Runs row list with status grouping, owner pinning,
+    /// dependency chain indentation (`work_closed` / `run_applied`), expandable chronological
+    /// run sub-rows (running items default-expanded, finished default-collapsed), and bottom
+    /// folded sections (deferred / candidates / done / dropped / unregistered / dag queue / merges).
     pub fn rebuild_work_rows(&mut self, preserve_id: Option<String>) {
         let prev_id = preserve_id.or_else(|| self.current_work_selection_id());
         let query = self.filter.trim().to_lowercase();
@@ -1299,14 +821,27 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, w)| {
+                if w.ephemeral {
+                    return false;
+                }
                 let mode_ok = match mode {
                     WorkFilterMode::All => true,
                     WorkFilterMode::OwnerOnly => w.owner.is_some(),
+                    WorkFilterMode::RunningOnly => self.snapshot.work_has_active_run(w),
                     WorkFilterMode::DroppedOnly => {
                         w.state == "done" && w.closed_kind == "dropped"
                     }
                 };
-                mode_ok && w.matches_filter(&query)
+                if !mode_ok {
+                    return false;
+                }
+                if !filtering || w.matches_filter(&query) {
+                    return true;
+                }
+                self.snapshot
+                    .runs_for_work(w)
+                    .into_iter()
+                    .any(|(ri, rj)| self.snapshot.repos[ri].runs[rj].matches_filter(&query))
             })
             .map(|(i, _)| i)
             .collect();
@@ -1329,16 +864,9 @@ impl App {
                     bucket: WorkBucket::Dropped,
                     own_count: dropped.len(),
                     attached_downstream: 0,
-                    ephemeral_count: 0,
                 });
                 for idx in dropped {
-                    rows.push(WorkRow::Item {
-                        work_idx: idx,
-                        depth: 0,
-                        branch_guides: Vec::new(),
-                        is_last_sibling: true,
-                        extra_deps: 0,
-                    });
+                    self.emit_single_work_item_with_runs(idx, 0, &[], true, 0, &query, &mut rows);
                 }
             }
             self.finish_work_rows(rows, prev_id);
@@ -1376,16 +904,9 @@ impl App {
                 bucket: WorkBucket::Owner,
                 own_count: owner_open.len(),
                 attached_downstream: 0,
-                ephemeral_count: 0,
             });
             for idx in owner_open {
-                rows.push(WorkRow::Item {
-                    work_idx: idx,
-                    depth: 0,
-                    branch_guides: Vec::new(),
-                    is_last_sibling: true,
-                    extra_deps: 0,
-                });
+                self.emit_single_work_item_with_runs(idx, 0, &[], true, 0, &query, &mut rows);
             }
         }
 
@@ -1486,35 +1007,28 @@ impl App {
                 bucket,
                 own_count: 0,
                 attached_downstream: 0,
-                ephemeral_count: 0,
             });
             let start_row = rows.len();
             for root in roots {
-                emit_work_subtree(
+                self.emit_work_subtree_with_runs(
                     root,
                     0,
                     &mut Vec::new(),
                     true,
                     &children_of,
                     &extra_deps_of,
+                    &query,
                     &mut emitted,
                     &mut rows,
                 );
             }
-            // Count ONLY items belonging to `bucket` in `own_count`, and track attached
-            // downstream items from other buckets separately (`阻下游 K`) so header counts
-            // never contradict the top bar or `delegate work` CLI.
             let mut own = 0usize;
             let mut downstream = 0usize;
-            let mut eph = 0usize;
             for r in &rows[start_row..] {
                 if let WorkRow::Item { work_idx, .. } = r {
                     let w = &self.snapshot.work[*work_idx];
                     if w.bucket() == bucket {
                         own += 1;
-                        if w.ephemeral {
-                            eph += 1;
-                        }
                     } else {
                         downstream += 1;
                     }
@@ -1523,13 +1037,11 @@ impl App {
             if let Some(WorkRow::GroupHeader {
                 own_count,
                 attached_downstream,
-                ephemeral_count,
                 ..
             }) = rows.get_mut(header_idx)
             {
                 *own_count = own;
                 *attached_downstream = downstream;
-                *ephemeral_count = eph;
             }
         }
 
@@ -1541,16 +1053,10 @@ impl App {
             .collect();
         leftover.sort_by_key(|&i| item_sort_key(i));
         for idx in leftover {
-            rows.push(WorkRow::Item {
-                work_idx: idx,
-                depth: 0,
-                branch_guides: Vec::new(),
-                is_last_sibling: true,
-                extra_deps: 0,
-            });
+            self.emit_single_work_item_with_runs(idx, 0, &[], true, 0, &query, &mut rows);
         }
 
-        // 3. Folded Deferred (暂缓) section — collapsed by default so it stays out of active chain focus
+        // 3. Folded Deferred (暂缓) section
         deferred_items.sort_by(|&a, &b| {
             let wa = &self.snapshot.work[a];
             let wb = &self.snapshot.work[b];
@@ -1559,7 +1065,7 @@ impl App {
                 .then_with(|| wa.id.cmp(&wb.id))
         });
         if !deferred_items.is_empty() {
-            let expanded = self.work_deferred_expanded || filtering;
+            let expanded = self.work_deferred_expanded || filtering || mode == WorkFilterMode::RunningOnly;
             rows.push(WorkRow::FoldToggle {
                 kind: WorkFoldKind::Deferred,
                 count: deferred_items.len(),
@@ -1567,13 +1073,7 @@ impl App {
             });
             if expanded {
                 for idx in deferred_items {
-                    rows.push(WorkRow::Item {
-                        work_idx: idx,
-                        depth: 0,
-                        branch_guides: Vec::new(),
-                        is_last_sibling: true,
-                        extra_deps: 0,
-                    });
+                    self.emit_single_work_item_with_runs(idx, 0, &[], true, 0, &query, &mut rows);
                 }
             }
         }
@@ -1602,7 +1102,7 @@ impl App {
                 .then_with(|| wb.id.cmp(&wa.id))
         });
         if !done_items.is_empty() {
-            let expanded = self.work_done_expanded || filtering;
+            let expanded = self.work_done_expanded || filtering || mode == WorkFilterMode::RunningOnly;
             rows.push(WorkRow::FoldToggle {
                 kind: WorkFoldKind::Done,
                 count: done_items.len(),
@@ -1610,13 +1110,7 @@ impl App {
             });
             if expanded {
                 for idx in done_items {
-                    rows.push(WorkRow::Item {
-                        work_idx: idx,
-                        depth: 0,
-                        branch_guides: Vec::new(),
-                        is_last_sibling: true,
-                        extra_deps: 0,
-                    });
+                    self.emit_single_work_item_with_runs(idx, 0, &[], true, 0, &query, &mut rows);
                 }
             }
         }
@@ -1632,7 +1126,7 @@ impl App {
                 .then_with(|| wb.id.cmp(&wa.id))
         });
         if !dropped_items.is_empty() {
-            let expanded = self.work_dropped_expanded || filtering;
+            let expanded = self.work_dropped_expanded || filtering || mode == WorkFilterMode::RunningOnly;
             rows.push(WorkRow::FoldToggle {
                 kind: WorkFoldKind::Dropped,
                 count: dropped_items.len(),
@@ -1640,13 +1134,108 @@ impl App {
             });
             if expanded {
                 for idx in dropped_items {
-                    rows.push(WorkRow::Item {
-                        work_idx: idx,
-                        depth: 0,
-                        branch_guides: Vec::new(),
-                        is_last_sibling: true,
-                        extra_deps: 0,
-                    });
+                    self.emit_single_work_item_with_runs(idx, 0, &[], true, 0, &query, &mut rows);
+                }
+            }
+        }
+
+        let has_any_work_rows = !rows.is_empty();
+
+        // 7. Unregistered runs (未登记) section at bottom of Work list
+        if matches!(mode, WorkFilterMode::All | WorkFilterMode::RunningOnly) {
+            let unreg_runs: Vec<(usize, usize)> = self
+                .snapshot
+                .unregistered_runs()
+                .into_iter()
+                .filter(|&(ri, rj)| {
+                    let r = &self.snapshot.repos[ri].runs[rj];
+                    if mode == WorkFilterMode::RunningOnly
+                        && !matches!(r.group, GroupKind::Running | GroupKind::Queued)
+                    {
+                        return false;
+                    }
+                    r.matches_filter(&query)
+                })
+                .collect();
+            if !unreg_runs.is_empty() {
+                let has_active_unreg = unreg_runs.iter().any(|&(ri, rj)| {
+                    matches!(
+                        self.snapshot.repos[ri].runs[rj].group,
+                        GroupKind::Running | GroupKind::Queued
+                    )
+                });
+                let expanded = if filtering || mode == WorkFilterMode::RunningOnly {
+                    true
+                } else if let Some(explicit) = self.work_unregistered_expanded {
+                    explicit
+                } else {
+                    has_active_unreg || !has_any_work_rows
+                };
+                rows.push(WorkRow::FoldToggle {
+                    kind: WorkFoldKind::Unregistered,
+                    count: unreg_runs.len(),
+                    expanded,
+                });
+                if expanded {
+                    self.push_run_sub_rows(None, &unreg_runs, 0, &[], &mut rows);
+                }
+            }
+        }
+
+        // 8. Optional DAG queue (续派队列) section — hidden when 0
+        if matches!(mode, WorkFilterMode::All | WorkFilterMode::RunningOnly) {
+            let mut active_queue: Vec<usize> = Vec::new();
+            let mut dispatched_queue: Vec<usize> = Vec::new();
+            for (i, q) in self.snapshot.dag_queue.iter().enumerate() {
+                if q.status == "cancelled" || !q.matches_filter(&query) {
+                    continue;
+                }
+                if q.status == "dispatched" {
+                    dispatched_queue.push(i);
+                } else {
+                    active_queue.push(i);
+                }
+            }
+            let visible_queue: Vec<usize> = if mode == WorkFilterMode::RunningOnly {
+                active_queue.clone()
+            } else if self.show_all || filtering {
+                active_queue
+                    .iter()
+                    .chain(dispatched_queue.iter())
+                    .copied()
+                    .collect()
+            } else if !active_queue.is_empty() {
+                active_queue.clone()
+            } else {
+                dispatched_queue.clone()
+            };
+            if !visible_queue.is_empty() {
+                let default_expanded = !active_queue.is_empty() || self.show_all || filtering;
+                let expanded = self.work_dag_queue_expanded.unwrap_or(default_expanded);
+                rows.push(WorkRow::FoldToggle {
+                    kind: WorkFoldKind::DagQueue,
+                    count: visible_queue.len(),
+                    expanded,
+                });
+                if expanded {
+                    for idx in visible_queue {
+                        rows.push(WorkRow::DagQueueEntry { idx });
+                    }
+                }
+            }
+        }
+
+        // 9. Optional Merges (合入批次) section — hidden when 0
+        if mode == WorkFilterMode::All && !self.filtered_merges.is_empty() {
+            let expanded = self.work_merges_expanded || filtering;
+            rows.push(WorkRow::FoldToggle {
+                kind: WorkFoldKind::Merges,
+                count: self.filtered_merges.len(),
+                expanded,
+            });
+            if expanded {
+                for &idx in &self.filtered_merges {
+                    rows.push(WorkRow::MergeEntry { idx });
                 }
             }
         }
@@ -1658,49 +1247,37 @@ impl App {
         self.work_rows = rows;
         let mut next_sel = None;
         if let Some(ref key) = prev_id {
-            for (i, row) in self.work_rows.iter().enumerate() {
-                match row {
-                    WorkRow::Item { work_idx, .. }
-                        if self.snapshot.work[*work_idx].id == *key =>
+            if let Some(target_run_id) = key.strip_prefix("__run_id__") {
+                // Match exact chain round first, else latest/head RunSub for this run_id.
+                for (i, row) in self.work_rows.iter().enumerate() {
+                    if let WorkRow::RunSub {
+                        repo_idx,
+                        run_idx,
+                        round_idx,
+                        ..
+                    } = row
                     {
+                        let run = &self.snapshot.repos[*repo_idx].runs[*run_idx];
+                        let round_matches = round_idx
+                            .and_then(|ri| run.chain_rounds.get(ri))
+                            .is_some_and(|cr| cr.run == target_run_id);
+                        if round_matches || (round_idx.is_none() && run.run == target_run_id) {
+                            next_sel = Some(i);
+                            break;
+                        }
+                        if run.run == target_run_id
+                            || run.chain_ids.iter().any(|c| c == target_run_id)
+                        {
+                            next_sel = Some(i);
+                        }
+                    }
+                }
+            } else {
+                for (i, row) in self.work_rows.iter().enumerate() {
+                    if self.work_row_selection_key(row).as_deref() == Some(key.as_str()) {
                         next_sel = Some(i);
                         break;
                     }
-                    WorkRow::Candidate { cand_idx }
-                        if format!("__cand__{}", self.snapshot.candidates[*cand_idx].id) == *key =>
-                    {
-                        next_sel = Some(i);
-                        break;
-                    }
-                    WorkRow::FoldToggle {
-                        kind: WorkFoldKind::Deferred,
-                        ..
-                    } if key == "__fold_deferred__" => {
-                        next_sel = Some(i);
-                        break;
-                    }
-                    WorkRow::FoldToggle {
-                        kind: WorkFoldKind::Candidates,
-                        ..
-                    } if key == "__fold_candidates__" => {
-                        next_sel = Some(i);
-                        break;
-                    }
-                    WorkRow::FoldToggle {
-                        kind: WorkFoldKind::Done,
-                        ..
-                    } if key == "__fold_done__" => {
-                        next_sel = Some(i);
-                        break;
-                    }
-                    WorkRow::FoldToggle {
-                        kind: WorkFoldKind::Dropped,
-                        ..
-                    } if key == "__fold_dropped__" => {
-                        next_sel = Some(i);
-                        break;
-                    }
-                    _ => {}
                 }
             }
         }
@@ -1708,7 +1285,16 @@ impl App {
             next_sel = self
                 .work_rows
                 .iter()
-                .position(|r| matches!(r, WorkRow::Item { .. } | WorkRow::Candidate { .. }))
+                .position(|r| {
+                    matches!(
+                        r,
+                        WorkRow::Item { .. }
+                            | WorkRow::RunSub { .. }
+                            | WorkRow::Candidate { .. }
+                            | WorkRow::DagQueueEntry { .. }
+                            | WorkRow::MergeEntry { .. }
+                    )
+                })
                 .or_else(|| self.work_rows.iter().position(WorkRow::is_selectable));
         }
         if next_sel != self.selected_work_row {
@@ -1743,6 +1329,7 @@ impl App {
         let next_row = Some(selectable[next_pos]);
         if next_row != self.selected_work_row {
             self.selected_work_row = next_row;
+            self.detail_scroll = 0;
             true
         } else {
             false
@@ -1753,25 +1340,40 @@ impl App {
         let Some(row_idx) = self.selected_work_row else {
             return false;
         };
-        let Some(&WorkRow::FoldToggle { kind, .. }) = self.work_rows.get(row_idx) else {
+        let Some(&WorkRow::FoldToggle {
+            kind, expanded, ..
+        }) = self.work_rows.get(row_idx)
+        else {
             return false;
         };
         let preserve = match kind {
             WorkFoldKind::Deferred => {
-                self.work_deferred_expanded = !self.work_deferred_expanded;
+                self.work_deferred_expanded = !expanded;
                 "__fold_deferred__".to_string()
             }
             WorkFoldKind::Candidates => {
-                self.work_candidates_expanded = !self.work_candidates_expanded;
+                self.work_candidates_expanded = !expanded;
                 "__fold_candidates__".to_string()
             }
             WorkFoldKind::Done => {
-                self.work_done_expanded = !self.work_done_expanded;
+                self.work_done_expanded = !expanded;
                 "__fold_done__".to_string()
             }
             WorkFoldKind::Dropped => {
-                self.work_dropped_expanded = !self.work_dropped_expanded;
+                self.work_dropped_expanded = !expanded;
                 "__fold_dropped__".to_string()
+            }
+            WorkFoldKind::Unregistered => {
+                self.work_unregistered_expanded = Some(!expanded);
+                "__fold_unregistered__".to_string()
+            }
+            WorkFoldKind::DagQueue => {
+                self.work_dag_queue_expanded = Some(!expanded);
+                "__fold_dag_queue__".to_string()
+            }
+            WorkFoldKind::Merges => {
+                self.work_merges_expanded = !expanded;
+                "__fold_merges__".to_string()
             }
         };
         self.rebuild_work_rows(Some(preserve));
@@ -1779,67 +1381,94 @@ impl App {
         true
     }
 
-    /// Jump directly to a Run by ID in `3 运行`, expanding its fold if collapsed (in either
-    /// `ByStatus` or `ByRepo` mode).
-    pub fn jump_to_run_by_id(&mut self, run_id: &str) -> bool {
-        let Some((repo_idx, run_idx, run_ref)) = self.snapshot.find_run_by_id(run_id) else {
+    pub fn set_selected_work_fold(&mut self, want_expanded: bool) -> bool {
+        let Some(row_idx) = self.selected_work_row else {
             return false;
         };
-        let target_repo = self.snapshot.repos[repo_idx].path.clone();
+        let Some(&WorkRow::FoldToggle { expanded, .. }) = self.work_rows.get(row_idx) else {
+            return false;
+        };
+        if expanded == want_expanded {
+            return false;
+        }
+        self.toggle_selected_work_fold()
+    }
+
+    /// Expand or collapse linked run sub-rows under the currently selected `WorkRow::Item`.
+    /// Returns `true` if the expansion state changed.
+    pub fn set_selected_work_item_runs_expanded(&mut self, force: Option<bool>) -> bool {
+        let Some(row_idx) = self.selected_work_row else {
+            return false;
+        };
+        let Some(&WorkRow::Item {
+            work_idx,
+            run_count,
+            runs_expanded,
+            ..
+        }) = self.work_rows.get(row_idx)
+        else {
+            return false;
+        };
+        if run_count == 0 {
+            return false;
+        }
+        let next = force.unwrap_or(!runs_expanded);
+        if next == runs_expanded {
+            return false;
+        }
+        let wid = self.snapshot.work[work_idx].id.clone();
+        self.work_item_expanded.insert(wid.clone(), next);
+        self.rebuild_work_rows(Some(wid));
+        self.dirty = true;
+        true
+    }
+
+    /// Jump directly to a Run by ID inside `1 工作`, expanding its owning work item (or the
+    ///「未登记」group) and selecting the matching `WorkRow::RunSub`.
+    pub fn jump_to_run_by_id(&mut self, run_id: &str) -> bool {
+        let Some((_, _, run_ref)) = self.snapshot.find_run_by_id(run_id) else {
+            return false;
+        };
         let target_run_id = run_ref.run.clone();
-        let target_group = run_ref.group;
-        let is_stale = run_ref.is_stale_pending();
+        let owner_wid = self.snapshot.registered_work_id_for_run(run_ref);
         if !self.filter.is_empty() && !run_ref.matches_filter(&self.filter.trim().to_lowercase()) {
             self.filter.clear();
         }
-        let fold_scope = if self.runs_group_mode == RunsGroupMode::ByStatus {
-            PathBuf::from(GLOBAL_FOLD_SENTINEL)
+        self.work_filter_mode = WorkFilterMode::All;
+
+        if let Some(wid) = owner_wid {
+            if let Some(w) = self.snapshot.work_item_by_id(&wid).cloned() {
+                if w.state == "deferred" {
+                    self.work_deferred_expanded = true;
+                } else if w.state == "done" {
+                    if w.closed_kind == "dropped" {
+                        self.work_dropped_expanded = true;
+                    } else {
+                        self.work_done_expanded = true;
+                    }
+                }
+            }
+            self.work_item_expanded.insert(wid, true);
         } else {
-            target_repo.clone()
+            self.work_unregistered_expanded = Some(true);
+        }
+
+        let lookup_id = if run_id.is_empty() {
+            target_run_id
+        } else {
+            run_id.to_string()
         };
-        match target_group {
-            GroupKind::Collected => {
-                self.expanded_folds
-                    .insert((fold_scope, CollapseKind::Collected));
-            }
-            GroupKind::MergedUncleaned => {
-                self.expanded_folds
-                    .insert((fold_scope, CollapseKind::MergedUncleaned));
-            }
-            GroupKind::Stopped => {
-                self.expanded_folds
-                    .insert((fold_scope, CollapseKind::Stopped));
-            }
-            GroupKind::Pending if is_stale => {
-                self.expanded_folds
-                    .insert((fold_scope, CollapseKind::StalePending));
-            }
-            _ => {}
-        }
-        self.rebuild_rows_inner(Some(SelectionKey::Run(
-            target_repo.clone(),
-            target_run_id.clone(),
-        )));
-        if let Some(pos) = self.rows.iter().position(|r| {
-            matches!(
-                r,
-                ListRow::Run {
-                    repo_idx: ri,
-                    run_idx: rj
-                } if *ri == repo_idx && *rj == run_idx
-            )
-        }) {
-            self.selected_row = Some(pos);
-        }
+        self.rebuild_side_lists();
+        self.rebuild_work_rows(Some(format!("__run_id__{lookup_id}")));
         self.overlay = Overlay::None;
-        self.tab = ViewTab::Runs;
+        self.tab = ViewTab::Work;
         self.focus = FocusPane::List;
         self.detail_scroll = 0;
         self.dirty = true;
         true
     }
 
-    /// Jump from a Work item (or open WorkCard) to its linked Run in the Runs view.
+    /// Jump from a Work item (or open WorkCard) to its linked Run sub-row in the Work view.
     pub fn jump_to_work_run(&mut self, work_id: Option<&str>) -> bool {
         let item = match work_id {
             Some(id) => self.snapshot.work_item_by_id(id).cloned(),
@@ -1884,63 +1513,14 @@ impl App {
         true
     }
 
-    pub fn toggle_selected_fold(&mut self) -> bool {
-        let Some(row_idx) = self.selected_row else {
-            return false;
-        };
-        let Some(&ListRow::ToggleFold { repo_idx, kind, .. }) = self.rows.get(row_idx) else {
-            return false;
-        };
-        let path = self
-            .snapshot
-            .repos
-            .get(repo_idx)
-            .map(|r| r.path.clone())
-            .unwrap_or_else(|| PathBuf::from(GLOBAL_FOLD_SENTINEL));
-        let key = (path.clone(), kind);
-        if !self.expanded_folds.remove(&key) {
-            self.expanded_folds.insert(key);
-        }
-        self.rebuild_rows_inner(Some(SelectionKey::Fold(path, kind)));
-        self.dirty = true;
-        true
-    }
-
     pub fn selected_run(&self) -> Option<&RunItem> {
-        let row_idx = self.selected_row?;
-        match self.rows.get(row_idx)? {
-            ListRow::Run { repo_idx, run_idx } => {
-                self.snapshot.repos.get(*repo_idx)?.runs.get(*run_idx)
-            }
-            _ => None,
-        }
+        let (repo_idx, run_idx) = self.selected_run_indices()?;
+        self.snapshot.repos.get(repo_idx)?.runs.get(run_idx)
     }
 
-    /// Selected run indices `(repo_idx, run_idx)` or fallback to newest run so right pane stays populated.
+    /// Selected run indices `(repo_idx, run_idx)` when a run sub-row is highlighted in Work view.
     pub fn preview_run_indices(&self) -> Option<(usize, usize)> {
-        if let Some(row_idx) = self.selected_row {
-            match self.rows.get(row_idx) {
-                Some(ListRow::Run { repo_idx, run_idx }) => {
-                    return Some((*repo_idx, *run_idx));
-                }
-                Some(ListRow::MergeEntry { .. } | ListRow::DagQueueEntry { .. }) => {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-        // Fallback when no active run is directly selected (e.g. cursor on collapsed fold):
-        // pick the newest Collected or MergedUncleaned (or any) run across repos.
-        let mut best: Option<(u64, usize, usize)> = None;
-        for (ri, repo) in self.snapshot.repos.iter().enumerate() {
-            for (rj, r) in repo.runs.iter().enumerate() {
-                let ago = r.last_activity_seconds();
-                if best.is_none_or(|(b_ago, _, _)| ago < b_ago) {
-                    best = Some((ago, ri, rj));
-                }
-            }
-        }
-        best.map(|(_, ri, rj)| (ri, rj))
+        self.selected_run_indices()
     }
 
     /// On-demand read + cache of `<runsDir>/<run>/card.json` for a single run (zero snapshot bloat).
@@ -1957,9 +1537,9 @@ impl App {
     }
 
     pub fn selected_merge_row(&self) -> Option<&MergeRunItem> {
-        let row_idx = self.selected_row?;
-        match self.rows.get(row_idx)? {
-            ListRow::MergeEntry { idx } => self.snapshot.merges.get(*idx),
+        let row_idx = self.selected_work_row?;
+        match self.work_rows.get(row_idx)? {
+            WorkRow::MergeEntry { idx } => self.snapshot.merges.get(*idx),
             _ => None,
         }
     }
@@ -2101,9 +1681,9 @@ impl App {
     }
 
     pub fn selected_dag_queue(&self) -> Option<&DagQueueItem> {
-        let row_idx = self.selected_row?;
-        match self.rows.get(row_idx)? {
-            ListRow::DagQueueEntry { idx } => self.snapshot.dag_queue.get(*idx),
+        let row_idx = self.selected_work_row?;
+        match self.work_rows.get(row_idx)? {
+            WorkRow::DagQueueEntry { idx } => self.snapshot.dag_queue.get(*idx),
             _ => None,
         }
     }
@@ -2346,7 +1926,7 @@ impl App {
 
     pub fn open_command_modal(&mut self, action: WriteAction) {
         let Some(run) = self.selected_run().cloned() else {
-            self.set_toast("当前没有选中的任务");
+            self.set_toast("请先展开并选中一条运行子行");
             return;
         };
         let (command, note) = build_write_command(&self.delegate_bin, &self.cwd, &run, action);
@@ -2646,14 +2226,14 @@ impl App {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) -> AppAction {
-        // Unified 5-tab navigation: `1`..=`5` and `[` / `]`. Old `0` & `O/w/A/e/m/b` switches removed.
+        // Unified 4-tab navigation: `1`..=`4` (`工作 / 总览 / 额度 / 事件`) and `[` / `]`.
         let switch_tab = |app: &mut App, next: ViewTab| -> AppAction {
             if app.tab != next {
                 app.tab = next;
                 app.focus = FocusPane::List;
                 app.detail_scroll = 0;
                 app.dirty = true;
-                if next == ViewTab::Runs && app.needs_selected_result() {
+                if next == ViewTab::Work && app.needs_selected_result() {
                     return AppAction::LoadSelectedResult;
                 }
                 return AppAction::Redraw;
@@ -2661,11 +2241,10 @@ impl App {
             AppAction::None
         };
         match key.code {
-            KeyCode::Char('1') => return switch_tab(self, ViewTab::Overview),
-            KeyCode::Char('2') => return switch_tab(self, ViewTab::Work),
-            KeyCode::Char('3') => return switch_tab(self, ViewTab::Runs),
-            KeyCode::Char('4') => return switch_tab(self, ViewTab::Quota),
-            KeyCode::Char('5') => return switch_tab(self, ViewTab::Events),
+            KeyCode::Char('1') => return switch_tab(self, ViewTab::Work),
+            KeyCode::Char('2') => return switch_tab(self, ViewTab::Overview),
+            KeyCode::Char('3') => return switch_tab(self, ViewTab::Quota),
+            KeyCode::Char('4') => return switch_tab(self, ViewTab::Events),
             KeyCode::Char('[') => {
                 let prev = self.tab.prev();
                 return switch_tab(self, prev);
@@ -2934,9 +2513,12 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => match self.focus {
                     FocusPane::List => {
                         if self.move_work_selection(1) {
-                            self.detail_scroll = 0;
                             self.dirty = true;
-                            AppAction::Redraw
+                            if self.needs_selected_result() {
+                                AppAction::LoadSelectedResult
+                            } else {
+                                AppAction::Redraw
+                            }
                         } else {
                             AppAction::None
                         }
@@ -2950,9 +2532,12 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => match self.focus {
                     FocusPane::List => {
                         if self.move_work_selection(-1) {
-                            self.detail_scroll = 0;
                             self.dirty = true;
-                            AppAction::Redraw
+                            if self.needs_selected_result() {
+                                AppAction::LoadSelectedResult
+                            } else {
+                                AppAction::Redraw
+                            }
                         } else {
                             AppAction::None
                         }
@@ -2966,9 +2551,12 @@ impl App {
                 KeyCode::PageDown => match self.focus {
                     FocusPane::List => {
                         if self.move_work_selection(10) {
-                            self.detail_scroll = 0;
                             self.dirty = true;
-                            AppAction::Redraw
+                            if self.needs_selected_result() {
+                                AppAction::LoadSelectedResult
+                            } else {
+                                AppAction::Redraw
+                            }
                         } else {
                             AppAction::None
                         }
@@ -2982,9 +2570,12 @@ impl App {
                 KeyCode::PageUp => match self.focus {
                     FocusPane::List => {
                         if self.move_work_selection(-10) {
-                            self.detail_scroll = 0;
                             self.dirty = true;
-                            AppAction::Redraw
+                            if self.needs_selected_result() {
+                                AppAction::LoadSelectedResult
+                            } else {
+                                AppAction::Redraw
+                            }
                         } else {
                             AppAction::None
                         }
@@ -3002,7 +2593,11 @@ impl App {
                             self.selected_work_row = first;
                             self.detail_scroll = 0;
                             self.dirty = true;
-                            AppAction::Redraw
+                            if self.needs_selected_result() {
+                                AppAction::LoadSelectedResult
+                            } else {
+                                AppAction::Redraw
+                            }
                         } else {
                             AppAction::None
                         }
@@ -3020,7 +2615,11 @@ impl App {
                             self.selected_work_row = last;
                             self.detail_scroll = 0;
                             self.dirty = true;
-                            AppAction::Redraw
+                            if self.needs_selected_result() {
+                                AppAction::LoadSelectedResult
+                            } else {
+                                AppAction::Redraw
+                            }
                         } else {
                             AppAction::None
                         }
@@ -3033,6 +2632,10 @@ impl App {
                 },
                 KeyCode::Enter => {
                     if self.toggle_selected_work_fold() {
+                        AppAction::Redraw
+                    } else if self.selected_run().is_some() {
+                        AppAction::OpenFullResult
+                    } else if self.set_selected_work_item_runs_expanded(None) {
                         AppAction::Redraw
                     } else if self.last_terminal_width < 110 {
                         if let Some(w) = self.selected_work_item().cloned() {
@@ -3055,19 +2658,129 @@ impl App {
                     }
                 }
                 KeyCode::Char(' ') => {
-                    if self.toggle_selected_work_fold() {
+                    if self.toggle_selected_work_fold()
+                        || self.set_selected_work_item_runs_expanded(None)
+                    {
                         AppAction::Redraw
                     } else {
                         AppAction::None
                     }
                 }
-                KeyCode::Char('t') | KeyCode::Right => {
+                KeyCode::Right => {
+                    if self.set_selected_work_fold(true)
+                        || self.set_selected_work_item_runs_expanded(Some(true))
+                    {
+                        AppAction::Redraw
+                    } else if let Some(row_idx) = self.selected_work_row {
+                        match self.work_rows.get(row_idx) {
+                            Some(WorkRow::Item {
+                                run_count,
+                                runs_expanded: true,
+                                ..
+                            }) if *run_count > 0 => {
+                                // Already expanded: step into the first RunSub below
+                                if self.move_work_selection(1) {
+                                    self.dirty = true;
+                                    if self.needs_selected_result() {
+                                        AppAction::LoadSelectedResult
+                                    } else {
+                                        AppAction::Redraw
+                                    }
+                                } else {
+                                    AppAction::None
+                                }
+                            }
+                            Some(WorkRow::Item { .. }) => {
+                                self.set_toast("该工作项暂无关联运行");
+                                AppAction::Redraw
+                            }
+                            Some(WorkRow::RunSub { .. }) => {
+                                if self.last_terminal_width < 110 {
+                                    AppAction::OpenFullResult
+                                } else {
+                                    self.focus = FocusPane::Detail;
+                                    self.dirty = true;
+                                    AppAction::Redraw
+                                }
+                            }
+                            _ => AppAction::None,
+                        }
+                    } else {
+                        AppAction::None
+                    }
+                }
+                KeyCode::Left => {
+                    if self.focus == FocusPane::Detail {
+                        self.focus = FocusPane::List;
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else if self.set_selected_work_fold(false)
+                        || self.set_selected_work_item_runs_expanded(Some(false))
+                    {
+                        AppAction::Redraw
+                    } else if let Some(wid) = self.selected_run_parent_work_id() {
+                        // On a RunSub nested under a work item: jump back to parent WorkItem
+                        self.rebuild_work_rows(Some(wid));
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else if self.selected_run().is_some() {
+                        // On an unregistered RunSub: jump back to the「未登记」fold toggle
+                        self.rebuild_work_rows(Some("__fold_unregistered__".to_string()));
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else {
+                        AppAction::None
+                    }
+                }
+                KeyCode::Char('i') => {
+                    // Narrow-screen quick WorkCard overlay even when work item has runs
+                    if let Some(w) = self.selected_work_item().cloned() {
+                        self.overlay = Overlay::WorkCard {
+                            work_id: w.id,
+                            scroll: 0,
+                        };
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else {
+                        AppAction::None
+                    }
+                }
+                KeyCode::Char('t') => {
                     if self.jump_to_work_run(None) {
                         if self.needs_selected_result() {
                             AppAction::LoadSelectedResult
                         } else {
                             AppAction::Redraw
                         }
+                    } else {
+                        AppAction::Redraw
+                    }
+                }
+                KeyCode::Char('w') => {
+                    if let Some(wid) = self.selected_run_parent_work_id() {
+                        self.rebuild_work_rows(Some(wid));
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else if self.selected_run().is_some() {
+                        self.set_toast("当前运行未登记工作项");
+                        AppAction::Redraw
+                    } else {
+                        AppAction::None
+                    }
+                }
+                KeyCode::Char('u') => {
+                    self.work_filter_mode =
+                        if self.work_filter_mode == WorkFilterMode::RunningOnly {
+                            WorkFilterMode::All
+                        } else {
+                            WorkFilterMode::RunningOnly
+                        };
+                    self.work_scroll_line = 0;
+                    self.detail_scroll = 0;
+                    self.rebuild_work_rows(None);
+                    self.dirty = true;
+                    if self.needs_selected_result() {
+                        AppAction::LoadSelectedResult
                     } else {
                         AppAction::Redraw
                     }
@@ -3097,6 +2810,51 @@ impl App {
                     self.dirty = true;
                     AppAction::Redraw
                 }
+                KeyCode::Char('d') => {
+                    if self.selected_run().is_some() {
+                        AppAction::OpenDiffStat
+                    } else {
+                        self.set_toast("请先展开并选中一条运行子行再按 d 看 Diff");
+                        AppAction::Redraw
+                    }
+                }
+                KeyCode::Char('a') => {
+                    if let Some(m) = self.selected_merge_row().cloned() {
+                        let cmd = format_repo_cmd(
+                            &self.cwd,
+                            &m.repo_path,
+                            &format!(
+                                "{} apply --keep-commits {}",
+                                shell_quote(&self.delegate_bin.to_string_lossy()),
+                                shell_quote(&m.merge_run)
+                            ),
+                        );
+                        let note = if m.applied {
+                            "该合入批次已合回源仓库。".to_string()
+                        } else if !m.merge_accept_ok {
+                            "最终 mergeAccept 未通过，请先排查报告再合回。".to_string()
+                        } else {
+                            "把集成提交链落回源仓库，不推送远端。".to_string()
+                        };
+                        self.overlay = Overlay::CommandModal {
+                            action_label: "合回源仓库 (apply --keep-commits)".to_string(),
+                            command: cmd,
+                            note,
+                        };
+                        self.dirty = true;
+                    } else {
+                        self.open_command_modal(WriteAction::Apply);
+                    }
+                    AppAction::Redraw
+                }
+                KeyCode::Char('c') => {
+                    self.open_command_modal(WriteAction::Clean);
+                    AppAction::Redraw
+                }
+                KeyCode::Char('s') => {
+                    self.open_command_modal(WriteAction::Stop);
+                    AppAction::Redraw
+                }
                 KeyCode::Char('p') => {
                     if let Some(c) = self.selected_work_candidate().cloned() {
                         let cmd = format_repo_cmd(
@@ -3115,13 +2873,25 @@ impl App {
                         };
                         self.dirty = true;
                         AppAction::Redraw
+                    } else if self.selected_run().is_some() {
+                        self.open_command_modal(WriteAction::Reply);
+                        AppAction::Redraw
                     } else {
-                        self.set_toast("请先展开并选中一条侦察候选");
+                        self.set_toast("请先选中运行子行（reply）或侦察候选（radar pick）");
                         AppAction::Redraw
                     }
                 }
+                KeyCode::Char('R') => {
+                    self.open_command_modal(WriteAction::Reply);
+                    AppAction::Redraw
+                }
                 KeyCode::Char('y') => {
-                    if let Some(w) = self.selected_work_item().cloned() {
+                    if let Some(run) = self.selected_run().cloned() {
+                        let action = recommended_action(&run);
+                        let (cmd, _) =
+                            build_write_command(&self.delegate_bin, &self.cwd, &run, action);
+                        AppAction::CopyClipboard(cmd)
+                    } else if let Some(w) = self.selected_work_item().cloned() {
                         let cmd = build_work_next_command(&self.delegate_bin, &self.cwd, &w);
                         AppAction::CopyClipboard(cmd)
                     } else if let Some(c) = self.selected_work_candidate().cloned() {
@@ -3132,6 +2902,17 @@ impl App {
                                 "{} radar pick {}",
                                 shell_quote(&self.delegate_bin.to_string_lossy()),
                                 shell_quote(&c.id)
+                            ),
+                        );
+                        AppAction::CopyClipboard(cmd)
+                    } else if let Some(m) = self.selected_merge_row().cloned() {
+                        let cmd = format_repo_cmd(
+                            &self.cwd,
+                            &m.repo_path,
+                            &format!(
+                                "{} apply --keep-commits {}",
+                                shell_quote(&self.delegate_bin.to_string_lossy()),
+                                shell_quote(&m.merge_run)
                             ),
                         );
                         AppAction::CopyClipboard(cmd)
@@ -3357,271 +3138,7 @@ impl App {
             };
         }
 
-        // `3 运行` (`ViewTab::Runs`)
-        match key.code {
-            KeyCode::Char('q') => AppAction::Quit,
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    FocusPane::List => FocusPane::Detail,
-                    FocusPane::Detail => FocusPane::List,
-                };
-                self.dirty = true;
-                AppAction::Redraw
-            }
-            KeyCode::Char('v') => {
-                let prev = self.current_selection_key();
-                self.runs_group_mode = match self.runs_group_mode {
-                    RunsGroupMode::ByStatus => RunsGroupMode::ByRepo,
-                    RunsGroupMode::ByRepo => RunsGroupMode::ByStatus,
-                };
-                self.rebuild_rows_inner(prev);
-                self.dirty = true;
-                AppAction::Redraw
-            }
-            KeyCode::Char('w') => {
-                if let Some(run) = self.selected_run().cloned() {
-                    if let Some(wid) = self.snapshot.work_id_for_run(&run) {
-                        if self.jump_to_work_id(&wid) {
-                            return AppAction::Redraw;
-                        }
-                    }
-                }
-                self.set_toast("当前运行未关联工作项");
-                AppAction::Redraw
-            }
-            KeyCode::Down | KeyCode::Char('j') => match self.focus {
-                FocusPane::List => {
-                    if self.move_selection(1) {
-                        self.dirty = true;
-                        if self.needs_selected_result() {
-                            AppAction::LoadSelectedResult
-                        } else {
-                            AppAction::Redraw
-                        }
-                    } else {
-                        AppAction::None
-                    }
-                }
-                FocusPane::Detail => {
-                    self.detail_scroll = self.detail_scroll.saturating_add(1);
-                    self.dirty = true;
-                    AppAction::Redraw
-                }
-            },
-            KeyCode::Up | KeyCode::Char('k') => match self.focus {
-                FocusPane::List => {
-                    if self.move_selection(-1) {
-                        self.dirty = true;
-                        if self.needs_selected_result() {
-                            AppAction::LoadSelectedResult
-                        } else {
-                            AppAction::Redraw
-                        }
-                    } else {
-                        AppAction::None
-                    }
-                }
-                FocusPane::Detail => {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
-                    self.dirty = true;
-                    AppAction::Redraw
-                }
-            },
-            KeyCode::PageDown => match self.focus {
-                FocusPane::List => {
-                    if self.move_selection(10) {
-                        self.dirty = true;
-                        if self.needs_selected_result() {
-                            AppAction::LoadSelectedResult
-                        } else {
-                            AppAction::Redraw
-                        }
-                    } else {
-                        AppAction::None
-                    }
-                }
-                FocusPane::Detail => {
-                    self.detail_scroll = self.detail_scroll.saturating_add(10);
-                    self.dirty = true;
-                    AppAction::Redraw
-                }
-            },
-            KeyCode::PageUp => match self.focus {
-                FocusPane::List => {
-                    if self.move_selection(-10) {
-                        self.dirty = true;
-                        if self.needs_selected_result() {
-                            AppAction::LoadSelectedResult
-                        } else {
-                            AppAction::Redraw
-                        }
-                    } else {
-                        AppAction::None
-                    }
-                }
-                FocusPane::Detail => {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(10);
-                    self.dirty = true;
-                    AppAction::Redraw
-                }
-            },
-            KeyCode::Home | KeyCode::Char('g') => match self.focus {
-                FocusPane::List => {
-                    let first = self.rows.iter().position(ListRow::is_selectable);
-                    if first != self.selected_row {
-                        self.selected_row = first;
-                        self.detail_scroll = 0;
-                        self.dirty = true;
-                        if self.needs_selected_result() {
-                            AppAction::LoadSelectedResult
-                        } else {
-                            AppAction::Redraw
-                        }
-                    } else {
-                        AppAction::None
-                    }
-                }
-                FocusPane::Detail => {
-                    self.detail_scroll = 0;
-                    self.dirty = true;
-                    AppAction::Redraw
-                }
-            },
-            KeyCode::End | KeyCode::Char('G') => match self.focus {
-                FocusPane::List => {
-                    let last = self.rows.iter().rposition(ListRow::is_selectable);
-                    if last != self.selected_row {
-                        self.selected_row = last;
-                        self.detail_scroll = 0;
-                        self.dirty = true;
-                        if self.needs_selected_result() {
-                            AppAction::LoadSelectedResult
-                        } else {
-                            AppAction::Redraw
-                        }
-                    } else {
-                        AppAction::None
-                    }
-                }
-                FocusPane::Detail => {
-                    self.detail_scroll = usize::MAX / 2;
-                    self.dirty = true;
-                    AppAction::Redraw
-                }
-            },
-            KeyCode::Enter => {
-                if self.toggle_selected_fold() {
-                    AppAction::Redraw
-                } else if self.selected_run().is_some() {
-                    AppAction::OpenFullResult
-                } else if self.selected_merge_row().is_some() {
-                    self.focus = FocusPane::Detail;
-                    self.dirty = true;
-                    AppAction::Redraw
-                } else {
-                    AppAction::None
-                }
-            }
-            KeyCode::Char(' ') => {
-                if self.toggle_selected_fold() {
-                    AppAction::Redraw
-                } else {
-                    AppAction::None
-                }
-            }
-            KeyCode::Char('d') => {
-                if self.selected_run().is_some() {
-                    AppAction::OpenDiffStat
-                } else {
-                    AppAction::None
-                }
-            }
-            KeyCode::Char('Q') => AppAction::RefreshQuota,
-            KeyCode::Char('r') => AppAction::Refresh,
-            KeyCode::Char('/') => {
-                self.filter_mode = true;
-                self.dirty = true;
-                AppAction::Redraw
-            }
-            KeyCode::Esc => {
-                if !self.filter.is_empty() {
-                    let prev = self.selected_run().map(|r| (r.repo_path.clone(), r.run.clone()));
-                    self.filter.clear();
-                    self.rebuild_rows(prev);
-                    self.dirty = true;
-                    AppAction::Redraw
-                } else {
-                    AppAction::None
-                }
-            }
-            KeyCode::Char('a') => {
-                if let Some(m) = self.selected_merge_row().cloned() {
-                    let cmd = format_repo_cmd(
-                        &self.cwd,
-                        &m.repo_path,
-                        &format!(
-                            "{} apply --keep-commits {}",
-                            shell_quote(&self.delegate_bin.to_string_lossy()),
-                            shell_quote(&m.merge_run)
-                        ),
-                    );
-                    let note = if m.applied {
-                        "该合入批次已合回源仓库。".to_string()
-                    } else if !m.merge_accept_ok {
-                        "最终 mergeAccept 未通过，请先排查报告再合回。".to_string()
-                    } else {
-                        "把集成提交链落回源仓库，不推送远端。".to_string()
-                    };
-                    self.overlay = Overlay::CommandModal {
-                        action_label: "合回源仓库 (apply --keep-commits)".to_string(),
-                        command: cmd,
-                        note,
-                    };
-                    self.dirty = true;
-                } else {
-                    self.open_command_modal(WriteAction::Apply);
-                }
-                AppAction::Redraw
-            }
-            KeyCode::Char('c') => {
-                self.open_command_modal(WriteAction::Clean);
-                AppAction::Redraw
-            }
-            KeyCode::Char('s') => {
-                self.open_command_modal(WriteAction::Stop);
-                AppAction::Redraw
-            }
-            KeyCode::Char('p') | KeyCode::Char('R') => {
-                self.open_command_modal(WriteAction::Reply);
-                AppAction::Redraw
-            }
-            KeyCode::Char('y') => {
-                if let Some(run) = self.selected_run().cloned() {
-                    let action = recommended_action(&run);
-                    let (cmd, _) = build_write_command(&self.delegate_bin, &self.cwd, &run, action);
-                    AppAction::CopyClipboard(cmd)
-                } else if let Some(m) = self.selected_merge_row().cloned() {
-                    let cmd = format_repo_cmd(
-                        &self.cwd,
-                        &m.repo_path,
-                        &format!(
-                            "{} apply --keep-commits {}",
-                            shell_quote(&self.delegate_bin.to_string_lossy()),
-                            shell_quote(&m.merge_run)
-                        ),
-                    );
-                    AppAction::CopyClipboard(cmd)
-                } else {
-                    AppAction::None
-                }
-            }
-            KeyCode::Char('?') => {
-                self.overlay = Overlay::Help;
-                self.dirty = true;
-                AppAction::Redraw
-            }
-            _ => AppAction::None,
-        }
+        AppAction::None
     }
 
     fn handle_overview_key(&mut self, key: KeyEvent) -> AppAction {
@@ -4031,36 +3548,6 @@ impl App {
             _ => AppAction::None,
         }
     }
-
-    pub fn move_selection(&mut self, delta: isize) -> bool {
-        let selectable_indices: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.is_selectable().then_some(i))
-            .collect();
-        if selectable_indices.is_empty() {
-            self.selected_row = None;
-            return false;
-        }
-        let cur_pos = self
-            .selected_row
-            .and_then(|sel| selectable_indices.iter().position(|&i| i == sel))
-            .unwrap_or(0);
-        let next_pos = if delta >= 0 {
-            (cur_pos + delta as usize).min(selectable_indices.len() - 1)
-        } else {
-            cur_pos.saturating_sub((-delta) as usize)
-        };
-        let next_row = Some(selectable_indices[next_pos]);
-        if next_row != self.selected_row {
-            self.selected_row = next_row;
-            self.detail_scroll = 0;
-            true
-        } else {
-            false
-        }
-    }
 }
 
 pub fn recommended_action(run: &RunItem) -> WriteAction {
@@ -4274,52 +3761,6 @@ fn creates_parent_cycle(
         cur = parent_of.get(&node).copied();
     }
     false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_work_subtree(
-    idx: usize,
-    depth: usize,
-    guides: &mut Vec<bool>,
-    is_last_sibling: bool,
-    children_of: &HashMap<usize, Vec<usize>>,
-    extra_deps_of: &HashMap<usize, usize>,
-    emitted: &mut HashSet<usize>,
-    rows: &mut Vec<WorkRow>,
-) {
-    if !emitted.insert(idx) {
-        return;
-    }
-    let extra_deps = extra_deps_of.get(&idx).copied().unwrap_or(0);
-    rows.push(WorkRow::Item {
-        work_idx: idx,
-        depth,
-        branch_guides: guides.clone(),
-        is_last_sibling,
-        extra_deps,
-    });
-    if let Some(kids) = children_of.get(&idx) {
-        let len = kids.len();
-        for (pos, &kid) in kids.iter().enumerate() {
-            let kid_last = pos + 1 == len;
-            if depth > 0 {
-                guides.push(!is_last_sibling);
-            }
-            emit_work_subtree(
-                kid,
-                depth + 1,
-                guides,
-                kid_last,
-                children_of,
-                extra_deps_of,
-                emitted,
-                rows,
-            );
-            if depth > 0 {
-                guides.pop();
-            }
-        }
-    }
 }
 
 pub fn build_work_next_command(delegate_bin: &Path, cwd: &Path, w: &WorkItem) -> String {

@@ -1,5 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use delegate_tui::app::{build_write_command, App, AppAction, CollapseKind, ListRow, Overlay, WriteAction};
+use delegate_tui::app::{
+    build_write_command, App, AppAction, Overlay, WorkFoldKind, WorkRow, WriteAction,
+};
 use delegate_tui::data::{
     extract_result_excerpt, parse_lane_json, parse_lane_text, parse_proc_loadavg,
     parse_proc_meminfo, parse_status_jsonl, sort_repos_for_cwd,
@@ -137,58 +139,47 @@ fn folds_stale_pending_and_merged_by_default_and_toggles_on_enter() {
         ..AppSnapshot::default()
     };
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/tmp/demo"), 5);
-    app.tab = delegate_tui::app::ViewTab::Runs;
 
-    // Only the fresh pending run is visible; stale pending & merged are collapsed into ToggleFold rows.
+    // Without registered work items, all 4 runs appear under auto-expanded「未登记」group.
     let visible_runs: usize = app
-        .rows
+        .work_rows
         .iter()
-        .filter(|r| matches!(r, ListRow::Run { .. }))
+        .filter(|r| matches!(r, WorkRow::RunSub { .. }))
         .count();
-    assert_eq!(visible_runs, 1);
-    assert!(app.rows.iter().any(|r| matches!(
+    assert_eq!(visible_runs, 4);
+    assert!(app.work_rows.iter().any(|r| matches!(
         r,
-        ListRow::ToggleFold {
-            kind: CollapseKind::StalePending,
-            count: 2,
-            expanded: false,
-            ..
-        }
-    )));
-    assert!(app.rows.iter().any(|r| matches!(
-        r,
-        ListRow::ToggleFold {
-            kind: CollapseKind::MergedUncleaned,
-            count: 1,
-            expanded: false,
-            ..
+        WorkRow::FoldToggle {
+            kind: WorkFoldKind::Unregistered,
+            count: 4,
+            expanded: true,
         }
     )));
 
-    // Move down to the StalePending fold row and press Enter -> expands 2 stale runs.
-    assert!(app.move_selection(1));
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        AppAction::Redraw
-    );
-    let visible_after_expand: usize = app
-        .rows
-        .iter()
-        .filter(|r| matches!(r, ListRow::Run { .. }))
-        .count();
-    assert_eq!(visible_after_expand, 3);
-
-    // Press Enter again -> collapses back to 1.
+    // Move up to the Unregistered fold toggle and press Enter -> collapses to 0 visible RunSub rows.
+    assert!(app.move_work_selection(-1));
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         AppAction::Redraw
     );
     let visible_after_collapse: usize = app
-        .rows
+        .work_rows
         .iter()
-        .filter(|r| matches!(r, ListRow::Run { .. }))
+        .filter(|r| matches!(r, WorkRow::RunSub { .. }))
         .count();
-    assert_eq!(visible_after_collapse, 1);
+    assert_eq!(visible_after_collapse, 0);
+
+    // Press Enter again -> expands back to 4.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::Redraw
+    );
+    let visible_after_expand: usize = app
+        .work_rows
+        .iter()
+        .filter(|r| matches!(r, WorkRow::RunSub { .. }))
+        .count();
+    assert_eq!(visible_after_expand, 4);
 }
 
 #[test]
@@ -276,7 +267,7 @@ fn snapshot_fingerprint_skips_redraw_when_unchanged_and_preserves_selection() {
     );
     app.dirty = false;
     // Move to second run
-    assert!(app.move_selection(1));
+    assert!(app.move_work_selection(1));
     let selected_id = app.selected_run().unwrap().run.clone();
 
     // Only refreshed_at changed -> must NOT trigger redraw
@@ -313,7 +304,6 @@ fn write_actions_only_generate_commands_and_filter_narrows_rows() {
         PathBuf::from("/home/dev/other"),
         5,
     );
-    app.tab = delegate_tui::app::ViewTab::Runs;
 
     // Press 'a' -> opens CommandModal with cd prefix (since cwd != repo)
     let action = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
@@ -365,7 +355,6 @@ fn run_appends_counts_parse_and_render_in_detail_pane() {
         PathBuf::from("/home/dev/demo-api"),
         30,
     );
-    app.tab = delegate_tui::app::ViewTab::Runs;
     let backend = ratatui::backend::TestBackend::new(120, 32);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal
@@ -409,32 +398,29 @@ fn collected_readonly_and_cleaned_runs_fold_by_default_and_exclude_from_pending(
         PathBuf::from("/home/dev/demo-api"),
         5,
     );
-    app.tab = delegate_tui::app::ViewTab::Runs;
-    // Only the 2 Pending runs are visible by default; the 2 Collected runs are folded.
+    // Unregistered runs are visible under the「未登记」group and toggle cleanly with Enter.
     let visible_runs = app
-        .rows
+        .work_rows
         .iter()
-        .filter(|r| matches!(r, ListRow::Run { .. }))
+        .filter(|r| matches!(r, WorkRow::RunSub { .. }))
         .count();
-    assert_eq!(visible_runs, 2);
-    assert!(app.rows.iter().any(|r| matches!(
+    assert_eq!(visible_runs, 4);
+    assert!(app.work_rows.iter().any(|r| matches!(
         r,
-        ListRow::ToggleFold {
-            kind: CollapseKind::Collected,
-            count: 2,
-            expanded: false,
-            ..
+        WorkRow::FoldToggle {
+            kind: WorkFoldKind::Unregistered,
+            count: 4,
+            expanded: true,
         }
     )));
-    // Move to Collected fold row and press Enter -> expands to 4 visible runs.
-    assert!(app.move_selection(2));
+    assert!(app.move_work_selection(-1));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let visible_after = app
-        .rows
+        .work_rows
         .iter()
-        .filter(|r| matches!(r, ListRow::Run { .. }))
+        .filter(|r| matches!(r, WorkRow::RunSub { .. }))
         .count();
-    assert_eq!(visible_after, 4);
+    assert_eq!(visible_after, 0);
 }
 
 #[test]
@@ -587,4 +573,147 @@ fn parse_line_stats_json_reads_total_lines_by_repo_and_daily_totals() {
     assert_eq!(tl.daily_totals.len(), 2);
     assert_eq!(tl.daily_totals[0].total, 410000);
     assert_eq!(tl.daily_totals[1].total, 412345);
+}
+
+#[test]
+fn tokens_delta_and_rework_author_rounds_never_double_count() {
+    use delegate_tui::data::parse_snapshot_json;
+
+    let raw = r#"{
+        "schemaVersion": 1,
+        "generatedAt": "2026-11-30T04:00:00Z",
+        "seq": 500,
+        "repos": [{
+            "path": "/home/dev/demo-api",
+            "runs": [
+                {
+                    "run": "20261130-010000-agy-r1",
+                    "name": "会话续作测试",
+                    "state": "delivered",
+                    "mode": "write",
+                    "workId": "W200",
+                    "elapsedSeconds": 120,
+                    "tokens": {"input": 30000, "output": 10000}
+                },
+                {
+                    "run": "20261130-013000-agy-r2",
+                    "name": "reply to 会话续作测试",
+                    "parent": "20261130-010000-agy-r1",
+                    "chainName": "会话续作测试",
+                    "chainRound": 2,
+                    "state": "delivered",
+                    "mode": "write",
+                    "workId": "W200",
+                    "elapsedSeconds": 180,
+                    "tokens": {"input": 80000, "output": 20000},
+                    "tokensDelta": {"input": 50000, "output": 10000},
+                    "reviewTokens": {"input": 12000, "output": 3000}
+                },
+                {
+                    "run": "20261130-020000-rework-run",
+                    "name": "同run返工两轮",
+                    "state": "applied",
+                    "mode": "write",
+                    "workId": "W201",
+                    "applied": true,
+                    "elapsedSeconds": 420,
+                    "tokens": {"total": 180000},
+                    "authorRounds": [
+                        {"round": 1, "run": "20261130-020000-rework-run", "kind": "initial", "current": false},
+                        {"round": 2, "run": "20261130-020000-rework-run", "kind": "rework", "current": true}
+                    ]
+                }
+            ]
+        }],
+        "work": [
+            {"id": "W200", "title": "多轮agy续作", "repo": "/home/dev/demo-api", "repoLabel": "demo-api", "state": "active", "runs": ["20261130-013000-agy-r2"]},
+            {"id": "W201", "title": "同run审后返工", "repo": "/home/dev/demo-api", "repoLabel": "demo-api", "state": "done", "runs": ["20261130-020000-rework-run"]}
+        ],
+        "events": [],
+        "lane": {}
+    }"#;
+
+    let snap = parse_snapshot_json(raw, Some(Path::new("/home/dev")), None).unwrap();
+
+    // 1. Multi-round agy reply chain: round 2 uses tokensDelta (60k) + reviewTokens (15k) = 75k,
+    //    NOT cumulative tokens (100k) + reviewTokens (15k) = 115k.
+    let w200 = snap.work.iter().find(|w| w.id == "W200").unwrap();
+    let r_agy = snap.repos[0]
+        .runs
+        .iter()
+        .find(|r| r.run == "20261130-013000-agy-r2")
+        .unwrap();
+    assert_eq!(r_agy.tokens_total, Some(75_000));
+    assert_eq!(r_agy.tokens_input, Some(50_000));
+    assert_eq!(r_agy.tokens_output, Some(10_000));
+    assert_eq!(r_agy.chain_rounds.len(), 2);
+    assert_eq!(r_agy.chain_rounds[0].tokens_total, Some(40_000));
+    assert_eq!(r_agy.chain_rounds[1].tokens_total, Some(75_000));
+    assert_eq!(r_agy.effective_tokens_total(), Some(115_000));
+    assert_eq!(snap.work_tokens_total(w200), Some(115_000));
+
+    // 2. Single run with intra-run rework `authorRounds` sharing the same `run` ID:
+    //    earlier round does not inherit whole-run tokens/elapsed/applied, and sum does not double.
+    let w201 = snap.work.iter().find(|w| w.id == "W201").unwrap();
+    let mut r_rw = snap.repos[0]
+        .runs
+        .iter()
+        .find(|r| r.run == "20261130-020000-rework-run")
+        .unwrap()
+        .clone();
+    assert_eq!(r_rw.chain_rounds.len(), 2);
+    assert_eq!(r_rw.chain_rounds[0].tokens_total, None);
+    assert_eq!(r_rw.chain_rounds[0].elapsed_seconds, None);
+    assert!(!r_rw.chain_rounds[0].applied);
+    assert_eq!(r_rw.chain_rounds[1].tokens_total, Some(180_000));
+    assert_eq!(r_rw.chain_rounds[1].elapsed_seconds, Some(420));
+    assert!(r_rw.chain_rounds[1].applied);
+    assert_eq!(r_rw.effective_tokens_total(), Some(180_000));
+    assert_eq!(snap.work_tokens_total(w201), Some(180_000));
+
+    // Even if duplicate `tokens_total` were manually attached to both rounds sharing the same run ID,
+    // `effective_tokens_total` still deduplicates by `r.run`.
+    r_rw.chain_rounds[0].tokens_total = Some(180_000);
+    assert_eq!(r_rw.effective_tokens_total(), Some(180_000));
+}
+
+#[test]
+fn parse_alerts_normalizes_legacy_5_tab_hints_and_is_idempotent() {
+    use delegate_tui::data::parse_alerts_value;
+    use serde_json::json;
+
+    let legacy = json!([
+        {"level": "P0", "kind": "premerge_conflict", "label": "失败/冲突", "message": "foo 预合并冲突 → 按 3 查审查卡处理", "targetTab": 3, "targetId": "r1"},
+        {"level": "P0", "kind": "quota_drift", "label": "额度·登录态漂移", "message": "★a 当前本机登录态与记录不一致 → 按 4 核对", "targetTab": 4, "targetId": "a"},
+        {"level": "P1", "kind": "owner_blocked", "label": "等你拍板", "message": "[Q01] 标题（已等 3h）→ 按 2 处理", "targetTab": 2, "targetId": "Q01"},
+        {"level": "P1", "kind": "controller_stalled", "label": "卡主控 40m", "message": "bar 待主控处理 → 按 3", "targetTab": 3, "targetId": "r2"},
+        {"level": "P1", "kind": "disk_high", "label": "磁盘高水位", "message": "磁盘 85% → 可运行 delegate disk prune", "targetTab": 1},
+        {"level": "P1", "kind": "disk_stale_slot", "label": "长期占槽", "message": "baz 已 30h 占 12 GiB → 检查 apply/clean（不自动删）", "targetTab": 3, "targetId": "r3"}
+    ]);
+    let parsed = parse_alerts_value(&legacy);
+    assert_eq!(parsed.len(), 6);
+    assert_eq!(parsed[0].target_tab, 1);
+    assert!(parsed[0].message.ends_with("→ 按 1 查审查卡处理"));
+    assert_eq!(parsed[1].target_tab, 3);
+    assert!(parsed[1].message.ends_with("→ 按 3 核对"));
+    assert_eq!(parsed[2].target_tab, 1);
+    assert!(parsed[2].message.ends_with("→ 按 1 处理"));
+    assert_eq!(parsed[3].target_tab, 1);
+    assert!(parsed[3].message.ends_with("→ 按 1"));
+    assert_eq!(parsed[4].target_tab, 2);
+    assert_eq!(parsed[5].target_tab, 1);
+
+    // Passing already-4-tab alerts must be idempotent (no double-shifting).
+    let already_4_tab = json!([
+        {"level": "P0", "kind": "quota_drift", "label": "额度·登录态漂移", "message": "★a 当前本机登录态与记录不一致 → 按 3 核对", "targetTab": 3, "targetId": "a"},
+        {"level": "P1", "kind": "owner_blocked", "label": "等你拍板", "message": "[Q01] 标题（已等 3h）→ 按 1 处理", "targetTab": 1, "targetId": "Q01"},
+        {"level": "P1", "kind": "controller_stalled", "label": "卡主控 40m", "message": "bar 待主控处理 → 按 1", "targetTab": 1, "targetId": "r2"}
+    ]);
+    let parsed2 = parse_alerts_value(&already_4_tab);
+    assert_eq!(parsed2[0].target_tab, 3);
+    assert!(parsed2[0].message.ends_with("→ 按 3 核对"));
+    assert_eq!(parsed2[1].target_tab, 1);
+    assert!(parsed2[1].message.ends_with("→ 按 1 处理"));
+    assert_eq!(parsed2[2].target_tab, 1);
+    assert!(parsed2[2].message.ends_with("→ 按 1"));
 }

@@ -1085,6 +1085,63 @@ fn parse_remote_exec(v: &Value, now_epoch: Option<i64>) -> Option<RemoteExecInfo
     })
 }
 
+fn extract_token_obj_total(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let obj = v.as_object()?;
+    if let Some(total) = obj.get("total").and_then(Value::as_u64) {
+        return Some(total);
+    }
+    let inp = obj.get("input").and_then(Value::as_u64);
+    let out = obj.get("output").and_then(Value::as_u64);
+    let cr = obj.get("cacheRead").and_then(Value::as_u64);
+    let cw = obj.get("cacheWrite").and_then(Value::as_u64);
+    if inp.is_some() || out.is_some() || cr.is_some() || cw.is_some() {
+        Some(
+            inp.unwrap_or(0)
+                .saturating_add(out.unwrap_or(0))
+                .saturating_add(cr.unwrap_or(0))
+                .saturating_add(cw.unwrap_or(0)),
+        )
+    } else {
+        None
+    }
+}
+
+fn primary_tokens_obj(v: &Value) -> Option<&Value> {
+    v.get("tokensDelta")
+        .filter(|t| t.as_object().is_some_and(|o| !o.is_empty()))
+        .or_else(|| v.get("tokens"))
+}
+
+fn extract_run_tokens_total(v: &Value) -> Option<u64> {
+    let mut sum = 0u64;
+    let mut any = false;
+    // Prefer incremental `tokensDelta` (same-session agy reply runs store session-cumulative
+    // totals in `tokens` and per-round increment in `tokensDelta`), falling back to `tokens`.
+    if let Some(t) = extract_token_obj_total(primary_tokens_obj(v)) {
+        sum = sum.saturating_add(t);
+        any = true;
+    }
+    for key in ["reviewTokens", "scoutTokens"] {
+        if let Some(t) = extract_token_obj_total(v.get(key)) {
+            sum = sum.saturating_add(t);
+            any = true;
+        }
+    }
+    any.then_some(sum)
+}
+
+fn extract_started_at(v: &Value) -> Option<String> {
+    v.get("startedAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn build_chain_rounds(
     v: &Value,
     chain_ids: &[String],
@@ -1093,6 +1150,16 @@ fn build_chain_rounds(
 ) -> Vec<ChainRoundInfo> {
     if let Some(arr) = v.get("authorRounds").and_then(Value::as_array) {
         if !arr.is_empty() {
+            // Multiple `authorRounds` entries can share the same `run` ID when a single run went
+            // through post-review rework. Only the last entry for a given `run` ID inherits
+            // run-level `tokens_total` / `elapsed_seconds` / `applied` / `state` from `by_id`
+            // so earlier rework rounds do not duplicate the whole run's totals or merged status.
+            let mut last_idx_for_run: HashMap<&str, usize> = HashMap::new();
+            for (i, item) in arr.iter().enumerate() {
+                if let Some(rid) = item.get("run").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    last_idx_for_run.insert(rid, i);
+                }
+            }
             let mut out: Vec<ChainRoundInfo> = arr
                 .iter()
                 .enumerate()
@@ -1103,6 +1170,14 @@ fn build_chain_rounds(
                         .unwrap_or("")
                         .to_string();
                     let rv = by_id.get(&rid).copied();
+                    let is_cur = item
+                        .get("current")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let is_last_for_run = is_cur
+                        || rid.is_empty()
+                        || last_idx_for_run.get(rid.as_str()).copied() == Some(i);
+                    let rv_for_totals = if is_last_for_run { rv } else { None };
                     ChainRoundInfo {
                         round: item
                             .get("round")
@@ -1115,22 +1190,45 @@ fn build_chain_rounds(
                             .and_then(Value::as_str)
                             .unwrap_or(if i == 0 { "initial" } else { "reply" })
                             .to_string(),
-                        state: rv
-                            .and_then(|x| x.get("state"))
+                        state: item
+                            .get("state")
                             .and_then(Value::as_str)
+                            .or_else(|| rv_for_totals.and_then(|x| x.get("state")).and_then(Value::as_str))
                             .unwrap_or("")
                             .to_string(),
-                        question: rv
+                        question: rv_for_totals
                             .and_then(|x| x.get("question"))
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
-                        interrupted_by_now: rv
+                        interrupted_by_now: rv_for_totals
                             .and_then(|x| x.get("interruptedByNow"))
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
-                        elapsed_seconds: rv
-                            .and_then(|x| x.get("elapsedSeconds"))
-                            .and_then(Value::as_u64),
+                        elapsed_seconds: item
+                            .get("elapsedSeconds")
+                            .and_then(Value::as_u64)
+                            .or_else(|| {
+                                rv_for_totals
+                                    .and_then(|x| x.get("elapsedSeconds"))
+                                    .and_then(Value::as_u64)
+                            }),
+                        started_at: item
+                            .get("startedAt")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| rv.and_then(extract_started_at)),
+                        tokens_total: extract_token_obj_total(primary_tokens_obj(item))
+                            .or_else(|| rv_for_totals.and_then(extract_run_tokens_total)),
+                        applied: item
+                            .get("applied")
+                            .and_then(Value::as_bool)
+                            .unwrap_or_else(|| {
+                                rv_for_totals
+                                    .and_then(|x| x.get("applied"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                            }),
                         path: item
                             .get("path")
                             .and_then(Value::as_str)
@@ -1144,10 +1242,7 @@ fn build_chain_rounds(
                             .get("totalChars")
                             .and_then(Value::as_u64)
                             .map(|n| n as usize),
-                        current: item
-                            .get("current")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                        current: is_cur,
                     }
                 })
                 .collect();
@@ -1169,6 +1264,9 @@ fn build_chain_rounds(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     elapsed_seconds: v.get("elapsedSeconds").and_then(Value::as_u64),
+                    started_at: extract_started_at(v),
+                    tokens_total: extract_run_tokens_total(v),
+                    applied: v.get("applied").and_then(Value::as_bool).unwrap_or(false),
                     path: None,
                     total_lines: None,
                     total_chars: None,
@@ -1213,6 +1311,9 @@ fn build_chain_rounds(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     elapsed_seconds: rv.get("elapsedSeconds").and_then(Value::as_u64),
+                    started_at: extract_started_at(rv),
+                    tokens_total: extract_run_tokens_total(rv),
+                    applied: rv.get("applied").and_then(Value::as_bool).unwrap_or(false),
                     path: rv
                         .get("result")
                         .and_then(Value::as_str)
@@ -1234,6 +1335,9 @@ fn build_chain_rounds(
                     question: false,
                     interrupted_by_now: false,
                     elapsed_seconds: None,
+                    started_at: None,
+                    tokens_total: None,
+                    applied: false,
                     path: None,
                     total_lines: None,
                     total_chars: None,
@@ -1449,12 +1553,14 @@ fn parse_run_item(
         .map(|n| n as usize)
         .unwrap_or_else(|| notes.iter().filter(|n| !n.done).count());
 
-    let tokens = v.get("tokens");
+    let tokens = primary_tokens_obj(v);
     let tokens_input = tokens.and_then(|t| t.get("input")).and_then(Value::as_u64);
     let tokens_output = tokens.and_then(|t| t.get("output")).and_then(Value::as_u64);
     let tokens_cache_read = tokens
         .and_then(|t| t.get("cacheRead"))
         .and_then(Value::as_u64);
+    let tokens_total = extract_run_tokens_total(v);
+    let started_at = extract_started_at(v);
 
     let has_result = v
         .get("result")
@@ -1567,10 +1673,12 @@ fn parse_run_item(
         has_result,
         has_worktree,
         result_read_at,
+        started_at,
         finished_at,
         tokens_input,
         tokens_output,
         tokens_cache_read,
+        tokens_total,
         work_id: v
             .get("workId")
             .and_then(Value::as_str)
@@ -4108,6 +4216,28 @@ pub fn parse_pulse_value(v: &Value) -> Option<SnapshotPulse> {
     })
 }
 
+fn normalize_alert_for_4_tabs(kind: &str, raw_target_tab: u8, raw_message: String) -> (u8, String) {
+    match kind {
+        "run_failure" | "premerge_conflict" | "owner_blocked" | "controller_stalled"
+        | "disk_stale_slot" => {
+            let mut msg = raw_message
+                .replace("→ 按 3 查审查卡处理", "→ 按 1 查审查卡处理")
+                .replace("→ 按 2 处理", "→ 按 1 处理");
+            if msg.ends_with("→ 按 3") {
+                msg.truncate(msg.len() - "→ 按 3".len());
+                msg.push_str("→ 按 1");
+            }
+            (1, msg)
+        }
+        "quota_drift" | "quota_depletion" | "quota_low" => {
+            let msg = raw_message.replace("→ 按 4 核对", "→ 按 3 核对");
+            (3, msg)
+        }
+        "disk_critical" | "disk_high" => (2, raw_message),
+        _ => (raw_target_tab, raw_message),
+    }
+}
+
 pub fn parse_alerts_value(v: &Value) -> Vec<ActiveAlertItem> {
     let Some(arr) = v.as_array() else {
         return Vec::new();
@@ -4123,11 +4253,12 @@ pub fn parse_alerts_value(v: &Value) -> Vec<ActiveAlertItem> {
             };
             let kind = single_line(a.get("kind").and_then(Value::as_str).unwrap_or(""));
             let label = single_line(a.get("label").and_then(Value::as_str).unwrap_or(""));
-            let message = single_line(a.get("message").and_then(Value::as_str).unwrap_or(""));
-            if message.is_empty() {
+            let raw_message = single_line(a.get("message").and_then(Value::as_str).unwrap_or(""));
+            if raw_message.is_empty() {
                 return None;
             }
-            let target_tab = a.get("targetTab").and_then(Value::as_u64).unwrap_or(1) as u8;
+            let raw_target_tab = a.get("targetTab").and_then(Value::as_u64).unwrap_or(1) as u8;
+            let (target_tab, message) = normalize_alert_for_4_tabs(&kind, raw_target_tab, raw_message);
             let target_id = opt_nonempty_str(a.get("targetId"));
             Some(ActiveAlertItem {
                 level,
