@@ -346,25 +346,14 @@ pub fn format_map_drift_note(drifted_files: &[String], commits: &[String]) -> Op
     if drifted_files.is_empty() {
         return None;
     }
-    const MAX_FILES: usize = 20;
     const MAX_COMMITS: usize = 15;
-    let files_body = if drifted_files.len() <= MAX_FILES {
-        drifted_files
-            .iter()
-            .map(|p| format!("`{p}`"))
-            .collect::<Vec<_>>()
-            .join("、")
-    } else {
-        format!(
-            "{} 等共 {} 个",
-            drifted_files[..MAX_FILES]
-                .iter()
-                .map(|p| format!("`{p}`"))
-                .collect::<Vec<_>>()
-                .join("、"),
-            drifted_files.len()
-        )
-    };
+    // Every drifted file is listed: the writer needs each one to know which parts of
+    // the map to recheck. Commit subjects are only context, so they stay short.
+    let files_body = drifted_files
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join("、");
     let mut lines = vec![
         "### 地图基线漂移提示".to_string(),
         "这些文件在地图之后改过，先核对再用；其余照用：".to_string(),
