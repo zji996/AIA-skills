@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `delegate`：修复两步派发侦察阶段执行 `delegate reply --now` 误停父运行并丢轮的问题——`--now` 停当前轮前先做只读可续跑预检（确认工作区与会话可续接；已归档、会话丢失或工作区未就绪时直接拒绝并给出原因与下一步，不改运行状态）；侦察阶段收到 `reply` 或 `reply --now` 时不打断探路，排入写手首轮提示词并与探路笔记（含探路失败/丢弃路径与附图）一并交付，回显「侦察中，追加内容会在写手开工时一并交给它。」。
+- `delegate`：将 `crates/delegate` Rust 单元测试纳入 `scripts/verify.sh` 门禁并隔离全部测试目录（收口 `common::config_dir()`、测试期默认落入临时目录并加防真实用户目录误写守卫）；修复 `LockGuard::drop` 未先 `flock(LOCK_UN)` 导致并发子进程窗口锁延迟释放、`hook_check` 未向 `work::load_readonly_in_at` 透传评估时间及过时单测。
 
 - `delegate`：彻底分离委派选号与本机 `~/.gemini` agy 登录——委派运行不再从真实 `~/.gemini` 反向同步或在退出时镜像回写，无槽位或缺核心令牌时失败关闭并提示 `delegate agy account add`；`delegate agy account use <id|auto>` 改为只改委派选号、不碰本机 `~/.gemini`；`delegate agy login [<id>] [--reauth] [--force]` 改为只改本机 `~/.gemini` 登录（无参列号池与掩码邮箱并标出本机登录/委派选中；有号池则先按邮箱存回原主再装入，无号或 `--reauth` 先隔离 OAuth 再装入；检测到非 overlay 裸 agy 运行默认拒绝，需先退出或 `--force`）；`account status`/`list` 分行显示「委派选号」与「本机登录」且不一致不当告警；槽位回写增 `loginGen` 登录代次防覆盖、核心令牌须含非空 `access_token`/`refresh_token`（缺 `refresh_token` 合并原值）且严格 `new_exp > old_exp`；新增 `delegate completion bash`（在 `~/.bashrc` 加 `eval "$(delegate completion bash)"` 开启子命令与账号 id Tab 补全）。
 

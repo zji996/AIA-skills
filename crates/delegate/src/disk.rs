@@ -4866,6 +4866,11 @@ mod tests {
         assert!(matches!(out2, AutoPruneOutcome::Debounced { .. }), "got {out2:?}");
 
         // 3. Cargo releases the lock -> catch-up prune runs IMMEDIATELY (bypassing debounce & watermark)!
+        // Explicitly unlock the open file description before closing so concurrent test subprocess
+        // `fork()`/`execve()` windows cannot briefly keep the flock alive.
+        unsafe {
+            libc::flock(cargo_lock.as_raw_fd(), libc::LOCK_UN);
+        }
         drop(cargo_lock);
         let out3 = run_auto_prune_with(
             &cfg,

@@ -3,7 +3,6 @@
 
 use crate::common::*;
 use serde_json::{json, Map, Value};
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -855,10 +854,9 @@ pub fn hosts_command(args: &[String]) -> Res<i32> {
 
 fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = env::var("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home).join(rest);
-            }
+        let home = crate::common::home();
+        if !home.as_os_str().is_empty() {
+            return home.join(rest);
         }
     }
     PathBuf::from(raw)
@@ -1370,7 +1368,7 @@ mod tests {
 
     #[test]
     fn install_hooks_codex_idempotent_with_backup() {
-        let dir = env::temp_dir().join(format!("delegate-hosts-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("delegate-hosts-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("hooks.json");

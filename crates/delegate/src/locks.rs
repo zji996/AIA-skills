@@ -258,6 +258,10 @@ impl LockGuard {
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
+        // Explicitly release the flock on the open file description before closing the fd:
+        // if a sibling thread forked a subprocess between `fork()` and `execve()`, merely
+        // closing this fd would leave the lock held until the child finishes `execve()`.
+        flock_unlock(self.file.as_raw_fd());
         HELD_LOCKS.with(|held| {
             let mut stack = held.borrow_mut();
             if let Some(pos) = stack
@@ -526,6 +530,7 @@ fn inspect_owner_via_flock_probe(path: &Path) -> LockOwner {
     };
     match flock_raw(probe.as_raw_fd(), true, true) {
         Ok(()) => {
+            flock_unlock(probe.as_raw_fd());
             drop(probe);
             LockOwner::Unlocked
         }
@@ -621,6 +626,12 @@ pub fn describe_holder(file: &File, path: &Path) -> String {
     }
 
     parts.join(", ")
+}
+
+fn flock_unlock(fd: i32) {
+    unsafe {
+        libc::flock(fd, libc::LOCK_UN);
+    }
 }
 
 fn flock_raw(fd: i32, exclusive: bool, nonblock: bool) -> io::Result<()> {
@@ -743,9 +754,11 @@ pub fn try_acquire_existing_parent_with_role(
     };
     flock_raw(f.as_raw_fd(), exclusive, true)?;
     if !path.parent().is_some_and(Path::is_dir) {
+        flock_unlock(f.as_raw_fd());
         return Ok(None);
     }
     if !same_inode(&f, path) {
+        flock_unlock(f.as_raw_fd());
         return if path.parent().is_some_and(Path::is_dir) {
             Err(io::Error::from(io::ErrorKind::WouldBlock))
         } else {
@@ -783,9 +796,11 @@ pub fn acquire_blocking_existing_parent_with_role(
     };
     flock_raw(f.as_raw_fd(), exclusive, false)?;
     if !path.parent().is_some_and(Path::is_dir) {
+        flock_unlock(f.as_raw_fd());
         return Ok(None);
     }
     if !same_inode(&f, path) {
+        flock_unlock(f.as_raw_fd());
         return if path.parent().is_some_and(Path::is_dir) {
             Err(io::Error::from(io::ErrorKind::WouldBlock))
         } else {
@@ -957,6 +972,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "lock order violation")]
     fn reversed_lock_order_panics_in_debug() {
         let p1 = temp_lock("rev-a.lock");
@@ -1085,6 +1101,7 @@ mod tests {
             flock_raw(f.as_raw_fd(), true, false).unwrap();
             tx_raw.send(()).unwrap();
             rx_raw_rel.recv().unwrap();
+            flock_unlock(f.as_raw_fd());
             drop(f);
         });
         rx_raw.recv().unwrap();

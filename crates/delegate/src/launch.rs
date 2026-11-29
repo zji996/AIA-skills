@@ -4669,6 +4669,7 @@ mod purpose_tests {
             std::process::id(),
             now_ns()
         ));
+        let _state_guard = crate::common::override_test_state_dir(dir.join("state"));
         let run1 = dir.join("20261128-030000-fail-direct");
         fs::create_dir_all(&run1).unwrap();
         write_json(

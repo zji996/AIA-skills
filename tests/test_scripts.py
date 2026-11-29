@@ -783,14 +783,20 @@ class ScriptTests(unittest.TestCase):
         )
         py.chmod(0o755)
         cargo = fake / "cargo"
-        cargo.write_text('#!/bin/sh\necho cargo >> "$GATE_LOG"\n[ "$FAIL_GATE" != cargo ]\n')
+        cargo.write_text(
+            '#!/bin/sh\n'
+            'gate="cargo-$1"\n'
+            'echo "$gate" >> "$GATE_LOG"\n'
+            '[ "$FAIL_GATE" != "$gate" ]\n'
+        )
         cargo.chmod(0o755)
         log = self.work / "gate.log"
         env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "GATE_LOG": str(log)}
         for failure, expected in (("check", ["check"]), ("python3", ["check", "python3"]),
                                   ("novice", ["check", "python3", "novice"]),
-                                  ("cargo", ["check", "python3", "novice", "cargo"]),
-                                  ("none", ["check", "python3", "novice", "cargo"])):
+                                  ("cargo-test", ["check", "python3", "novice", "cargo-test"]),
+                                  ("cargo-clippy", ["check", "python3", "novice", "cargo-test", "cargo-clippy"]),
+                                  ("none", ["check", "python3", "novice", "cargo-test", "cargo-clippy"])):
             with self.subTest(failure=failure):
                 log.unlink(missing_ok=True)
                 result = self.run_script(repo / "scripts/verify.sh", env={**env, "FAIL_GATE": failure})

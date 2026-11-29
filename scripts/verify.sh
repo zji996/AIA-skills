@@ -36,6 +36,7 @@ if [ -f "$REPO_ROOT/scripts/eval-novice.py" ]; then
   step novice python3 scripts/eval-novice.py
 fi
 if command -v cargo >/dev/null 2>&1; then
+  step delegate-test bash -c 'cd crates/delegate && cargo test'
   step clippy bash -c 'cd crates/delegate && cargo clippy -- -D warnings'
   if [ -d "$REPO_ROOT/crates/delegate-tui" ]; then
     step tui bash -c 'cd crates/delegate-tui && cargo test && cargo clippy --all-targets -- -D warnings'

@@ -432,36 +432,298 @@ pub fn script() -> PathBuf {
     }
     env::current_exe().unwrap_or_else(|_| PathBuf::from("delegate"))
 }
-pub fn home() -> PathBuf {
-    PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-}
-pub fn state_dir() -> PathBuf {
-    env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".local/state"))
-        .join("delegate")
-}
-pub fn cache_dir() -> PathBuf {
-    env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".cache"))
-        .join("delegate")
-}
-pub fn runs_root() -> PathBuf {
-    if let Some(s) = env::var_os("DELEGATE_RUNS").or_else(|| env::var_os("PI_DELEGATE_RUNS")) {
-        if !s.is_empty() {
-            return PathBuf::from(s);
+#[cfg(test)]
+mod test_isolation {
+    use std::cell::RefCell;
+    use std::ffi::CStr;
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::OnceLock;
+    use std::{env, fs};
+
+    pub(super) struct TestDirs {
+        pub(super) home: PathBuf,
+        pub(super) state: PathBuf,
+        pub(super) cache: PathBuf,
+        pub(super) config: PathBuf,
+        pub(super) runs: PathBuf,
+        pub(super) legacy_runs: PathBuf,
+    }
+
+    struct RealUserRoots {
+        passwd_home: Option<PathBuf>,
+        initial_env_roots: Vec<(&'static str, PathBuf)>,
+    }
+
+    static REAL_USER_ROOTS: OnceLock<RealUserRoots> = OnceLock::new();
+    static TEST_DIRS: OnceLock<TestDirs> = OnceLock::new();
+
+    #[derive(Default)]
+    struct Overrides {
+        state: Option<PathBuf>,
+    }
+
+    thread_local! {
+        static OVERRIDES: RefCell<Overrides> = const { RefCell::new(Overrides { state: None }) };
+    }
+
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    fn canonical_or_lexical(path: &Path) -> PathBuf {
+        fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path))
+    }
+
+    fn is_under(path: &Path, root: &Path) -> bool {
+        let p_lex = normalize_lexical(path);
+        let r_lex = normalize_lexical(root);
+        if p_lex.starts_with(&r_lex) {
+            return true;
+        }
+        let p_can = canonical_or_lexical(path);
+        let r_can = canonical_or_lexical(root);
+        p_can.starts_with(&r_can)
+    }
+
+    pub(super) fn passwd_home() -> Option<PathBuf> {
+        unsafe {
+            let pw = libc::getpwuid(libc::getuid());
+            if pw.is_null() || (*pw).pw_dir.is_null() {
+                return None;
+            }
+            let dir = CStr::from_ptr((*pw).pw_dir).to_string_lossy();
+            if dir.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(dir.into_owned()))
+            }
         }
     }
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    git_top_fast(&cwd).unwrap_or(cwd).join(".local/run/delegate")
+
+    fn real_user_roots() -> &'static RealUserRoots {
+        REAL_USER_ROOTS.get_or_init(|| {
+            let mut initial_env_roots = Vec::new();
+            for key in ["HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
+                if let Some(val) = env::var_os(key).filter(|v| !v.is_empty()) {
+                    initial_env_roots.push((key, PathBuf::from(val)));
+                }
+            }
+            RealUserRoots {
+                passwd_home: passwd_home(),
+                initial_env_roots,
+            }
+        })
+    }
+
+    pub(super) fn test_dirs() -> &'static TestDirs {
+        let _ = real_user_roots();
+        TEST_DIRS.get_or_init(|| {
+            let root = env::temp_dir().join(format!(
+                "delegate-test-iso-{}-{}",
+                std::process::id(),
+                super::now_ns()
+            ));
+            let dirs = TestDirs {
+                home: root.join("home"),
+                state: root.join("state/delegate"),
+                cache: root.join("cache/delegate"),
+                config: root.join("config/delegate"),
+                runs: root.join("runs"),
+                legacy_runs: root.join("legacy-runs"),
+            };
+            for d in [
+                &dirs.home,
+                &dirs.state,
+                &dirs.cache,
+                &dirs.config,
+                &dirs.runs,
+            ] {
+                let _ = fs::create_dir_all(d);
+            }
+            dirs
+        })
+    }
+
+    /// Guard ensuring test processes never resolve user directories to real HOME/XDG roots.
+    pub(super) fn assert_isolated(kind: &str, path: &Path) {
+        let roots = real_user_roots();
+        let tmp = env::temp_dir();
+        if let Some(ref pw_home) = roots.passwd_home {
+            let pw_under_tmp = is_under(pw_home, &tmp);
+            let tmp_under_pw = is_under(&tmp, pw_home);
+            let allowed_tmp = tmp_under_pw && is_under(path, &tmp);
+            if !pw_under_tmp && is_under(path, pw_home) && !allowed_tmp {
+                panic!(
+                    "delegate test isolation guard: {kind}() resolved to real user directory {} (under passwd home {}); tests must use a temporary directory",
+                    path.display(),
+                    pw_home.display()
+                );
+            }
+        }
+        for (env_key, env_root) in &roots.initial_env_roots {
+            if is_under(env_root, &tmp) {
+                continue;
+            }
+            if is_under(path, env_root) && !is_under(path, &tmp) {
+                panic!(
+                    "delegate test isolation guard: {kind}() resolved to real user directory {} (under inherited {env_key}={}); tests must use a temporary directory",
+                    path.display(),
+                    env_root.display()
+                );
+            }
+        }
+    }
+
+    pub(super) fn resolve_home() -> PathBuf {
+        let path = test_dirs().home.clone();
+        assert_isolated("home", &path);
+        path
+    }
+
+    pub(super) fn resolve_state_dir() -> PathBuf {
+        let path = OVERRIDES
+            .with(|o| o.borrow().state.clone())
+            .unwrap_or_else(|| test_dirs().state.clone());
+        assert_isolated("state_dir", &path);
+        path
+    }
+
+    pub(super) fn resolve_cache_dir() -> PathBuf {
+        let path = test_dirs().cache.clone();
+        assert_isolated("cache_dir", &path);
+        path
+    }
+
+    pub(super) fn resolve_config_dir() -> PathBuf {
+        let path = test_dirs().config.clone();
+        assert_isolated("config_dir", &path);
+        path
+    }
+
+    pub(super) fn resolve_runs_root() -> PathBuf {
+        let path = test_dirs().runs.clone();
+        assert_isolated("runs_root", &path);
+        path
+    }
+
+    pub(super) fn resolve_legacy_runs_root() -> Option<PathBuf> {
+        let path = test_dirs().legacy_runs.clone();
+        assert_isolated("legacy_runs_root", &path);
+        Some(path)
+    }
+
+    pub struct TestStateDirGuard {
+        prev: Option<PathBuf>,
+    }
+
+    impl Drop for TestStateDirGuard {
+        fn drop(&mut self) {
+            OVERRIDES.with(|o| {
+                o.borrow_mut().state = self.prev.take();
+            });
+        }
+    }
+
+    pub fn override_test_state_dir(dir: PathBuf) -> TestStateDirGuard {
+        let prev = OVERRIDES.with(|o| o.borrow_mut().state.replace(dir));
+        TestStateDirGuard { prev }
+    }
+}
+
+#[cfg(test)]
+pub use test_isolation::override_test_state_dir;
+
+pub fn home() -> PathBuf {
+    #[cfg(test)]
+    {
+        test_isolation::resolve_home()
+    }
+    #[cfg(not(test))]
+    {
+        PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+    }
+}
+pub fn state_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        test_isolation::resolve_state_dir()
+    }
+    #[cfg(not(test))]
+    {
+        env::var_os("XDG_STATE_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".local/state"))
+            .join("delegate")
+    }
+}
+pub fn cache_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        test_isolation::resolve_cache_dir()
+    }
+    #[cfg(not(test))]
+    {
+        env::var_os("XDG_CACHE_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".cache"))
+            .join("delegate")
+    }
+}
+pub fn config_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        test_isolation::resolve_config_dir()
+    }
+    #[cfg(not(test))]
+    {
+        env::var_os("XDG_CONFIG_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".config"))
+            .join("delegate")
+    }
+}
+pub fn runs_root() -> PathBuf {
+    #[cfg(test)]
+    {
+        test_isolation::resolve_runs_root()
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(s) = env::var_os("DELEGATE_RUNS").or_else(|| env::var_os("PI_DELEGATE_RUNS")) {
+            if !s.is_empty() {
+                return PathBuf::from(s);
+            }
+        }
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        git_top_fast(&cwd).unwrap_or(cwd).join(".local/run/delegate")
+    }
 }
 pub fn legacy_runs_root() -> Option<PathBuf> {
-    if !setting("RUNS", "").is_empty() {
-        return None;
+    #[cfg(test)]
+    {
+        test_isolation::resolve_legacy_runs_root()
     }
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    Some(git_top_fast(&cwd).unwrap_or(cwd).join(".local/run/pi"))
+    #[cfg(not(test))]
+    {
+        if !setting("RUNS", "").is_empty() {
+            return None;
+        }
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Some(git_top_fast(&cwd).unwrap_or(cwd).join(".local/run/pi"))
+    }
 }
 pub fn read(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap_or_default()
@@ -1807,5 +2069,45 @@ mod git_lock_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_paths_are_isolated_inside_temp_dir() {
+        let tmp = std::env::temp_dir();
+        for (label, path) in [
+            ("home", home()),
+            ("state_dir", state_dir()),
+            ("cache_dir", cache_dir()),
+            ("config_dir", config_dir()),
+            ("runs_root", runs_root()),
+        ] {
+            assert!(
+                path.starts_with(&tmp),
+                "{label}() = {} must be inside temp_dir {}",
+                path.display(),
+                tmp.display()
+            );
+        }
+        let custom = tmp.join(format!(
+            "delegate-override-state-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let before = state_dir();
+        {
+            let _guard = override_test_state_dir(custom.clone());
+            assert_eq!(state_dir(), custom);
+        }
+        assert_eq!(state_dir(), before);
+    }
+
+    #[test]
+    #[should_panic(expected = "test isolation guard")]
+    fn test_isolation_guard_panics_on_real_user_state_dir() {
+        let real_home = test_isolation::passwd_home()
+            .expect("current uid should have a passwd home directory");
+        let real_state = real_home.join(".local/state/delegate");
+        let _guard = override_test_state_dir(real_state);
+        let _ = state_dir();
     }
 }

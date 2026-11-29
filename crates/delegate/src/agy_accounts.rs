@@ -213,11 +213,7 @@ pub fn list_slot_ids_for_completion(root: &Path) -> Vec<String> {
 }
 
 pub fn config_dir() -> PathBuf {
-    env::var_os("XDG_CONFIG_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".config"))
-        .join("delegate")
+    crate::common::config_dir()
 }
 
 pub fn accounts_root() -> PathBuf {
@@ -7045,9 +7041,9 @@ impl AgyCredOverlay {
             ));
         }
         let real_home = home();
-        let real_xdg_config = env::var_os("XDG_CONFIG_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
+        let real_xdg_config = config_dir()
+            .parent()
+            .map(Path::to_path_buf)
             .unwrap_or_else(|| real_home.join(".config"));
         let state_root = state_dir();
         let cfg = load_agy_auto_switch_config();

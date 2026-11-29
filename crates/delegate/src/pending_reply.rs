@@ -1773,6 +1773,7 @@ mod tests {
             }),
         )
         .unwrap();
+        fs::write(run.join("exit_code"), "1\n").unwrap();
         let detected = parent_failed_with_agy_quota(&run);
         assert_eq!(
             detected,

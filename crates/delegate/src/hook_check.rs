@@ -396,13 +396,6 @@ fn repo_from_runs_dir(runs_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn config_dir() -> PathBuf {
-    env_nonempty("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".config"))
-        .join("delegate")
-}
-
 fn load_index_runs(state: &Path) -> HashMap<String, Value> {
     let doc = json(state.join("index.json"));
     let mut out = HashMap::new();
@@ -3294,7 +3287,7 @@ fn evaluate_core(
     );
 
     let index_runs = load_index_runs(state);
-    let work_items = work::load_readonly_in(state);
+    let work_items = work::load_readonly_in_at(state, now);
     let work_by_id: HashMap<String, &WorkItem> = work_items
         .iter()
         .filter(|w| !w.id.is_empty())

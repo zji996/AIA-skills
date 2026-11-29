@@ -3698,8 +3698,25 @@ fn reconcile_all_locked_full(
     prefetch: Option<&ReconcilePrefetch>,
     compute_fill: bool,
 ) -> ReconcileOutcome {
-    let now_epoch = epoch() as i64;
-    let now_iso = iso();
+    reconcile_all_locked_full_at(
+        state,
+        items,
+        exclude_run,
+        prefetch,
+        compute_fill,
+        epoch() as i64,
+    )
+}
+
+fn reconcile_all_locked_full_at(
+    state: &Path,
+    items: &mut [WorkItem],
+    exclude_run: Option<&str>,
+    prefetch: Option<&ReconcilePrefetch>,
+    compute_fill: bool,
+    now_epoch: i64,
+) -> ReconcileOutcome {
+    let now_iso = format_epoch(now_epoch, false, "%Y-%m-%dT%H:%M:%SZ");
     let verify_stale_secs = std::env::var("DELEGATE_WORK_STALE_VERIFY_HOURS")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
@@ -4512,11 +4529,15 @@ pub fn load_raw_readonly(state: &Path) -> Vec<WorkItem> {
 }
 
 pub fn load_readonly_in(state: &Path) -> Vec<WorkItem> {
+    load_readonly_in_at(state, epoch() as i64)
+}
+
+pub fn load_readonly_in_at(state: &Path, now_epoch: i64) -> Vec<WorkItem> {
     let mut items = load_raw(state);
     if needs_legacy_migration(state) {
         let _ = migrate_legacy_impl(state, &mut items, false);
     }
-    let _ = reconcile_all_locked_full(state, &mut items, None, None, false);
+    let _ = reconcile_all_locked_full_at(state, &mut items, None, None, false, now_epoch);
     let _ = crate::owner_drop::apply_readonly_overlay(state, &mut items, None);
     items
 }

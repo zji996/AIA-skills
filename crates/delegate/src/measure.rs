@@ -753,10 +753,7 @@ mod tests {
             now_ns()
         ));
         fs::create_dir_all(&state).unwrap();
-        let old_state = std::env::var_os("XDG_STATE_HOME");
-        let old_max_heavy = std::env::var_os("DELEGATE_MAX_HEAVY");
-        std::env::set_var("XDG_STATE_HOME", &state);
-        std::env::set_var("DELEGATE_MAX_HEAVY", "1");
+        let _state_guard = crate::common::override_test_state_dir(state.join("delegate"));
 
         let result = (|| -> Res<()> {
             let lane_dir = state.join("delegate/lane");
@@ -818,16 +815,7 @@ mod tests {
             Ok(())
         })();
 
-        if let Some(value) = old_state {
-            std::env::set_var("XDG_STATE_HOME", value);
-        } else {
-            std::env::remove_var("XDG_STATE_HOME");
-        }
-        if let Some(value) = old_max_heavy {
-            std::env::set_var("DELEGATE_MAX_HEAVY", value);
-        } else {
-            std::env::remove_var("DELEGATE_MAX_HEAVY");
-        }
+        drop(_state_guard);
         let _ = fs::remove_dir_all(&state);
         result.unwrap();
     }

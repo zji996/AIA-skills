@@ -120,11 +120,7 @@ pub fn text_lines(value: &Value) -> String {
 }
 
 pub fn user_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".config"))
-        .join("delegate/config.json")
+    crate::common::config_dir().join("config.json")
 }
 
 pub fn read_file(path: &Path) -> Res<Option<Value>> {
