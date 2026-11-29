@@ -3657,24 +3657,59 @@ fn main_inner(args: &[String]) -> Res<i32> {
         "reply" => {
             let mut o = launch::parse_launch(rest, true, true)?;
             if o.now {
-                let target = runs::resolve_head(o.run.as_deref().unwrap_or("last"))?;
-                let target_id = target
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
+                let mut target = runs::resolve_head(o.run.as_deref().unwrap_or("last"))?;
                 if !runs::active(&runs::state(&target)) {
+                    let latest_target = runs::latest(target.clone());
+                    if latest_target != target {
+                        target = latest_target;
+                    }
+                }
+                let target_meta = json(target.join("meta.json"));
+                let target_id = crate::notes::run_id(&target, &target_meta);
+                let orig_run_ref = o.run.clone();
+                o.run = Some(target.to_string_lossy().into_owned());
+                if let Some(enqueued) = pending_reply::enqueue_if_scouting(rest, &mut o)? {
+                    if o.wait {
+                        eprintln!("{}", enqueued.human_line());
+                        let max = check_in(o.max, std::slice::from_ref(&enqueued.run));
+                        return Ok(collect(
+                            std::slice::from_ref(&enqueued.run),
+                            max,
+                            o.progress,
+                            o.full,
+                            true,
+                            false,
+                            &format!("{} wait {}", script().display(), target_id),
+                        ));
+                    }
+                    if output::json_enabled() {
+                        eprintln!("delegate: {}", pending_reply::SCOUTING_HUMAN_NOTICE);
+                        let mut st = runs::status(&enqueued.run);
+                        st["appendDelivery"] = json!(enqueued.mode_str());
+                        st["appendSeq"] = json!(enqueued.seq);
+                        println!("{}", format_status(st));
+                    } else {
+                        println!("{}", enqueued.human_line());
+                    }
+                    return Ok(0);
+                }
+                if !runs::active(&runs::state(&target)) {
+                    launch::check_reply_continuable(&target, &o, false)?;
                     eprintln!("delegate: {target_id} 已结束，--now 按普通 reply 处理");
                     o.now = false;
+                    o.run = orig_run_ref;
                 } else {
+                    launch::check_reply_continuable(&target, &o, true)?;
                     let current_prompt = launch::read_prompt(&mut o)?;
                     match pending_reply::take_undelivered_for_now(&target)? {
                         pending_reply::TakeForNow::AlreadyFinished => {
+                            launch::check_reply_continuable(&target, &o, false)?;
                             eprintln!("delegate: {target_id} 已结束，--now 按普通 reply 处理");
                             o.now = false;
                             o.prompt = Some(current_prompt);
                             o.prompt_file = None;
                             o.words.clear();
+                            o.run = orig_run_ref;
                         }
                         pending_reply::TakeForNow::Active(undelivered) => {
                             let merged = pending_reply::format_now_merged_prompt(
@@ -3698,24 +3733,15 @@ fn main_inner(args: &[String]) -> Res<i32> {
                             o.prompt_file = None;
                             o.words.clear();
                             stop_run_process(&target, true)?;
-                            let tmeta = json(target.join("meta.json"));
-                            let tsum = json(target.join("summary.json"));
-                            if !o.fresh
-                                && (s(&tsum, "session").is_empty()
-                                    || agents::continuation_target(&tmeta, s(&tsum, "session"))
-                                        .is_none())
-                            {
-                                eprintln!(
-                                    "delegate: {target_id} 尚未建立会话，已保留工作树并带原任务说明开新会话续做"
-                                );
-                                o.fresh = true;
-                            }
                             o.run = Some(target.to_string_lossy().into_owned());
                         }
                     }
                 }
             } else if let Some(enqueued) = pending_reply::enqueue(rest, &mut o)? {
                 if output::json_enabled() {
+                    if enqueued.mode == pending_reply::EnqueueMode::Scouting {
+                        eprintln!("delegate: {}", pending_reply::SCOUTING_HUMAN_NOTICE);
+                    }
                     let mut st = runs::status(&enqueued.run);
                     st["appendDelivery"] = json!(enqueued.mode_str());
                     st["appendSeq"] = json!(enqueued.seq);

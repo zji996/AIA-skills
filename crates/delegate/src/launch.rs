@@ -2389,6 +2389,143 @@ pub(crate) fn compose_fresh_reply_prompt(parent: &Path, parent_meta: &Value, raw
     parts.join("\n\n")
 }
 
+/// Pure read-only check of whether `run` already has a session that `launch::reply` can
+/// continue (in `summary.json`, `events.jsonl`, Pi `sessionDir`, or `meta["fork"]`) without
+/// mutating the filesystem.
+pub(crate) fn has_continuable_session_readonly(run: &Path, meta: &Value, sum: &Value) -> bool {
+    let sid = s(sum, "session");
+    if !sid.is_empty() && agents::continuation_target(meta, sid).is_some() {
+        return true;
+    }
+    let evs = runs::events(run);
+    if let Some(id) = evs
+        .iter()
+        .rev()
+        .find(|x| s(x, "e") == "session" && !s(x, "id").is_empty())
+        .map(|x| s(x, "id"))
+    {
+        if agents::continuation_target(meta, id).is_some() {
+            return true;
+        }
+    }
+    if !crate::agy::is_agy(s(meta, "model")) {
+        let sdir = s(meta, "sessionDir");
+        if !sdir.is_empty() {
+            for f in agents::session_files(Path::new(sdir)).into_iter().rev() {
+                if let Some(stem) = f.file_stem().and_then(|x| x.to_str()) {
+                    if let Some((_, id)) = stem.rsplit_once('_') {
+                        if !id.is_empty() && agents::continuation_target(meta, id).is_some() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let fork = s(meta, "fork");
+    if !fork.is_empty() {
+        if crate::agy::is_agy(s(meta, "model")) {
+            return true;
+        } else if Path::new(fork).is_file() {
+            if let Some(fname) = Path::new(fork).file_name() {
+                if let Some(stem) = Path::new(fname).file_stem().and_then(|x| x.to_str()) {
+                    if let Some((_, id)) = stem.rsplit_once('_') {
+                        if !id.is_empty() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Read-only preflight check verifying that `parent` can actually be continued by `launch::reply`
+/// BEFORE `reply --now` interrupts or stops an active run (and for finished/archived runs).
+/// Never mutates run state or files on disk.
+pub(crate) fn check_reply_continuable(parent: &Path, o: &Options, is_active: bool) -> Res<()> {
+    let meta = json(parent.join("meta.json"));
+    let summary = json(parent.join("summary.json"));
+    let parent_id = crate::notes::run_id(parent, &meta);
+    let after_apply = !is_active
+        && (parent.join(".applied-cleaned").exists()
+            || (crate::archive::is_record(parent) && parent.join(".applied").exists()));
+    let scout_question = !is_active && b(&meta, "scoutQuestion");
+
+    if crate::archive::is_record(parent) && !after_apply {
+        return Err(format!(
+            "{parent_id} 已归档（工作区与会话已清理），无法继续投递；请用 `delegate start ... --brief` 重派"
+        ));
+    }
+
+    let read_only = s(&meta, "mode") == "read-only";
+    let shell = o.shell || b(&meta, "shell");
+    if shell && (!read_only || !meta["worktree"].is_object()) {
+        return Err("--shell requires a read-only worktree snapshot".into());
+    }
+    if !read_only
+        && o.tier
+            .as_deref()
+            .is_some_and(|t| ["scout", "review"].contains(&t))
+    {
+        return Err(format!("{READS_ONLY}; this conversation writes"));
+    }
+    if o.sync && !meta["worktree"].is_object() {
+        return Err("--sync requires a worktree conversation".into());
+    }
+    if o.sync {
+        let existing_child = all_runs().into_iter().find(|run| {
+            s(&json(run.join("meta.json")), "parent") == parent_id
+                && runs::continues_conversation(run)
+        });
+        if let Some(existing) = existing_child {
+            return Err(format!(
+                "{parent_id} already has a reply ({}); wait for it and reply to that",
+                existing.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+    }
+    if let Some(e) = nesting_error() {
+        return Err(e);
+    }
+
+    if !after_apply && !scout_question && meta["worktree"].is_object() {
+        let wt_path = s(&meta["worktree"], "path");
+        if wt_path.is_empty() || !Path::new(wt_path).exists() {
+            if is_active {
+                let st = state(parent);
+                return Err(format!(
+                    "无法用 --now 打断 {parent_id}：工作区尚未就绪或不存在（当前状态：{st}），停掉后无法在同一工作区续跑；未修改运行状态。请改用不带 --now 的 `delegate reply {parent_id} ...` 追加、等工作区就绪后再试，或用 `delegate start ... --brief` 重派"
+                ));
+            }
+            return Err(format!(
+                "the worktree of {parent_id} no longer exists: {wt_path}；无法继续投递，请用 `delegate start ... --brief` 重派"
+            ));
+        }
+    }
+
+    let legacy = ![agents::AGENT, crate::agy::BIN].contains(&s(&meta, "agent"));
+    if !o.fresh && !legacy && !after_apply && !scout_question {
+        if is_active {
+            if !has_continuable_session_readonly(parent, &meta, &summary) {
+                let st = state(parent);
+                return Err(format!(
+                    "无法用 --now 打断 {parent_id}：当前轮尚未建立可续接的会话（当前状态：{st}），停掉后无法在同一会话续跑；未修改运行状态。请改用不带 --now 的 `delegate reply {parent_id} ...` 追加、等会话建立后再试，或用 `delegate start ... --brief` 重派"
+                ));
+            }
+        } else {
+            let sid = summary.get("session").and_then(Value::as_str).unwrap_or("");
+            if sid.is_empty() || agents::continuation_target(&meta, sid).is_none() {
+                return Err(format!(
+                    "{parent_id} has no saved session to continue (runs before delegate 4.1 kept none)；可使用 `--fresh` 在同工作区开新会话，或用 `delegate start ... --brief` 重派"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn reply(mut o: Options) -> Res<PathBuf> {
     let timeout_overridden = o.timeout.is_some();
     let evidence_overridden = o.evidence_set;
@@ -2416,6 +2553,12 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     let after_apply = parent.join(".applied-cleaned").exists()
         || (crate::archive::is_record(&parent) && parent.join(".applied").exists());
     let scout_question = b(&meta, "scoutQuestion");
+    let parent_name = crate::notes::run_id(&parent, &meta);
+    if crate::archive::is_record(&parent) && !after_apply {
+        return Err(format!(
+            "{parent_name} 已归档（工作区与会话已清理），无法继续投递；请用 `delegate start ... --brief` 重派"
+        ));
+    }
     let compose_after_apply = after_apply && !o.fresh;
     if after_apply {
         o.fresh = true;
@@ -2423,7 +2566,6 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     } else if scout_question {
         o.fresh = true;
     }
-    let parent_name = crate::notes::run_id(&parent, &meta);
     let existing_child = all_runs().into_iter().find(|run| {
         s(&json(run.join("meta.json")), "parent") == parent_name
             && runs::continues_conversation(run)
@@ -2467,21 +2609,22 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
             .and_then(Value::as_str)
             .map(str::to_string)
     };
-    if !o.fresh
-        && (session.is_none()
-            || agents::continuation_target(&meta, session.as_deref().unwrap_or("")).is_none())
-    {
-        return Err(format!("{} has no saved session to continue (runs before delegate 4.1 kept none); use --fresh to start a new session in the same place",parent.file_name().unwrap_or_default().to_string_lossy()));
-    }
     if !after_apply
         && !scout_question
         && meta["worktree"].is_object()
         && !Path::new(s(&meta["worktree"], "path")).exists()
     {
         return Err(format!(
-            "the worktree of {} no longer exists: {}",
-            parent.file_name().unwrap_or_default().to_string_lossy(),
+            "the worktree of {parent_name} no longer exists: {}；无法继续投递，请用 `delegate start ... --brief` 重派",
             s(&meta["worktree"], "path")
+        ));
+    }
+    if !o.fresh
+        && (session.is_none()
+            || agents::continuation_target(&meta, session.as_deref().unwrap_or("")).is_none())
+    {
+        return Err(format!(
+            "{parent_name} has no saved session to continue (runs before delegate 4.1 kept none)；可使用 `--fresh` 在同工作区开新会话，或用 `delegate start ... --brief` 重派"
         ));
     }
     if let Some(e) = nesting_error() {

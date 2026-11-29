@@ -1113,6 +1113,199 @@ for raw in sys.stdin:
         self.assertEqual(stopped_json.get("discardedAppends"), 1)
         self.assertEqual(stopped_json.get("discardedAppendsPath"), str(run2_dir / "appends.json"))
 
+    def test_reply_now_refuses_without_stopping_when_continuation_impossible(self):
+        import shutil
+
+        repo = self.repo({"a.txt": "v0\n"})
+
+        # Case 1: Active run BEFORE session is established (no init/conversation_id yet).
+        # --now MUST refuse without stopping or modifying run state.
+        no_sess_ready = self.work / "now-no-sess-ready"
+        no_sess_go = self.work / "now-no-sess-go"
+        self._install_fake_agy(
+            f"""
+import json, sys, time
+from pathlib import Path
+
+if "--version" in sys.argv[1:]:
+    print("1.6.0")
+    sys.exit(0)
+
+ready = Path({str(no_sess_ready)!r})
+go = Path({str(no_sess_go)!r})
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    ready.touch()
+    while not go.exists():
+        time.sleep(0.05)
+    print(json.dumps({{"event": "init", "conversation_id": "conv-late-init"}}), flush=True)
+    print(json.dumps({{
+        "event": "result",
+        "result": {{
+            "conversation_id": "conv-late-init",
+            "status": "SUCCESS",
+            "response": "未被打断，正常完成",
+            "usage": {{"input_tokens": 50, "output_tokens": 10, "cache_read_tokens": 0}},
+        }},
+    }}), flush=True)
+    break
+"""
+        )
+        s1 = self.outcome(
+            self.cli(
+                "start",
+                "--worktree",
+                "--no-scout",
+                "--workdir",
+                repo,
+                "--model",
+                "agyappend",
+                "--name",
+                "no-sess-active",
+                "等待初始化会话的任务",
+            )
+        )
+        run1_id = s1["run"]
+        run1_dir = Path(s1["dir"])
+        self.addCleanup(lambda: (no_sess_go.touch(), self.cli("stop", run1_id)))
+        self.until(no_sess_ready.exists, "agy active before emitting init")
+
+        refused_no_sess = self.cli("reply", run1_id, "--now", "过早打断", human=True)
+        self.assertNotEqual(refused_no_sess.returncode, 0, refused_no_sess.stdout + refused_no_sess.stderr)
+        self.assertIn("尚未建立可续接的会话", refused_no_sess.stderr)
+        self.assertIn("delegate start", refused_no_sess.stderr)
+        self.assertFalse((run1_dir / ".stopped").exists())
+        self.assertFalse((run1_dir / "summary.json").exists())
+        self.assertEqual(self.outcome(self.cli("status", run1_id))["state"], "running")
+
+        # Releasing the latch lets the untouched run finish normally.
+        no_sess_go.touch()
+        w1 = self.cli("wait", run1_id)
+        self.assertEqual(w1.returncode, 0, w1.stdout + w1.stderr)
+        self.assertEqual(self.outcome(self.cli("status", run1_id))["state"], "answered")
+
+        # Case 2: Active run whose worktree is missing -> --now MUST refuse without stopping.
+        wt_ready = self.work / "now-missing-wt-ready"
+        wt_go = self.work / "now-missing-wt-go"
+        self._install_fake_agy(
+            f"""
+import json, sys, time
+from pathlib import Path
+
+if "--version" in sys.argv[1:]:
+    print("1.6.0")
+    sys.exit(0)
+
+ready = Path({str(wt_ready)!r})
+go = Path({str(wt_go)!r})
+print(json.dumps({{"event": "init", "conversation_id": "conv-missing-wt"}}), flush=True)
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    ready.touch()
+    while not go.exists():
+        time.sleep(0.05)
+    break
+"""
+        )
+        s2 = self.outcome(
+            self.cli(
+                "start",
+                "--worktree",
+                "--no-scout",
+                "--workdir",
+                repo,
+                "--model",
+                "agyappend",
+                "--name",
+                "missing-wt-active",
+                "工作树消失测试",
+            )
+        )
+        run2_id = s2["run"]
+        run2_dir = Path(s2["dir"])
+        wt2_path = Path(s2["worktree"])
+        self.addCleanup(lambda: (wt_go.touch(), self.cli("stop", run2_id)))
+        self.until(wt_ready.exists, "agy active with session and worktree")
+        shutil.rmtree(wt2_path)
+
+        refused_wt = self.cli("reply", run2_id, "--now", "缺少工作树打断", human=True)
+        self.assertNotEqual(refused_wt.returncode, 0, refused_wt.stdout + refused_wt.stderr)
+        self.assertIn("工作区", refused_wt.stderr)
+        self.assertIn("delegate start", refused_wt.stderr)
+        self.assertFalse((run2_dir / ".stopped").exists())
+        self.assertFalse((run2_dir / "summary.json").exists())
+        self.assertEqual(self.outcome(self.cli("status", run2_id))["state"], "running")
+        wt_go.touch()
+        self.cli("stop", run2_id)
+
+        # Case 3: Archived (unapplied) run -> --now MUST refuse with clear reason & next step.
+        cln = self.cli("clean", "--finished", "--force", "--sync", cwd=repo)
+        self.assertEqual(cln.returncode, 0, cln.stdout + cln.stderr)
+        arch_dir = Path(self.env["XDG_CACHE_HOME"]) / "delegate" / "archive" / run1_id / "record"
+        self.assertTrue(arch_dir.is_dir(), f"expected archive record at {arch_dir}")
+        arch_sum_before = (arch_dir / "summary.json").read_text(encoding="utf-8")
+
+        refused_arch = self.cli("reply", run1_id, "--now", "对已归档运行续做", human=True)
+        self.assertNotEqual(refused_arch.returncode, 0, refused_arch.stdout + refused_arch.stderr)
+        self.assertIn("已归档", refused_arch.stderr)
+        self.assertIn("delegate start", refused_arch.stderr)
+        self.assertNotIn("已结束，--now 按普通 reply 处理", refused_arch.stderr)
+        self.assertEqual((arch_dir / "summary.json").read_text(encoding="utf-8"), arch_sum_before)
+        self.assertFalse((arch_dir / ".stopped").exists())
+
+        # Case 4: Finished run whose session is missing (without --fresh) -> --now refuses cleanly.
+        self._install_fake_agy(
+            """
+import json, sys
+if "--version" in sys.argv[1:]:
+    print("1.6.0")
+    sys.exit(0)
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "conversation_id": "conv-to-strip",
+            "status": "SUCCESS",
+            "response": "已完成",
+            "usage": {"input_tokens": 20, "output_tokens": 5, "cache_read_tokens": 0},
+        },
+    }), flush=True)
+    break
+"""
+        )
+        s4 = self.outcome(
+            self.cli(
+                "run",
+                "--read-only",
+                "--workdir",
+                repo,
+                "--model",
+                "agyappend",
+                "--name",
+                "lost-sess-finished",
+                "一次性只读任务",
+            )
+        )
+        run4_id = s4["run"]
+        run4_dir = Path(s4["dir"])
+        sum4_path = run4_dir / "summary.json"
+        sum4 = json.loads(sum4_path.read_text(encoding="utf-8"))
+        sum4.pop("session", None)
+        sum4_text = json.dumps(sum4)
+        sum4_path.write_text(sum4_text, encoding="utf-8")
+
+        refused_lost_sess = self.cli("reply", run4_id, "--now", "无会话续做", human=True)
+        self.assertNotEqual(refused_lost_sess.returncode, 0, refused_lost_sess.stdout + refused_lost_sess.stderr)
+        self.assertIn("has no saved session to continue", refused_lost_sess.stderr)
+        self.assertIn("delegate start", refused_lost_sess.stderr)
+        self.assertNotIn("已结束，--now 按普通 reply 处理", refused_lost_sess.stderr)
+        self.assertEqual(sum4_path.read_text(encoding="utf-8"), sum4_text)
+        self.assertFalse((run4_dir / ".stopped").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,6 +80,7 @@ class DelegateScoutFirstTests(unittest.TestCase):
     fake_pi = fixtures.DelegateTests.fake_pi
     repo = fixtures.DelegateTests.repo
     user_config = fixtures.DelegateTests.user_config
+    until = fixtures.DelegateTests.until
 
     def setUp(self):
         fixtures.DelegateTests.setUp(self)
@@ -845,6 +846,147 @@ class DelegateScoutFirstTests(unittest.TestCase):
         self.assertEqual(qa.returncode, 0, qa.stderr)
         qdoc = json.loads(qa.stdout)
         self.assertIn("--no-scout", qdoc["startArgs"])
+
+    def test_reply_and_reply_now_during_scouting_do_not_stop_and_merge_into_writer_round1(self):
+        scout_ready = self.work / "scout-append-ready"
+        scout_go = self.work / "scout-append-go"
+        writer_seen = self.work / "writer-round1-prompt.txt"
+        pre = (
+            'if [ ! -f "$DELEGATE_RUN_DIR/scout-map.md" ]; then '
+            f'touch {scout_ready!s}; '
+            f'while [ ! -f {scout_go!s} ]; do sleep 0.05; done; '
+            'else '
+            f'cp "$DELEGATE_RUN_DIR/prompt.md" {writer_seen!s}; '
+            'echo "// edited-with-scout-appends" >> src/alpha.rs; '
+            'fi'
+        )
+        self.fake_pi(
+            [_pi_answer_with_usage(PROSE_MAP, inp=1500, out=500), fixtures.SETTLED],
+            [
+                _pi_tool_start("edit", {"path": "src/alpha.rs"}),
+                _pi_answer_with_usage("writer delivered with scouting appends", inp=2500, out=800),
+                fixtures.SETTLED,
+            ],
+            pre=pre,
+        )
+        repo = self._base_repo()
+        subprocess.run(["git", "-C", repo, "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", repo, "config", "user.email", "test@example.com"], check=True)
+
+        brief = "重构 alpha 与 beta 的实现并返回新值"
+        started_res = self.cli("start", "--worktree", "--workdir", repo, "--accept", "true", brief)
+        self.assertEqual(started_res.returncode, 0, started_res.stderr)
+        started = json.loads(started_res.stdout.splitlines()[0])
+        write_run = started["run"]
+        scout_run = started["scoutRun"]
+        write_dir = self._run_dir(write_run)
+        self.addCleanup(lambda: (scout_go.touch(), self.cli("stop", write_run)))
+
+        self.until(scout_ready.exists, "scout reached latch")
+        self.assertTrue((write_dir / ".scouting").exists())
+
+        # 1. Normal reply during scouting does not interrupt and prints scouting notice.
+        r1 = self.cli("reply", write_run, "侦察期间普通追加一", human=True)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertIn("侦察中，追加内容会在写手开工时一并交给它。", r1.stdout)
+
+        # 2. reply --now --prompt-file during scouting also does NOT stop the run.
+        extra_file = self.work / "scout-now-extra.md"
+        extra_file.write_text("侦察期间紧急追加二（--now）\n", encoding="utf-8")
+        r2 = self.cli("reply", write_run, "--now", "--prompt-file", str(extra_file), human=True)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("侦察中，追加内容会在写手开工时一并交给它。", r2.stdout)
+
+        # 3. reply --now in JSON mode reports appendDelivery == "scouting".
+        r3 = self.cli("reply", write_run, "--now", "侦察期间JSON追加三")
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        r3_doc = json.loads(r3.stdout.splitlines()[0])
+        self.assertEqual(r3_doc.get("appendDelivery"), "scouting")
+        self.assertEqual(r3_doc.get("appendSeq"), 3)
+        self.assertIn("侦察中，追加内容会在写手开工时一并交给它。", r3.stderr)
+
+        # Neither parent nor scout was stopped; run stays in scouting state.
+        st_during = json.loads(self.cli("status", write_run).stdout.splitlines()[0])
+        self.assertEqual(st_during["state"], "scouting")
+        self.assertTrue((write_dir / ".scouting").exists())
+        self.assertFalse((write_dir / ".stopped").exists())
+        self.assertFalse((write_dir / "summary.json").exists())
+        scout_st = json.loads(self.cli("status", scout_run).stdout.splitlines()[0])
+        self.assertIn(scout_st["state"], ("running", "starting", "waiting"))
+
+        # Release scout; writer runs round 1 with scout map + all 3 scouting appends.
+        scout_go.touch()
+        w = self.cli("wait", write_run)
+        self.assertEqual(w.returncode, 0, w.stdout + w.stderr)
+
+        summary = json.loads((write_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["state"], "delivered")
+        self.assertIsNone(summary.get("stoppedReason"))
+        self.assertFalse(summary.get("interruptedByNow", False))
+
+        self.assertTrue(writer_seen.is_file(), "writer round 1 should have executed")
+        seen_prompt = writer_seen.read_text(encoding="utf-8")
+        self.assertIn(brief, seen_prompt)
+        self.assertIn("`beta_fn` 调用 `alpha_fn`", seen_prompt)
+        self.assertIn("侦察期间普通追加一", seen_prompt)
+        self.assertIn("侦察期间紧急追加二（--now）", seen_prompt)
+        self.assertIn("侦察期间JSON追加三", seen_prompt)
+        self.assertLess(seen_prompt.index("侦察期间普通追加一"), seen_prompt.index("侦察期间紧急追加二（--now）"))
+        self.assertLess(seen_prompt.index("侦察期间紧急追加二（--now）"), seen_prompt.index("侦察期间JSON追加三"))
+
+        # Only 2 pi calls total (1 scout + 1 writer round 1; no extra turn or child round).
+        pi_log = (self.work / "pi.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(pi_log), 2)
+
+    def test_reply_now_during_scouting_still_merges_when_scout_drops(self):
+        scout_ready = self.work / "scout-drop-ready"
+        scout_go = self.work / "scout-drop-go"
+        writer_seen = self.work / "writer-drop-prompt.txt"
+        pre = (
+            'if [ ! -f "$DELEGATE_RUN_DIR/raw-brief.md" ]; then '
+            f'touch {scout_ready!s}; '
+            f'while [ ! -f {scout_go!s} ]; do sleep 0.05; done; '
+            'else '
+            f'cp "$DELEGATE_RUN_DIR/prompt.md" {writer_seen!s}; '
+            'echo "// edited-after-drop" >> src/alpha.rs; '
+            'fi'
+        )
+        self.fake_pi(
+            [_pi_answer_with_usage(WRONG_REPO_FIVE_PATHS_MAP, inp=500, out=100), fixtures.SETTLED],
+            [
+                _pi_tool_start("edit", {"path": "src/alpha.rs"}),
+                _pi_answer_with_usage("writer delivered after dropped scout", inp=1000, out=200),
+                fixtures.SETTLED,
+            ],
+            pre=pre,
+        )
+        repo = self._base_repo()
+        subprocess.run(["git", "-C", repo, "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", repo, "config", "user.email", "test@example.com"], check=True)
+
+        brief = "重构 `src/alpha.rs` 与 `src/beta.rs` 并补齐边界处理"
+        started_res = self.cli("start", "--worktree", "--workdir", repo, "--accept", "true", brief)
+        self.assertEqual(started_res.returncode, 0, started_res.stderr)
+        write_run = json.loads(started_res.stdout.splitlines()[0])["run"]
+        self.addCleanup(lambda: (scout_go.touch(), self.cli("stop", write_run)))
+
+        self.until(scout_ready.exists, "scout reached latch")
+
+        r = self.cli("reply", write_run, "--now", "探路失败时也要交给写手", human=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("侦察中，追加内容会在写手开工时一并交给它。", r.stdout)
+
+        scout_go.touch()
+        w = self.cli("wait", write_run)
+        self.assertEqual(w.returncode, 0, w.stdout + w.stderr)
+        summary = json.loads((self._run_dir(write_run) / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["state"], "delivered")
+        self.assertEqual(summary["scoutMapStatus"], "dropped")
+        self.assertTrue(writer_seen.is_file())
+        seen_prompt = writer_seen.read_text(encoding="utf-8")
+        self.assertIn(brief, seen_prompt)
+        self.assertNotIn("## 探路交接笔记", seen_prompt)
+        self.assertIn("探路失败时也要交给写手", seen_prompt)
 
 
 if __name__ == "__main__":

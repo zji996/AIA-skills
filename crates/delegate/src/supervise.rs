@@ -2267,6 +2267,7 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
     } else {
         read(run.join("raw-brief.md"))
     };
+    let mut accepted_note: Option<String> = None;
 
     if !["answered", "delivered"].contains(&scout_state.as_str())
         || scout_result.trim().is_empty()
@@ -2362,7 +2363,7 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
                         note.trim()
                     );
                     write(run.join("result.md"), &q_text)?;
-                    let _ = fs::remove_file(run.join(".scouting"));
+                    let _ = crate::pending_reply::close_scouting_channel(run);
                     let mut sum = json!({
                         "state": "answered",
                         "question": true,
@@ -2378,41 +2379,73 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
                     finish_run(run, sum, 0)?;
                     return Ok(Some(()));
                 }
-                if let Some(idx) = split {
-                    let orig_brief = &prompt_md[..idx];
-                    let suffix = &prompt_md[idx..];
-                    let (composed, map_end) =
-                        crate::scout_first::build_writer_brief_with_end(orig_brief, &note, None);
-                    let suffix_body = suffix.trim_start_matches('\n');
-                    let rewritten = if suffix_body.is_empty() {
-                        format!("{}\n", composed.trim_end_matches('\n'))
-                    } else {
-                        format!("{}\n\n{suffix_body}", composed.trim_end_matches('\n'))
-                    };
-                    write(run.join("prompt.md"), rewritten)?;
-                    meta["scoutMapEnd"] = json!(map_end);
-                    meta["userPromptLen"] = json!(composed.trim_end_matches('\n').len());
-                } else {
-                    let (composed, map_end) = crate::scout_first::build_writer_brief_with_end(
-                        &orig_brief_owned,
-                        &note,
-                        None,
-                    );
-                    write(
-                        run.join("prompt.md"),
-                        format!("{}\n", composed.trim_end_matches('\n')),
-                    )?;
-                    meta["scoutMapEnd"] = json!(map_end);
-                    meta["userPromptLen"] = json!(composed.trim_end_matches('\n').len());
-                }
+                accepted_note = Some(note);
             }
         }
     }
 
-    let _ = fs::remove_file(run.join(".scouting"));
+    let scouting_appends = crate::pending_reply::take_scouting_appends(run, true)?;
+    let append_block = if scouting_appends.is_empty() {
+        None
+    } else {
+        Some(crate::pending_reply::format_scouting_appends(
+            &scouting_appends,
+        ))
+    };
+    if let Some(note) = accepted_note {
+        let (mut composed, map_end) = if let Some(idx) = split {
+            crate::scout_first::build_writer_brief_with_end(&prompt_md[..idx], &note, None)
+        } else {
+            crate::scout_first::build_writer_brief_with_end(&orig_brief_owned, &note, None)
+        };
+        if let Some(ref block) = append_block {
+            composed.push_str("\n\n");
+            composed.push_str(block);
+        }
+        let suffix_body = split
+            .map(|idx| prompt_md[idx..].trim_start_matches('\n'))
+            .unwrap_or("");
+        let rewritten = if suffix_body.is_empty() {
+            format!("{}\n", composed.trim_end_matches('\n'))
+        } else {
+            format!("{}\n\n{suffix_body}", composed.trim_end_matches('\n'))
+        };
+        write(run.join("prompt.md"), rewritten)?;
+        meta["scoutMapEnd"] = json!(map_end);
+        meta["userPromptLen"] = json!(composed.trim_end_matches('\n').len());
+    } else if let Some(ref block) = append_block {
+        let base_brief = orig_brief_owned.trim_end_matches('\n');
+        let composed = if base_brief.is_empty() {
+            block.clone()
+        } else {
+            format!("{base_brief}\n\n{block}")
+        };
+        let suffix_body = split
+            .map(|idx| prompt_md[idx..].trim_start_matches('\n'))
+            .unwrap_or("");
+        let rewritten = if suffix_body.is_empty() {
+            format!("{}\n", composed.trim_end_matches('\n'))
+        } else {
+            format!("{}\n\n{suffix_body}", composed.trim_end_matches('\n'))
+        };
+        write(run.join("prompt.md"), rewritten)?;
+        meta["userPromptLen"] = json!(composed.trim_end_matches('\n').len());
+    }
+    if !scouting_appends.is_empty() {
+        let extra_imgs = crate::pending_reply::merged_images(&scouting_appends);
+        if !extra_imgs.is_empty() {
+            let mut imgs = meta["images"].as_array().cloned().unwrap_or_default();
+            for img in extra_imgs {
+                if !imgs.contains(&img) {
+                    imgs.push(img);
+                }
+            }
+            meta["images"] = json!(imgs);
+        }
+    }
+
     meta["phase"] = json!("preparing");
     write_json(run.join("meta.json"), meta)?;
-    touch(run.join(".waiting"));
     crate::queue::enter(run, meta)?;
     crate::board::refresh_for_run(run);
     if !admit_waiting(run, meta)? {

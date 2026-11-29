@@ -22,6 +22,11 @@ pub const APPEND_HEADER: &str =
 pub const NOW_MERGED_HEADER: &str =
     "主控打断了上一轮并合并以下指令（按原顺序，请一起处理）：";
 
+pub const SCOUTING_APPEND_HEADER: &str =
+    "## 主控在侦察期间的追加说明\n以下为主控在侦察阶段补充的说明（与上文任务说明冲突时以追加说明为准，请一并落实）：";
+
+pub const SCOUTING_HUMAN_NOTICE: &str = "侦察中，追加内容会在写手开工时一并交给它。";
+
 #[derive(Clone, Debug, Default)]
 pub struct CancelOutcome {
     pub cancelled: usize,
@@ -53,6 +58,7 @@ pub struct AppendItem {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnqueueMode {
+    Scouting,
     InRun,
     InRunSteer,
     FallbackClosing,
@@ -70,6 +76,7 @@ pub struct EnqueueOutcome {
 impl EnqueueOutcome {
     pub fn mode_str(&self) -> &'static str {
         match self.mode {
+            EnqueueMode::Scouting => "scouting",
             EnqueueMode::InRun => "in_run",
             EnqueueMode::InRunSteer => "steer",
             EnqueueMode::FallbackClosing | EnqueueMode::FallbackOptions => "fallback",
@@ -78,6 +85,10 @@ impl EnqueueOutcome {
 
     pub fn human_line(&self) -> String {
         match self.mode {
+            EnqueueMode::Scouting => format!(
+                "已追加到 {}：{SCOUTING_HUMAN_NOTICE}（第 {} 条追加）",
+                self.name, self.seq
+            ),
             EnqueueMode::InRun => format!(
                 "已追加到 {}：当前轮结束后在同一会话接着答（第 {} 条追加）",
                 self.name, self.seq
@@ -217,6 +228,33 @@ pub fn format_now_merged_prompt(undelivered: &[AppendItem], current: &str) -> St
     text
 }
 
+/// Format one or more appends queued during the two-step scouting phase into the section
+/// injected into the writer's first-round `prompt.md`, preserving order and deduplicating
+/// any git-ignored path footnotes.
+pub fn format_scouting_appends(items: &[AppendItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(SCOUTING_APPEND_HEADER);
+    text.push_str("\n\n");
+    if items.len() == 1 {
+        text.push_str(items[0].message.trim_end());
+    } else {
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                text.push_str("\n\n");
+            }
+            let n = idx + 1;
+            text.push_str(&format!("{n}. {}", item.message.trim_end()));
+        }
+    }
+    if let Some(note) = merge_git_ignored_notes(items) {
+        text.push_str("\n\n");
+        text.push_str(&note);
+    }
+    text
+}
+
 /// Collect unique image attachments across a batch of appended messages, preserving order.
 pub fn merged_images(items: &[AppendItem]) -> Vec<Value> {
     let mut seen = HashSet::new();
@@ -323,14 +361,36 @@ fn write_fallback_file_and_spawn(
 ///
 /// Returns `Ok(None)` when the target run is no longer active so the caller falls through
 /// to normal `launch::reply`. Otherwise appends to `<run>/appends.json` under `reply.lock`,
-/// choosing in-run turn-boundary delivery when the channel is open and session/model options
-/// are unchanged, or falling back to post-settle `pending-reply.json` + `_reply-pending`.
+/// queuing into writer round 1 during scouting, choosing in-run turn-boundary delivery when
+/// the channel is open and session/model options are unchanged, or falling back to post-settle
+/// `pending-reply.json` + `_reply-pending`.
 pub fn enqueue(args: &[String], o: &mut launch::Options) -> Res<Option<EnqueueOutcome>> {
+    enqueue_inner(args, o, false)
+}
+
+/// Atomically enqueue a follow-up message ONLY if the target run is still actively in its
+/// read-only scouting phase (`.scouting` present under `reply.lock`). Used by `reply --now`
+/// so scouting runs are never interrupted and their appends flow into writer round 1.
+pub fn enqueue_if_scouting(
+    args: &[String],
+    o: &mut launch::Options,
+) -> Res<Option<EnqueueOutcome>> {
+    enqueue_inner(args, o, true)
+}
+
+fn enqueue_inner(
+    args: &[String],
+    o: &mut launch::Options,
+    scouting_only: bool,
+) -> Res<Option<EnqueueOutcome>> {
     let run = runs::resolve_head(o.run.as_deref().unwrap_or("last"))?;
     if !runs::active(&runs::state(&run)) {
         return Ok(None);
     }
-    if o.wait {
+    if scouting_only && !run.join(".scouting").exists() {
+        return Ok(None);
+    }
+    if o.wait && !scouting_only {
         return Err(
             "cannot combine --wait when appending to an active run; collect the reply later".into(),
         );
@@ -391,12 +451,10 @@ pub fn enqueue(args: &[String], o: &mut launch::Options) -> Res<Option<EnqueueOu
         .into_owned();
     let images: Vec<Value> = o.images.iter().map(|p| json!(p)).collect();
     let pi_rpc_steer = run.join(PI_RPC_STEER_MARKER).is_file();
-    let force_fallback = o.fresh
-        || o.model.is_some()
-        || o.tier.is_some()
-        || o.thinking_cli.is_some()
-        || o.no_remote
-        || (pi_rpc_steer && !o.images.is_empty());
+    let force_fallback_scouting =
+        o.model.is_some() || o.tier.is_some() || o.thinking_cli.is_some() || o.no_remote;
+    let force_fallback =
+        o.fresh || force_fallback_scouting || (pi_rpc_steer && !o.images.is_empty());
 
     let outcome = {
         let _guard = crate::locks::acquire(
@@ -408,14 +466,25 @@ pub fn enqueue(args: &[String], o: &mut launch::Options) -> Res<Option<EnqueueOu
         if !runs::active(&runs::state(&run)) {
             return Ok(None);
         }
+        let is_scouting = run.join(".scouting").exists();
+        if scouting_only && !is_scouting {
+            return Ok(None);
+        }
         let mut mailbox = load_mailbox(&run);
         let closed = b(&mailbox, "closed");
         let seq = mailbox["nextSeq"].as_u64().unwrap_or(1).max(1);
         mailbox["nextSeq"] = json!(seq + 1);
         let name = run_display_name(&run);
 
-        let use_fallback = closed || force_fallback;
-        let delivery = if use_fallback { "fallback" } else { "in_run" };
+        let use_scouting = is_scouting && !closed && (scouting_only || !force_fallback_scouting);
+        let use_fallback = !use_scouting && (closed || force_fallback);
+        let delivery = if use_scouting {
+            "scouting"
+        } else if use_fallback {
+            "fallback"
+        } else {
+            "in_run"
+        };
         let item = json!({
             "seq": seq,
             "message": prompt,
@@ -435,7 +504,15 @@ pub fn enqueue(args: &[String], o: &mut launch::Options) -> Res<Option<EnqueueOu
         if let Some(obj) = mailbox.as_object_mut() {
             obj.remove("fallbackError");
         }
-        if use_fallback {
+        if use_scouting {
+            write_json(run.join(APPENDS_FILE), &mailbox)?;
+            EnqueueOutcome {
+                run: run.clone(),
+                name,
+                seq,
+                mode: EnqueueMode::Scouting,
+            }
+        } else if use_fallback {
             let existing = status(&run);
             let had_active_pending = existing
                 .as_ref()
@@ -470,6 +547,60 @@ pub fn enqueue(args: &[String], o: &mut launch::Options) -> Res<Option<EnqueueOu
     crate::index::upsert_run(&run);
     crate::board::refresh_for_run(&run);
     Ok(Some(outcome))
+}
+
+/// Atomically transition out of the scouting phase under `reply.lock`:
+/// touches `.waiting` (when `enter_waiting` is true), removes `.scouting`, and drains all
+/// undelivered scouting/in-run appends so the supervisor can merge them into writer round 1's
+/// `prompt.md` and `meta["images"]`. Keeps `closed = false` so appends arriving after the
+/// writer starts still use the normal in-run channel.
+pub fn take_scouting_appends(run: &Path, enter_waiting: bool) -> Res<Vec<AppendItem>> {
+    let taken = {
+        let _guard = crate::locks::acquire(
+            crate::locks::LockKind::ReplyMailbox,
+            &run.join(LOCK_FILE),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        if enter_waiting {
+            touch(run.join(".waiting"));
+        }
+        let _ = fs::remove_file(run.join(".scouting"));
+        if !run.join(APPENDS_FILE).is_file() {
+            return Ok(Vec::new());
+        }
+        let mut mailbox = load_mailbox(run);
+        let now = iso();
+        let stopped = run.join(".stopped").exists();
+        let mut taken = Vec::new();
+        if let Some(arr) = mailbox["items"].as_array_mut() {
+            for item in arr.iter_mut() {
+                if matches!(s(item, "delivery"), "scouting" | "in_run")
+                    && item["deliveredAt"].is_null()
+                    && item["cancelledAt"].is_null()
+                {
+                    if stopped {
+                        item["cancelledAt"] = json!(&now);
+                    } else {
+                        item["delivery"] = json!("scouting");
+                        item["deliveredAt"] = json!(&now);
+                        item["deliveredRound"] = json!(1);
+                        taken.push(item_from_value(item));
+                    }
+                }
+            }
+        }
+        taken.sort_by_key(|it| it.seq);
+        if !taken.is_empty() || stopped {
+            write_json(run.join(APPENDS_FILE), &mailbox)?;
+        }
+        taken
+    };
+    if !taken.is_empty() {
+        crate::index::upsert_run(run);
+        crate::board::refresh_for_run(run);
+    }
+    Ok(taken)
 }
 
 /// Drain currently pending `in_run` items for mid-turn Pi RPC `steer` injection without closing
@@ -718,7 +849,8 @@ pub fn take_or_close_in_run(run: &Path, next_round: usize) -> Res<TakeInRun> {
 }
 
 /// Return all `in_run` / `steer` appended items that were already delivered to an earlier session
-/// of `run`, sorted by `seq` (excluding post-settle `fallback` items, which become child runs).
+/// of `run`, sorted by `seq` (excluding post-settle `fallback`, `--now`, and `scouting` items
+/// which are already embedded in round 1 `prompt.md` or child runs).
 /// Used by mid-run account handoff and review prompt assembly so consumed follow-up messages are
 /// never lost.
 pub fn delivered_in_run_items(run: &Path) -> Vec<AppendItem> {
@@ -728,7 +860,7 @@ pub fn delivered_in_run_items(run: &Path) -> Vec<AppendItem> {
         .into_iter()
         .flatten()
         .filter(|item| {
-            !matches!(s(item, "delivery"), "fallback" | "now")
+            !matches!(s(item, "delivery"), "fallback" | "now" | "scouting")
                 && !item["deliveredAt"].is_null()
                 && item["cancelledAt"].is_null()
         })
@@ -738,17 +870,31 @@ pub fn delivered_in_run_items(run: &Path) -> Vec<AppendItem> {
     out
 }
 
+/// Atomically exit scouting when the scout returns a question (`will_ask == true`): removes
+/// `.scouting` under `reply.lock`, closes the in-run channel, and promotes any undelivered
+/// scouting appends to post-settle `fallback` so `_reply-pending` auto-replies and starts the writer.
+pub fn close_scouting_channel(run: &Path) -> Res<()> {
+    close_in_run_inner(run, true)
+}
+
 /// Ensure the in-run append channel is marked closed before entering accept/review/settlement.
-/// Any still-undelivered `in_run` items (e.g. if the agent failed or timed out before a turn
-/// boundary) are cancelled when `.stopped` is present, or promoted to post-settle fallback so
-/// no appended message is ever silently lost.
+/// Any still-undelivered `in_run` / `scouting` items (e.g. if the agent failed or timed out before
+/// a turn boundary) are cancelled when `.stopped` is present, or promoted to post-settle fallback
+/// so no appended message is ever silently lost.
 pub fn close_in_run(run: &Path) -> Res<()> {
+    close_in_run_inner(run, false)
+}
+
+fn close_in_run_inner(run: &Path, remove_scouting: bool) -> Res<()> {
     let _guard = crate::locks::acquire(
         crate::locks::LockKind::ReplyMailbox,
         &run.join(LOCK_FILE),
         true,
     )
     .map_err(|e| e.to_string())?;
+    if remove_scouting {
+        let _ = fs::remove_file(run.join(".scouting"));
+    }
     let mut mailbox = load_mailbox(run);
     let now = iso();
     let stopped = run.join(".stopped").exists();
@@ -756,7 +902,7 @@ pub fn close_in_run(run: &Path) -> Res<()> {
     let mut changed = !b(&mailbox, "closed");
     if let Some(arr) = mailbox["items"].as_array_mut() {
         for item in arr.iter_mut() {
-            if s(item, "delivery") == "in_run"
+            if matches!(s(item, "delivery"), "in_run" | "scouting")
                 && item["deliveredAt"].is_null()
                 && item["cancelledAt"].is_null()
             {
@@ -1262,6 +1408,8 @@ pub fn deliver(run: &Path) -> Res<()> {
     }
     let mut options = merge_fallback_options(&saved)?;
     options.when_done = false;
+    options.now = false;
+    options.wait = false;
     options.no_brief_check = true;
     options.run = Some(run.to_string_lossy().into_owned());
     options.prompt_file = None;
@@ -1703,5 +1851,114 @@ mod tests {
         assert!(second.path.is_none());
 
         let _ = fs::remove_dir_all(&run);
+    }
+
+    #[test]
+    fn scouting_appends_take_format_and_close_behave_atomically() {
+        let run = temp_run("scouting-take");
+        touch(run.join(".scouting"));
+        let prefix = crate::brief_check::GIT_IGNORED_PATHS_NOTE_PREFIX;
+        write_json(
+            run.join(APPENDS_FILE),
+            &json!({
+                "closed": false,
+                "closedAt": Value::Null,
+                "nextSeq": 3,
+                "items": [
+                    {
+                        "seq": 1,
+                        "message": "先保留旧接口",
+                        "gitIgnoredNote": format!("{prefix}/repo/.local/a.md"),
+                        "images": ["/tmp/s1.png"],
+                        "args": [],
+                        "cwd": "/tmp",
+                        "queuedAt": "t1",
+                        "deliveredAt": Value::Null,
+                        "deliveredRound": Value::Null,
+                        "delivery": "scouting",
+                        "cancelledAt": Value::Null
+                    },
+                    {
+                        "seq": 2,
+                        "message": "再补一条边界测试",
+                        "gitIgnoredNote": format!("{prefix}/repo/.local/a.md、/repo/.local/b.md"),
+                        "images": ["/tmp/s2.png"],
+                        "args": [],
+                        "cwd": "/tmp",
+                        "queuedAt": "t2",
+                        "deliveredAt": Value::Null,
+                        "deliveredRound": Value::Null,
+                        "delivery": "scouting",
+                        "cancelledAt": Value::Null
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        let taken = take_scouting_appends(&run, true).unwrap();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0].seq, 1);
+        assert_eq!(taken[1].seq, 2);
+        assert!(!run.join(".scouting").exists());
+        assert!(run.join(".waiting").exists());
+
+        // Mailbox stays open for later writer-phase in-run appends; delivered_in_run_items
+        // excludes `scouting` items because they are already embedded in round 1 prompt.md.
+        let sum = summary_json(&run).unwrap();
+        assert_eq!(n(&sum, "delivered"), 2);
+        assert_eq!(n(&sum, "pending"), 0);
+        assert!(!b(&sum, "closed"));
+        assert!(delivered_in_run_items(&run).is_empty());
+
+        let formatted = format_scouting_appends(&taken);
+        assert!(formatted.starts_with(SCOUTING_APPEND_HEADER));
+        assert!(formatted.contains("1. 先保留旧接口"));
+        assert!(formatted.contains("2. 再补一条边界测试"));
+        assert_eq!(formatted.matches(prefix).count(), 1);
+        assert!(formatted.contains("/repo/.local/a.md、/repo/.local/b.md"));
+
+        // Single-item formatting omits numbering.
+        let single = format_scouting_appends(&taken[..1]);
+        assert!(single.contains("先保留旧接口"));
+        assert!(!single.contains("1. 先保留旧接口"));
+
+        // close_scouting_channel removes .scouting and promotes pending scouting appends to fallback.
+        let qrun = temp_run("scouting-question");
+        touch(qrun.join(".scouting"));
+        write_json(qrun.join(PENDING_FILE), &json!({})).unwrap();
+        write_json(
+            qrun.join(APPENDS_FILE),
+            &json!({
+                "closed": false,
+                "closedAt": Value::Null,
+                "nextSeq": 2,
+                "items": [
+                    {
+                        "seq": 1,
+                        "message": "按方案 A 实现",
+                        "images": [],
+                        "args": ["--now", "r1", "按方案 A 实现"],
+                        "cwd": "/tmp",
+                        "queuedAt": "t1",
+                        "deliveredAt": Value::Null,
+                        "deliveredRound": Value::Null,
+                        "delivery": "scouting",
+                        "cancelledAt": Value::Null
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        close_scouting_channel(&qrun).unwrap();
+        assert!(!qrun.join(".scouting").exists());
+        let qsum = summary_json(&qrun).unwrap();
+        assert!(b(&qsum, "closed"));
+        assert_eq!(n(&qsum, "fallbackPending"), 1);
+        let qpending = status(&qrun).unwrap();
+        assert_eq!(s(&qpending, "message"), "按方案 A 实现");
+
+        let _ = fs::remove_dir_all(&run);
+        let _ = fs::remove_dir_all(&qrun);
     }
 }
