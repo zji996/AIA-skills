@@ -459,6 +459,7 @@ pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
         crate::review::validate_controller_review_paths(value.get("controllerReviewPaths"))?;
         crate::accept::validate_accept_rules(value.get("acceptRules"))?;
         crate::card::validate_risk_rules(value.get("riskRules"))?;
+        crate::card::validate_diff_categories(value.get("diffCategories"))?;
         Ok(())
     };
     check().map_err(|e| format!("{}: {e}", path.display()))?;
@@ -953,6 +954,7 @@ pub fn load(top: Option<&Path>) -> Res<Config> {
         "acceptBlind",
         "controllerReviewPaths",
         "riskRules",
+        "diffCategories",
         "stall",
         "checkIn",
         "agy",

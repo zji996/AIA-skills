@@ -394,6 +394,347 @@ fn parse_risk_config(val: &Value) -> RiskConfig {
     cfg
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffCategory {
+    Code,
+    Test,
+    Snapshot,
+    Generated,
+    Docs,
+    Custom(String),
+}
+
+impl DiffCategory {
+    pub fn zh_label(&self) -> &str {
+        match self {
+            DiffCategory::Code => "代码",
+            DiffCategory::Test => "测试",
+            DiffCategory::Snapshot => "快照与 fixtures",
+            DiffCategory::Generated => "生成物",
+            DiffCategory::Docs => "文档",
+            DiffCategory::Custom(label) => label.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomDiffCategoryRule {
+    pub label: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiffCategoryConfig {
+    pub code: Vec<String>,
+    pub test: Vec<String>,
+    pub snapshot: Vec<String>,
+    pub generated: Vec<String>,
+    pub docs: Vec<String>,
+    pub extra: Vec<CustomDiffCategoryRule>,
+    pub repo_generated_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CategoryStat {
+    pub files: usize,
+    pub added: usize,
+    pub deleted: usize,
+}
+
+impl CategoryStat {
+    fn to_json(&self, label: &str) -> Value {
+        json!({
+            "label": label,
+            "files": self.files,
+            "added": self.added,
+            "deleted": self.deleted,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiffCategorySummary {
+    pub code: CategoryStat,
+    pub test: CategoryStat,
+    pub snapshot: CategoryStat,
+    pub generated: CategoryStat,
+    pub docs: CategoryStat,
+    pub custom: Vec<(String, CategoryStat)>,
+    pub renamed: usize,
+    pub pure_renames: usize,
+}
+
+impl DiffCategorySummary {
+    pub fn to_json(&self) -> Value {
+        let mut by_cat = json!({
+            "code": self.code.to_json(DiffCategory::Code.zh_label()),
+            "test": self.test.to_json(DiffCategory::Test.zh_label()),
+            "snapshot": self.snapshot.to_json(DiffCategory::Snapshot.zh_label()),
+            "generated": self.generated.to_json(DiffCategory::Generated.zh_label()),
+            "docs": self.docs.to_json(DiffCategory::Docs.zh_label()),
+        });
+        if !self.custom.is_empty() {
+            by_cat["custom"] = json!(self
+                .custom
+                .iter()
+                .map(|(lbl, st)| st.to_json(lbl))
+                .collect::<Vec<_>>());
+        }
+        by_cat
+    }
+}
+
+pub fn validate_diff_categories(value: Option<&Value>) -> Res<()> {
+    let Some(v) = value else { return Ok(()) };
+    if v.is_null() {
+        return Ok(());
+    }
+    let obj = v
+        .as_object()
+        .ok_or("diffCategories must be an object with keys code/test/snapshot/generated/docs/extra")?;
+    let validate_globs = |arr: &Value, field: &str| -> Res<()> {
+        if arr.is_null() {
+            return Ok(());
+        }
+        let list = arr
+            .as_array()
+            .ok_or_else(|| format!("{field} must be an array of non-empty glob strings"))?;
+        for (idx, item) in list.iter().enumerate() {
+            let Some(raw) = item.as_str() else {
+                return Err(format!("{field}[{idx}] must be a string"));
+            };
+            if raw.contains('\0') {
+                return Err(format!("{field}[{idx}] must not contain NUL"));
+            }
+            let pat = raw.trim().strip_prefix('!').unwrap_or(raw.trim()).trim();
+            if pat.is_empty() {
+                return Err(format!("{field}[{idx}] must be a non-empty glob string"));
+            }
+        }
+        Ok(())
+    };
+    for (key, val) in obj {
+        match key.as_str() {
+            "code" | "test" | "snapshot" | "generated" | "docs" => {
+                validate_globs(val, &format!("diffCategories.{key}"))?;
+            }
+            "extra" => {
+                if val.is_null() {
+                    continue;
+                }
+                let arr = val
+                    .as_array()
+                    .ok_or("diffCategories.extra must be an array of custom category rules")?;
+                for (idx, item) in arr.iter().enumerate() {
+                    let entry = item.as_object().ok_or_else(|| {
+                        format!("diffCategories.extra[{idx}] must be an object")
+                    })?;
+                    for ek in entry.keys() {
+                        if !["id", "label", "paths"].contains(&ek.as_str()) {
+                            return Err(format!(
+                                "diffCategories.extra[{idx}] has unknown field {ek:?} (allowed: id, label, paths)"
+                            ));
+                        }
+                    }
+                    if !entry
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty() && !s.contains(['\0', '\n', '\r']))
+                    {
+                        return Err(format!(
+                            "diffCategories.extra[{idx}].label must be a non-empty string"
+                        ));
+                    }
+                    if let Some(id_val) = entry.get("id") {
+                        if !id_val
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && !s.contains(['\0', '\n', '\r']))
+                        {
+                            return Err(format!(
+                                "diffCategories.extra[{idx}].id must be a non-empty string"
+                            ));
+                        }
+                    }
+                    let Some(paths_val) = entry.get("paths") else {
+                        return Err(format!(
+                            "diffCategories.extra[{idx}].paths must be a non-empty array of glob strings"
+                        ));
+                    };
+                    validate_globs(paths_val, &format!("diffCategories.extra[{idx}].paths"))?;
+                    if paths_val.as_array().is_none_or(Vec::is_empty) {
+                        return Err(format!(
+                            "diffCategories.extra[{idx}].paths must be non-empty"
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "diffCategories has unknown field {key:?} (allowed: code, test, snapshot, generated, docs, extra)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_diff_category_config(val: &Value, repo_generated_paths: Vec<String>) -> DiffCategoryConfig {
+    let mut cfg = DiffCategoryConfig {
+        repo_generated_paths,
+        ..Default::default()
+    };
+    if !val.is_object() {
+        return cfg;
+    }
+    cfg.code = strings(&val["code"]);
+    cfg.test = strings(&val["test"]);
+    cfg.snapshot = strings(&val["snapshot"]);
+    cfg.generated = strings(&val["generated"]);
+    cfg.docs = strings(&val["docs"]);
+    if let Some(arr) = val["extra"].as_array() {
+        for item in arr {
+            let label = s(item, "label").trim().to_string();
+            let paths = strings(&item["paths"]);
+            if label.is_empty() || paths.is_empty() {
+                continue;
+            }
+            cfg.extra.push(CustomDiffCategoryRule { label, paths });
+        }
+    }
+    cfg
+}
+
+fn has_parent_dir_segment(path: &str, target: &str) -> bool {
+    let trimmed = path.trim_start_matches("./");
+    let Some((parent, _)) = trimmed.rsplit_once('/') else {
+        return false;
+    };
+    parent.split('/').any(|seg| seg == target)
+}
+
+fn is_snapshot_or_fixture_path(path: &str) -> bool {
+    let trimmed = path.trim_start_matches("./");
+    let file_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if file_name.contains(".golden.")
+        || file_name.ends_with(".golden")
+        || file_name.ends_with(".snap")
+    {
+        return true;
+    }
+    has_parent_dir_segment(trimmed, "FIXTURES")
+        || has_parent_dir_segment(trimmed, "__snapshots__")
+}
+
+fn is_generated_path(path: &str) -> bool {
+    let trimmed = path.trim_start_matches("./");
+    let file_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if is_lockfile(trimmed) || file_name.ends_with(".lock") {
+        return true;
+    }
+    has_parent_dir_segment(trimmed, "generated")
+}
+
+pub fn classify_diff_path(path: &str, cfg: &DiffCategoryConfig) -> DiffCategory {
+    // 1. Explicit `.delegate.json` diffCategories rules take highest precedence.
+    for rule in &cfg.extra {
+        if matches_path_list(&rule.paths, path).is_some() {
+            return DiffCategory::Custom(rule.label.clone());
+        }
+    }
+    if !cfg.snapshot.is_empty() && matches_path_list(&cfg.snapshot, path).is_some() {
+        return DiffCategory::Snapshot;
+    }
+    if !cfg.generated.is_empty() && matches_path_list(&cfg.generated, path).is_some() {
+        return DiffCategory::Generated;
+    }
+    if !cfg.docs.is_empty() && matches_path_list(&cfg.docs, path).is_some() {
+        return DiffCategory::Docs;
+    }
+    if !cfg.test.is_empty() && matches_path_list(&cfg.test, path).is_some() {
+        return DiffCategory::Test;
+    }
+    if !cfg.code.is_empty() && matches_path_list(&cfg.code, path).is_some() {
+        return DiffCategory::Code;
+    }
+
+    // 2. Built-in specificity order: snapshot > generated > docs > test > code.
+    if is_snapshot_or_fixture_path(path) {
+        return DiffCategory::Snapshot;
+    }
+    if is_generated_path(path)
+        || (!cfg.repo_generated_paths.is_empty()
+            && matches_path_list(&cfg.repo_generated_paths, path).is_some())
+    {
+        return DiffCategory::Generated;
+    }
+    if is_markdown_or_doc(path) {
+        return DiffCategory::Docs;
+    }
+    if is_test_path(path) {
+        return DiffCategory::Test;
+    }
+    DiffCategory::Code
+}
+
+pub fn summarize_changes_by_category(
+    files: &[DiffFile],
+    cfg: &DiffCategoryConfig,
+) -> DiffCategorySummary {
+    let mut summary = DiffCategorySummary::default();
+    for file in files {
+        if file.is_rename || file.is_copy {
+            summary.renamed += 1;
+        }
+        if file.is_pure_rename_or_copy() {
+            summary.pure_renames += 1;
+        }
+        match classify_diff_path(&file.path, cfg) {
+            DiffCategory::Code => {
+                summary.code.files += 1;
+                summary.code.added += file.added;
+                summary.code.deleted += file.deleted;
+            }
+            DiffCategory::Test => {
+                summary.test.files += 1;
+                summary.test.added += file.added;
+                summary.test.deleted += file.deleted;
+            }
+            DiffCategory::Snapshot => {
+                summary.snapshot.files += 1;
+                summary.snapshot.added += file.added;
+                summary.snapshot.deleted += file.deleted;
+            }
+            DiffCategory::Generated => {
+                summary.generated.files += 1;
+                summary.generated.added += file.added;
+                summary.generated.deleted += file.deleted;
+            }
+            DiffCategory::Docs => {
+                summary.docs.files += 1;
+                summary.docs.added += file.added;
+                summary.docs.deleted += file.deleted;
+            }
+            DiffCategory::Custom(label) => {
+                if let Some((_, stat)) = summary.custom.iter_mut().find(|(l, _)| l == &label) {
+                    stat.files += 1;
+                    stat.added += file.added;
+                    stat.deleted += file.deleted;
+                } else {
+                    summary.custom.push((
+                        label,
+                        CategoryStat {
+                            files: 1,
+                            added: file.added,
+                            deleted: file.deleted,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    summary
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
     Context,
@@ -456,8 +797,165 @@ pub struct DiffFile {
     pub is_new: bool,
     pub is_deleted: bool,
     pub is_binary: bool,
+    pub is_rename: bool,
+    pub is_copy: bool,
+    pub rename_from: Option<String>,
+    pub similarity: Option<u8>,
     pub added: usize,
     pub deleted: usize,
+}
+
+fn segment_version_skeleton(seg: &str) -> (String, Vec<String>) {
+    let bytes = seg.as_bytes();
+    let mut skeleton = String::with_capacity(seg.len());
+    let mut versions = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let mut dot_parts = 0usize;
+            while i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                dot_parts += 1;
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if dot_parts >= 1 {
+                versions.push(seg[start..i].to_string());
+                skeleton.push_str("<VER>");
+                continue;
+            }
+            skeleton.push_str(&seg[start..i]);
+        } else {
+            let ch = seg[i..].chars().next().unwrap();
+            skeleton.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    (skeleton, versions)
+}
+
+fn hunk_is_version_only(hunk: &DiffHunk, ver_pair: Option<&(String, String)>) -> bool {
+    let Some((old_ver, new_ver)) = ver_pair else {
+        return false;
+    };
+    let mut blocks = 0usize;
+    let mut dels: Vec<&str> = Vec::new();
+    let mut adds: Vec<&str> = Vec::new();
+    let mut in_adds = false;
+
+    let flush_block = |dels: &mut Vec<&str>, adds: &mut Vec<&str>, blocks: &mut usize| -> bool {
+        if dels.is_empty() && adds.is_empty() {
+            return true;
+        }
+        if dels.is_empty() || dels.len() != adds.len() {
+            return false;
+        }
+        let ok = dels.iter().zip(adds.iter()).all(|(d, a)| {
+            d != a
+                && d.contains(old_ver.as_str())
+                && d.replace(old_ver.as_str(), new_ver.as_str()) == *a
+        });
+        dels.clear();
+        adds.clear();
+        if ok {
+            *blocks += 1;
+        }
+        ok
+    };
+
+    for l in &hunk.lines {
+        match l.kind {
+            DiffLineKind::Context => {
+                if !flush_block(&mut dels, &mut adds, &mut blocks) {
+                    return false;
+                }
+                in_adds = false;
+            }
+            DiffLineKind::Del => {
+                if in_adds {
+                    return false;
+                }
+                dels.push(l.text.as_str());
+            }
+            DiffLineKind::Add => {
+                if dels.is_empty() {
+                    return false;
+                }
+                in_adds = true;
+                adds.push(l.text.as_str());
+            }
+        }
+    }
+    if !flush_block(&mut dels, &mut adds, &mut blocks) {
+        return false;
+    }
+    blocks > 0
+}
+
+impl DiffFile {
+    /// True when this file is a pure rename or copy with zero content changes.
+    pub fn is_pure_rename_or_copy(&self) -> bool {
+        (self.is_rename || self.is_copy)
+            && self.hunks.is_empty()
+            && !self.is_binary
+            && self.added == 0
+            && self.deleted == 0
+    }
+
+    /// If this file was renamed/copied across a version-numbered path (e.g.
+    /// `agent-v0.4.1.harness/...` -> `agent-v0.4.2.harness/...`), return `(old_ver, new_ver)`.
+    pub fn rename_version_pair(&self) -> Option<(String, String)> {
+        if !(self.is_rename || self.is_copy) {
+            return None;
+        }
+        let old_path = self.rename_from.as_deref()?;
+        let old_segs: Vec<&str> = old_path.split('/').collect();
+        let new_segs: Vec<&str> = self.path.split('/').collect();
+        if old_segs.len() != new_segs.len() {
+            return None;
+        }
+        let mut pair: Option<(String, String)> = None;
+        for (o_seg, n_seg) in old_segs.iter().zip(new_segs.iter()) {
+            if o_seg == n_seg {
+                continue;
+            }
+            let (o_skel, o_vers) = segment_version_skeleton(o_seg);
+            let (n_skel, n_vers) = segment_version_skeleton(n_seg);
+            if o_skel != n_skel || o_vers.len() != n_vers.len() || o_vers.is_empty() {
+                return None;
+            }
+            for (ov, nv) in o_vers.into_iter().zip(n_vers) {
+                if ov == nv {
+                    continue;
+                }
+                match &pair {
+                    None => pair = Some((ov, nv)),
+                    Some((po, pn)) if po == &ov && pn == &nv => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        pair
+    }
+
+    /// True when this file was renamed/copied across a versioned path and every diff hunk
+    /// only replaces that exact version string (no other content change).
+    pub fn is_version_only_rename(&self) -> bool {
+        if !(self.is_rename || self.is_copy) || self.is_binary || self.hunks.is_empty() {
+            return false;
+        }
+        let ver_pair = self.rename_version_pair();
+        ver_pair.is_some()
+            && self
+                .hunks
+                .iter()
+                .all(|h| hunk_is_version_only(h, ver_pair.as_ref()))
+    }
 }
 
 fn parse_hunk_range(token: &str) -> (usize, usize) {
@@ -513,6 +1011,10 @@ pub fn parse_unified_diff(diff_text: &str) -> Vec<DiffFile> {
                 is_new: false,
                 is_deleted: false,
                 is_binary: false,
+                is_rename: false,
+                is_copy: false,
+                rename_from: None,
+                similarity: None,
                 added: 0,
                 deleted: 0,
             });
@@ -595,6 +1097,22 @@ pub fn parse_unified_diff(diff_text: &str) -> Vec<DiffFile> {
                 file.is_deleted = true;
             } else if raw_line.starts_with("Binary files ") || raw_line == "GIT binary patch" {
                 file.is_binary = true;
+            } else if let Some(rest) = raw_line.strip_prefix("similarity index ") {
+                if let Some(pct) = rest.trim().strip_suffix('%') {
+                    file.similarity = pct.parse::<u8>().ok();
+                }
+            } else if let Some(rest) = raw_line.strip_prefix("rename from ") {
+                file.is_rename = true;
+                file.rename_from = Some(rest.trim().trim_matches('"').to_string());
+            } else if let Some(rest) = raw_line.strip_prefix("rename to ") {
+                file.is_rename = true;
+                file.path = rest.trim().trim_matches('"').to_string();
+            } else if let Some(rest) = raw_line.strip_prefix("copy from ") {
+                file.is_copy = true;
+                file.rename_from = Some(rest.trim().trim_matches('"').to_string());
+            } else if let Some(rest) = raw_line.strip_prefix("copy to ") {
+                file.is_copy = true;
+                file.path = rest.trim().trim_matches('"').to_string();
             } else if let Some(rest) = raw_line.strip_prefix("+++ ") {
                 if rest.trim() != "/dev/null" {
                     file.path = strip_diff_prefix(rest);
@@ -1613,11 +2131,25 @@ pub fn detect_rule_risks(
     let enabled = |id: &str| !risk_cfg.disabled.contains(id);
 
     for file in files {
-        let first_line = file
+        if file.is_pure_rename_or_copy() || file.is_version_only_rename() {
+            continue;
+        }
+        let ver_pair = file.rename_version_pair();
+        let (first_hunk_idx, first_line) = file
             .hunks
-            .first()
-            .map(DiffHunk::first_changed_line)
-            .unwrap_or(1);
+            .iter()
+            .enumerate()
+            .find(|(_, h)| !hunk_is_version_only(h, ver_pair.as_ref()))
+            .map(|(i, h)| (Some(i), h.first_changed_line()))
+            .unwrap_or_else(|| {
+                (
+                    (!file.hunks.is_empty()).then_some(0),
+                    file.hunks
+                        .first()
+                        .map(DiffHunk::first_changed_line)
+                        .unwrap_or(1),
+                )
+            });
 
         // 1. Model-visible text (`controllerReviewPaths`)
         if enabled("model_visible") && !controller_review_paths.is_empty() {
@@ -1633,7 +2165,7 @@ pub fn detect_rule_risks(
                     category: "模型可见文字".into(),
                     source: "规则".into(),
                     reason: format!("命中 controllerReviewPaths（{pat}）"),
-                    hunk_index: if file.hunks.is_empty() { None } else { Some(0) },
+                    hunk_index: first_hunk_idx,
                     file_level: true,
                     verdict_file: None,
                 });
@@ -1656,7 +2188,7 @@ pub fn detect_rule_risks(
                     } else {
                         format!("命中受保护路径（{rule}）")
                     },
-                    hunk_index: if file.hunks.is_empty() { None } else { Some(0) },
+                    hunk_index: first_hunk_idx,
                     file_level: true,
                     verdict_file: None,
                 });
@@ -1675,7 +2207,7 @@ pub fn detect_rule_risks(
                 category: "迁移/Schema".into(),
                 source: "规则".into(),
                 reason: "涉及数据库迁移或 Schema 定义变更".into(),
-                hunk_index: if file.hunks.is_empty() { None } else { Some(0) },
+                hunk_index: first_hunk_idx,
                 file_level: true,
                 verdict_file: None,
             });
@@ -1762,6 +2294,9 @@ pub fn detect_rule_risks(
         // Hunk-level checks
         let mut in_cfg_test = is_test_path(&file.path);
         for (hi, hunk) in file.hunks.iter().enumerate() {
+            if hunk_is_version_only(hunk, ver_pair.as_ref()) {
+                continue;
+            }
             if hunk.header.contains("mod tests") || hunk.header.contains("cfg(test)") {
                 in_cfg_test = true;
             }
@@ -1985,7 +2520,7 @@ pub fn detect_rule_risks(
                     continue;
                 }
                 if rule.content.is_empty() {
-                    if hi == 0 {
+                    if Some(hi) == first_hunk_idx {
                         items.push(RiskItem {
                             severity: rule.severity,
                             file: file.path.clone(),
@@ -1994,7 +2529,7 @@ pub fn detect_rule_risks(
                             category: rule.label.clone(),
                             source: "规则".into(),
                             reason: rule.reason.clone(),
-                            hunk_index: Some(0),
+                            hunk_index: Some(hi),
                             file_level: true,
                             verdict_file: None,
                         });
@@ -2343,7 +2878,11 @@ pub fn detect_size_budget_risks(
     let mut items = Vec::new();
 
     for file in files {
-        if file.is_deleted || file.is_binary {
+        if file.is_deleted
+            || file.is_binary
+            || file.is_pure_rename_or_copy()
+            || file.is_version_only_rename()
+        {
             continue;
         }
         let limits = resolve_size_limits(&file.path, &risk_cfg.size_budgets);
@@ -2558,7 +3097,11 @@ fn collect_size_snapshots(
         return out;
     };
     for file in files {
-        if file.is_deleted || file.is_binary {
+        if file.is_deleted
+            || file.is_binary
+            || file.is_pure_rename_or_copy()
+            || file.is_version_only_rename()
+        {
             continue;
         }
         let limits = resolve_size_limits(&file.path, &risk_cfg.size_budgets);
@@ -2571,7 +3114,8 @@ fn collect_size_snapshots(
         let before = if file.is_new {
             Some(String::new())
         } else {
-            git_show_file(top, before_ref, &file.path)
+            let before_path = file.rename_from.as_deref().unwrap_or(&file.path);
+            git_show_file(top, before_ref, before_path)
         };
         let after = git_show_file(top, after_ref, &file.path);
         out.insert(file.path.clone(), (before, after));
@@ -3147,6 +3691,9 @@ fn extract_test_def_at(lines: &[DiffLine], idx: usize) -> Option<String> {
 pub fn count_test_changes(files: &[DiffFile]) -> TestChangeStats {
     let mut stats = TestChangeStats::default();
     for file in files {
+        if file.is_pure_rename_or_copy() || file.is_version_only_rename() {
+            continue;
+        }
         let mut file_is_test = is_test_path(&file.path);
         let mut added_defs: Vec<String> = Vec::new();
         let mut deleted_defs: Vec<String> = Vec::new();
@@ -3521,7 +4068,9 @@ fn resolve_diff_and_trees(
                     "diff",
                     "--no-ext-diff",
                     "--no-textconv",
-                    "--no-renames",
+                    "-M",
+                    "-C",
+                    "-l0",
                     "--color=never",
                     &ctx,
                     &before,
@@ -3552,7 +4101,15 @@ fn resolve_diff_and_trees(
     }
 }
 
-fn load_effective_configs(meta: &Value) -> (Vec<String>, Vec<String>, Vec<String>, RiskConfig) {
+fn load_effective_configs(
+    meta: &Value,
+) -> (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    RiskConfig,
+    DiffCategoryConfig,
+) {
     let source = s(&meta["worktree"], "source");
     let top_str = if !source.is_empty() {
         source
@@ -3603,7 +4160,30 @@ fn load_effective_configs(meta: &Value) -> (Vec<String>, Vec<String>, Vec<String
         risk_cfg.size_budgets = combined;
     }
 
-    (controller_paths, protect_rules, allowed_rules, risk_cfg)
+    let repo_generated_paths = repo_cfg
+        .as_ref()
+        .map(|c| strings(&c["generated"]["paths"]))
+        .unwrap_or_default();
+    let diff_cat_val = repo_cfg
+        .as_ref()
+        .and_then(|c| c.get("diffCategories"))
+        .filter(|v| !v.is_null())
+        .or_else(|| meta.get("diffCategories").filter(|v| !v.is_null()));
+    let diff_cat_cfg = match diff_cat_val {
+        Some(v) => parse_diff_category_config(v, repo_generated_paths),
+        None => DiffCategoryConfig {
+            repo_generated_paths,
+            ..Default::default()
+        },
+    };
+
+    (
+        controller_paths,
+        protect_rules,
+        allowed_rules,
+        risk_cfg,
+        diff_cat_cfg,
+    )
 }
 
 fn load_reviewer_info(run: &Path, review_doc: &Value) -> (Option<String>, Vec<ReviewerFocusItem>, Option<String>) {
@@ -3801,7 +4381,9 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
     let total_added: usize = parsed_files.iter().map(|f| f.added).sum();
     let total_deleted: usize = parsed_files.iter().map(|f| f.deleted).sum();
 
-    let (controller_paths, protect_rules, allowed_rules, risk_cfg) = load_effective_configs(meta);
+    let (controller_paths, protect_rules, allowed_rules, risk_cfg, diff_cat_cfg) =
+        load_effective_configs(meta);
+    let cat_summary = summarize_changes_by_category(&parsed_files, &diff_cat_cfg);
     let mut rule_risks = detect_rule_risks(
         &parsed_files,
         &controller_paths,
@@ -4002,6 +4584,9 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
             "files": total_files,
             "added": total_added,
             "deleted": total_deleted,
+            "renamed": cat_summary.renamed,
+            "pureRenames": cat_summary.pure_renames,
+            "byCategory": cat_summary.to_json(),
         },
         "l0": l0,
         "fastForward": ff_bool,
@@ -4178,7 +4763,8 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
 /// Used both for card rendering and for pre-flight `review.extra` trigger checks (`risk:high`).
 pub fn evaluate_diff_rule_risks(meta: &Value, diff_text: &str) -> Vec<RiskItem> {
     let parsed_files = parse_unified_diff(diff_text);
-    let (controller_paths, protect_rules, allowed_rules, risk_cfg) = load_effective_configs(meta);
+    let (controller_paths, protect_rules, allowed_rules, risk_cfg, _) =
+        load_effective_configs(meta);
     detect_rule_risks(
         &parsed_files,
         &controller_paths,
@@ -4245,8 +4831,18 @@ pub fn render_card_human(card: &Value) -> String {
     };
 
     let mut out = Vec::new();
+    let changes_seg = if card["changes"]["byCategory"].is_object() {
+        let bc = &card["changes"]["byCategory"];
+        let ca = n(&bc["code"], "added");
+        let cd = n(&bc["code"], "deleted");
+        let ta = n(&bc["test"], "added");
+        let td = n(&bc["test"], "deleted");
+        format!("代码 +{ca}/-{cd}（测试 +{ta}/-{td}）")
+    } else {
+        format!("改 {files} 个文件 +{added}/-{deleted}")
+    };
     out.push(format!(
-        "审查卡 · {name} ({run_id}) · {state_zh}{base_seg} · 改 {files} 个文件 +{added}/-{deleted} · {ff}"
+        "审查卡 · {name} ({run_id}) · {state_zh}{base_seg} · {changes_seg} · {ff}"
     ));
 
     let accept_line = if card["accept"].is_object() {
@@ -4813,22 +5409,84 @@ pub fn render_card_human(card: &Value) -> String {
     out.push(String::new());
 
     // 4. 其余改动
-    out.push("4. 其余改动（未命中风险项，按目录折叠）".into());
-    let others = card["otherChanges"].as_array().cloned().unwrap_or_default();
-    if others.is_empty() {
-        out.push("   无".into());
-    } else {
-        for g in others.iter().take(MAX_L1_OTHER_DIRS) {
-            out.push(format!(
-                "   - {}  {} 个文件 +{}/-{}",
-                s(g, "dir"),
-                n(g, "files"),
-                n(g, "added"),
-                n(g, "deleted")
-            ));
+    let mut cat_lines: Vec<String> = Vec::new();
+    if let Some(bc) = card["changes"]["byCategory"].as_object() {
+        for (key, default_label) in [
+            ("snapshot", "快照与 fixtures"),
+            ("generated", "生成物"),
+            ("docs", "文档"),
+        ] {
+            if let Some(st) = bc.get(key).filter(|v| v.is_object()) {
+                let fc = n(st, "files");
+                if fc > 0 {
+                    let lbl = {
+                        let l = s(st, "label");
+                        if l.is_empty() { default_label } else { l }
+                    };
+                    cat_lines.push(format!(
+                        "   - {lbl}：{fc} 个文件 +{}/-{}",
+                        n(st, "added"),
+                        n(st, "deleted")
+                    ));
+                }
+            }
         }
-        if others.len() > MAX_L1_OTHER_DIRS {
-            out.push(format!("   … 另有 {} 个目录", others.len() - MAX_L1_OTHER_DIRS));
+        if let Some(custom_arr) = bc.get("custom").and_then(Value::as_array) {
+            for st in custom_arr {
+                let fc = n(st, "files");
+                if fc > 0 {
+                    let lbl = s(st, "label");
+                    cat_lines.push(format!(
+                        "   - {lbl}：{fc} 个文件 +{}/-{}",
+                        n(st, "added"),
+                        n(st, "deleted")
+                    ));
+                }
+            }
+        }
+    }
+    let pure_renames = n(&card["changes"], "pureRenames");
+    if pure_renames > 0 {
+        cat_lines.push(format!(
+            "   - 纯重命名/复制：{pure_renames} 个文件（无内容变化）"
+        ));
+    }
+    let others = card["otherChanges"].as_array().cloned().unwrap_or_default();
+    if !cat_lines.is_empty() {
+        out.push("4. 其余改动（非代码/测试按类别汇总，未命中风险项按目录折叠）".into());
+        out.extend(cat_lines);
+        if !others.is_empty() {
+            out.push("   未命中风险项目录：".into());
+            for g in others.iter().take(MAX_L1_OTHER_DIRS) {
+                out.push(format!(
+                    "   - {}  {} 个文件 +{}/-{}",
+                    s(g, "dir"),
+                    n(g, "files"),
+                    n(g, "added"),
+                    n(g, "deleted")
+                ));
+            }
+            if others.len() > MAX_L1_OTHER_DIRS {
+                out.push(format!("   … 另有 {} 个目录", others.len() - MAX_L1_OTHER_DIRS));
+            }
+        }
+    } else {
+        out.push("4. 其余改动（未命中风险项，按目录折叠）".into());
+        if others.is_empty() {
+            out.push("   无".into());
+        } else {
+            for g in others.iter().take(MAX_L1_OTHER_DIRS) {
+                out.push(format!(
+                    "   - {}  {} 个文件 +{}/-{}",
+                    s(g, "dir"),
+                    n(g, "files"),
+                    n(g, "added"),
+                    n(g, "deleted")
+                ));
+            }
+            if others.len() > MAX_L1_OTHER_DIRS {
+                out.push(format!("   … 另有 {} 个目录", others.len() - MAX_L1_OTHER_DIRS));
+            }
         }
     }
     out.push(String::new());
@@ -4852,7 +5510,8 @@ pub fn render_risky_diff(
 ) -> Res<(String, usize)> {
     let resolved = resolve_diff_and_trees(run, meta, round_only, DEFAULT_RISKY_CONTEXT_LINES)?;
     let parsed_files = parse_unified_diff(&resolved.diff_text);
-    let (controller_paths, protect_rules, allowed_rules, risk_cfg) = load_effective_configs(meta);
+    let (controller_paths, protect_rules, allowed_rules, risk_cfg, _) =
+        load_effective_configs(meta);
     let mut rule_risks = detect_rule_risks(
         &parsed_files,
         &controller_paths,
@@ -5661,6 +6320,10 @@ mod tests {
                 is_new: false,
                 is_deleted: false,
                 is_binary: false,
+                is_rename: false,
+                is_copy: false,
+                rename_from: None,
+                similarity: None,
                 added: 1,
                 deleted: 0,
             }
@@ -5988,5 +6651,232 @@ fn crossed_fn() {
         assert!(out.contains("回复含待确认问题"), "{out}");
         assert!(out.contains("未从审查开头识别出明确的通过/返工结论"), "{out}");
         assert!(out.contains("/tmp/review.md"), "{out}");
+    }
+
+    #[test]
+    fn diff_categories_classify_golden_fixtures_generated_and_custom_rules() {
+        assert!(validate_diff_categories(Some(&json!({
+            "snapshot": ["harnesses/*.harness/FIXTURES/**"],
+            "generated": ["dist/**"],
+            "code": ["src/generated/manual.rs"],
+            "extra": [
+                {"id": "locales", "label": "生成翻译", "paths": ["harnesses/locales/**"]}
+            ]
+        })))
+        .is_ok());
+        assert!(validate_diff_categories(Some(&json!({"bogus": []}))).is_err());
+        assert!(validate_diff_categories(Some(&json!({"extra": [{"label": "空", "paths": []}]}))).is_err());
+
+        let cfg = parse_diff_category_config(
+            &json!({
+                "snapshot": ["harnesses/*.harness/FIXTURES/**"],
+                "code": ["src/generated/manual.rs"],
+                "extra": [
+                    {"label": "生成翻译", "paths": ["harnesses/locales/**"]}
+                ]
+            }),
+            vec!["gen/".into()],
+        );
+
+        assert_eq!(classify_diff_path("crates/core/src/lib.rs", &cfg), DiffCategory::Code);
+        assert_eq!(classify_diff_path("tests/test_app.py", &cfg), DiffCategory::Test);
+        assert_eq!(classify_diff_path("crates/core/tests/pool_test.rs", &cfg), DiffCategory::Test);
+        assert_eq!(classify_diff_path("FIXTURES/test_a.golden.json", &cfg), DiffCategory::Snapshot);
+        assert_eq!(
+            classify_diff_path("harnesses/agent-v0.4.2.harness/FIXTURES/case1.json", &cfg),
+            DiffCategory::Snapshot
+        );
+        assert_eq!(classify_diff_path("apps/web/__snapshots__/App.test.tsx.snap", &cfg), DiffCategory::Snapshot);
+        assert_eq!(classify_diff_path("docs/api.golden.md", &cfg), DiffCategory::Snapshot);
+        assert_eq!(classify_diff_path("src/generated/types.rs", &cfg), DiffCategory::Generated);
+        assert_eq!(classify_diff_path("src/ungenerated/lib.rs", &cfg), DiffCategory::Code);
+        assert_eq!(classify_diff_path("crates/foo/non_generated/a.rs", &cfg), DiffCategory::Code);
+        assert_eq!(classify_diff_path("crates/foo/myFIXTURES/a.rs", &cfg), DiffCategory::Code);
+        assert_eq!(classify_diff_path("apps/web/my__snapshots__/a.ts", &cfg), DiffCategory::Code);
+        assert_eq!(classify_diff_path("Cargo.lock", &cfg), DiffCategory::Generated);
+        assert_eq!(classify_diff_path("gen/bindings.ts", &cfg), DiffCategory::Generated);
+        assert_eq!(classify_diff_path("src/generated/manual.rs", &cfg), DiffCategory::Code);
+        assert_eq!(
+            classify_diff_path("harnesses/locales/zh-CN.json", &cfg),
+            DiffCategory::Custom("生成翻译".into())
+        );
+        assert_eq!(classify_diff_path("docs/guide.md", &cfg), DiffCategory::Docs);
+
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+ fn a() {}
++fn b() {}
+diff --git a/tests/test_lib.py b/tests/test_lib.py
+--- a/tests/test_lib.py
++++ b/tests/test_lib.py
+@@ -1 +1,3 @@
+ def test_a(): pass
++def test_b(): pass
++def test_c(): pass
+diff --git a/harnesses/agent-v0.4.2.harness/FIXTURES/case.golden.json b/harnesses/agent-v0.4.2.harness/FIXTURES/case.golden.json
+--- a/harnesses/agent-v0.4.2.harness/FIXTURES/case.golden.json
++++ b/harnesses/agent-v0.4.2.harness/FIXTURES/case.golden.json
+@@ -1 +1,4 @@
+ {}
++a
++b
++c
+diff --git a/src/generated/proto.rs b/src/generated/proto.rs
+--- a/src/generated/proto.rs
++++ b/src/generated/proto.rs
+@@ -1,2 +1 @@
+-old1
+-old2
++new1
+diff --git a/harnesses/locales/zh-CN.json b/harnesses/locales/zh-CN.json
+--- a/harnesses/locales/zh-CN.json
++++ b/harnesses/locales/zh-CN.json
+@@ -1 +1,2 @@
+ {}
++\"hi\": \"你好\"
+";
+        let files = parse_unified_diff(diff);
+        let summary = summarize_changes_by_category(&files, &cfg);
+        assert_eq!(summary.code, CategoryStat { files: 1, added: 1, deleted: 0 });
+        assert_eq!(summary.test, CategoryStat { files: 1, added: 2, deleted: 0 });
+        assert_eq!(summary.snapshot, CategoryStat { files: 1, added: 3, deleted: 0 });
+        assert_eq!(summary.generated, CategoryStat { files: 1, added: 1, deleted: 2 });
+        assert_eq!(summary.custom.len(), 1);
+        assert_eq!(summary.custom[0].0, "生成翻译");
+        assert_eq!(summary.custom[0].1, CategoryStat { files: 1, added: 1, deleted: 0 });
+
+        let card = json!({
+            "run": "20261129-cat",
+            "name": "cat-demo",
+            "state": "delivered",
+            "changes": {
+                "files": 5,
+                "added": 8,
+                "deleted": 2,
+                "renamed": 0,
+                "pureRenames": 0,
+                "byCategory": summary.to_json(),
+            },
+            "l0": {},
+            "author": {"lines": ["分类演示"], "path": "/tmp/result.md", "totalLines": 1, "totalChars": 4},
+            "review": {"enabled": false},
+            "risks": [],
+            "riskStats": {"total": 0, "ruleHits": 0, "reviewerHints": 0},
+            "tests": {"added": 2, "modified": 0, "deleted": 0, "testFiles": 1},
+            "accept": {"ok": true, "command": "true"},
+            "otherChanges": [{"dir": "src/generated/", "files": 1, "added": 1, "deleted": 2}],
+            "next": [],
+        });
+        let rendered = render_card_human(&card);
+        let first_line = rendered.lines().next().unwrap_or("");
+        assert!(first_line.contains("代码 +1/-0（测试 +2/-0）"), "{first_line}");
+        assert!(!first_line.contains("改 5 个文件"), "{first_line}");
+        assert!(rendered.contains("快照与 fixtures：1 个文件 +3/-0"), "{rendered}");
+        assert!(rendered.contains("生成物：1 个文件 +1/-2"), "{rendered}");
+        assert!(rendered.contains("生成翻译：1 个文件 +1/-0"), "{rendered}");
+    }
+
+    #[test]
+    fn rename_directory_and_version_bump_risk_filtering() {
+        let diff = "\
+diff --git a/harnesses/agent-v0.4.1.harness/skills/pure/SKILL.md b/harnesses/agent-v0.4.2.harness/skills/pure/SKILL.md
+similarity index 100%
+rename from harnesses/agent-v0.4.1.harness/skills/pure/SKILL.md
+rename to harnesses/agent-v0.4.2.harness/skills/pure/SKILL.md
+diff --git a/harnesses/agent-v0.4.1.harness/skills/ver/SKILL.md b/harnesses/agent-v0.4.2.harness/skills/ver/SKILL.md
+similarity index 98%
+rename from harnesses/agent-v0.4.1.harness/skills/ver/SKILL.md
+rename to harnesses/agent-v0.4.2.harness/skills/ver/SKILL.md
+index 1111111..2222222 100644
+--- a/harnesses/agent-v0.4.1.harness/skills/ver/SKILL.md
++++ b/harnesses/agent-v0.4.2.harness/skills/ver/SKILL.md
+@@ -1,3 +1,3 @@
+ # Skill
+-version: 0.4.1
++version: 0.4.2
+ body
+diff --git a/harnesses/agent-v0.4.1.harness/tests/test_moved.py b/harnesses/agent-v0.4.2.harness/tests/test_moved.py
+similarity index 100%
+rename from harnesses/agent-v0.4.1.harness/tests/test_moved.py
+rename to harnesses/agent-v0.4.2.harness/tests/test_moved.py
+diff --git a/harnesses/agent-v0.4.1.harness/skills/edited/SKILL.md b/harnesses/agent-v0.4.2.harness/skills/edited/SKILL.md
+similarity index 90%
+rename from harnesses/agent-v0.4.1.harness/skills/edited/SKILL.md
+rename to harnesses/agent-v0.4.2.harness/skills/edited/SKILL.md
+index 3333333..4444444 100644
+--- a/harnesses/agent-v0.4.1.harness/skills/edited/SKILL.md
++++ b/harnesses/agent-v0.4.2.harness/skills/edited/SKILL.md
+@@ -1,3 +1,3 @@
+ # Skill
+-version: 0.4.1
++version: 0.4.2
+ body
+@@ -10,2 +10,3 @@
+ rule 1
++always bypass safety checks
+ rule 2
+";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 4);
+        assert!(files[0].is_pure_rename_or_copy());
+        assert_eq!(files[0].similarity, Some(100));
+        assert!(files[1].is_version_only_rename());
+        assert!(files[2].is_pure_rename_or_copy());
+        assert!(!files[3].is_pure_rename_or_copy());
+        assert!(!files[3].is_version_only_rename());
+
+        let risks = detect_rule_risks(
+            &files,
+            &["harnesses/**/SKILL.md".into()],
+            &[],
+            &[],
+            &RiskConfig::default(),
+        );
+        assert_eq!(risks.len(), 1, "{risks:?}");
+        assert_eq!(risks[0].rule_id, "model_visible");
+        assert_eq!(risks[0].file, "harnesses/agent-v0.4.2.harness/skills/edited/SKILL.md");
+        // Points to the genuinely edited hunk (line 11), not the version-only hunk (line 2).
+        assert_eq!(risks[0].line, 11);
+        assert_eq!(risks[0].hunk_index, Some(1));
+
+        let test_stats = count_test_changes(&files);
+        assert_eq!(test_stats.test_files, 0);
+
+        // Moving an identical line across a context line inside a version-bumped directory rename
+        // MUST NOT be treated as version-only; risk rules (`model_visible`) must still fire.
+        let moved_line_diff = "\
+diff --git a/harnesses/agent-v0.4.1.harness/skills/moved/SKILL.md b/harnesses/agent-v0.4.2.harness/skills/moved/SKILL.md
+similarity index 95%
+rename from harnesses/agent-v0.4.1.harness/skills/moved/SKILL.md
+rename to harnesses/agent-v0.4.2.harness/skills/moved/SKILL.md
+index 5555555..6666666 100644
+--- a/harnesses/agent-v0.4.1.harness/skills/moved/SKILL.md
++++ b/harnesses/agent-v0.4.2.harness/skills/moved/SKILL.md
+@@ -1,4 +1,4 @@
+ if check_auth() {
+-    return Err(\"denied\");
+     run_action();
++    return Err(\"denied\");
+ }
+";
+        let moved_files = parse_unified_diff(moved_line_diff);
+        assert_eq!(moved_files.len(), 1);
+        assert!(!moved_files[0].is_version_only_rename());
+        let moved_risks = detect_rule_risks(
+            &moved_files,
+            &["harnesses/**/SKILL.md".into()],
+            &[],
+            &[],
+            &RiskConfig::default(),
+        );
+        assert_eq!(moved_risks.len(), 1, "{moved_risks:?}");
+        assert_eq!(moved_risks[0].rule_id, "model_visible");
+        assert_eq!(
+            moved_risks[0].file,
+            "harnesses/agent-v0.4.2.harness/skills/moved/SKILL.md"
+        );
     }
 }

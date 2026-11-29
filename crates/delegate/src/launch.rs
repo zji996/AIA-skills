@@ -1842,6 +1842,7 @@ fn launch_scout_for_write(
         "acceptBlind": config.value["acceptBlind"],
         "controllerReviewPaths": config.value["controllerReviewPaths"],
         "riskRules": config.value["riskRules"],
+        "diffCategories": config.value["diffCategories"],
         "resources": config.value["resources"],
         "measure": config.value["measure"],
         "measureCpus": config.value["measureCpus"],
@@ -2037,6 +2038,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     extra["acceptBlind"] = config.value["acceptBlind"].clone();
     extra["controllerReviewPaths"] = config.value["controllerReviewPaths"].clone();
     extra["riskRules"] = config.value["riskRules"].clone();
+    extra["diffCategories"] = config.value["diffCategories"].clone();
     if !o.read_only && !o.accept_set && config.value["acceptRules"].is_array() {
         extra["acceptRules"] = config.value["acceptRules"].clone();
     }
@@ -2797,6 +2799,11 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         config.value["riskRules"].clone()
     } else {
         meta["riskRules"].clone()
+    };
+    extra["diffCategories"] = if !config.value["diffCategories"].is_null() {
+        config.value["diffCategories"].clone()
+    } else {
+        meta["diffCategories"].clone()
     };
     if !o.read_only && !accept_overridden {
         extra["acceptRules"] = if config.value["acceptRules"].is_array() {
@@ -3941,6 +3948,7 @@ pub fn launch(
         "acceptAlso",
         "controllerReviewPaths",
         "riskRules",
+        "diffCategories",
         "reviewConfig",
         "resources",
         "remote",

@@ -636,6 +636,140 @@ class Delegate634Tests(unittest.TestCase):
         human = self.cli("card", st["run"], human=True, cwd=repo).stdout
         self.assertIn("体量", human)
 
+    def test_card_and_status_directory_rename_skips_pure_rename_risks(self):
+        big_text = "".join(f"instruction line {i}\n" for i in range(55))
+        ver_text = "# Harness\nversion: 0.4.1\n" + "".join(f"rule {i}\n" for i in range(20))
+        edited_text = "# Chat Skill\nversion: 0.4.1\n" + "".join(f"prompt {i}\n" for i in range(20))
+        test_text = "".join(f"def test_case_{i}():\n    assert {i} == {i}\n" for i in range(10))
+        repo = self.repo({
+            ".delegate.json": json.dumps({
+                "accept": "true",
+                "controllerReviewPaths": ["harnesses/**/SKILL.md"],
+            }),
+            "harnesses/agent-v0.4.1.harness/skills/pure/SKILL.md": big_text,
+            "harnesses/agent-v0.4.1.harness/skills/ver/SKILL.md": ver_text,
+            "harnesses/agent-v0.4.1.harness/skills/chat/SKILL.md": edited_text,
+            "harnesses/agent-v0.4.1.harness/tests/test_harness.py": test_text,
+            "src/lib.rs": "pub fn version() -> &'static str { \"0.4.1\" }\n",
+        })
+
+        self.install_scripted_pi(
+            "import shutil\n"
+            "shutil.move('harnesses/agent-v0.4.1.harness', 'harnesses/agent-v0.4.2.harness')\n"
+            "ver_p = Path('harnesses/agent-v0.4.2.harness/skills/ver/SKILL.md')\n"
+            "ver_p.write_text(ver_p.read_text().replace('0.4.1', '0.4.2'))\n"
+            "chat_p = Path('harnesses/agent-v0.4.2.harness/skills/chat/SKILL.md')\n"
+            "chat_p.write_text(chat_p.read_text().replace('0.4.1', '0.4.2') + 'new model instruction\\n')\n"
+            "Path('src/lib.rs').write_text('pub fn version() -> &\\'static str { \"0.4.2\" }\\npub fn ok() -> bool { true }\\n')\n"
+            "emit_answer('升级 harness 目录到 v0.4.2 并补充一条 chat 提示')\n"
+        )
+        st = self.outcome(self.cli("run", "--worktree", "--workdir", repo, "--name", "dir-rename", "bump harness"))
+        self.assertEqual(st["state"], "delivered")
+
+        # Status line uses `-M -C`: 5 files (4 renamed + 1 code), tiny content diff (+5/-3), NOT +100/-100!
+        status_line = self.cli("status", st["run"], human=True).stdout.splitlines()[0]
+        self.assertIn("改 5 个文件 +5/-3", status_line)
+        self.assertIn("含重命名 4", status_line)
+
+        card = json.loads(self.cli("card", st["run"], "--json", cwd=repo).stdout)
+        self.assertEqual(card["changes"]["renamed"], 4)
+        self.assertEqual(card["changes"]["pureRenames"], 2)
+        self.assertEqual(card["changes"]["byCategory"]["code"]["added"], 2)
+        self.assertEqual(card["changes"]["byCategory"]["code"]["deleted"], 1)
+        self.assertEqual(card["changes"]["byCategory"]["test"]["added"], 0)
+        self.assertEqual(card["changes"]["byCategory"]["test"]["deleted"], 0)
+
+        # Risk rules: pure rename SKILL.md, version-only SKILL.md, moved test_harness.py, and 55-line moved file
+        # must NOT fire model_visible / large_deletion / weakened_test; ONLY the genuinely edited chat/SKILL.md fires!
+        risk_pairs = [(r["rule"], r["file"]) for r in card["risks"]]
+        self.assertEqual(
+            risk_pairs,
+            [("model_visible", "harnesses/agent-v0.4.2.harness/skills/chat/SKILL.md")],
+            card["risks"],
+        )
+
+        human = self.cli("card", st["run"], human=True, cwd=repo).stdout
+        first_line = human.splitlines()[0]
+        self.assertIn("代码 +2/-1（测试 +0/-0）", first_line)
+        self.assertIn("纯重命名/复制：2 个文件", human)
+
+    def test_card_categorizes_golden_fixtures_and_custom_diff_categories(self):
+        repo = self.repo({
+            ".delegate.json": json.dumps({
+                "accept": "true",
+                "diffCategories": {
+                    "snapshot": ["harnesses/*.harness/FIXTURES/**"],
+                    "extra": [
+                        {"label": "生成翻译", "paths": ["harnesses/locales/**"]},
+                    ],
+                },
+            }),
+            "src/core.rs": "pub fn run() -> i32 { 1 }\n",
+            "tests/test_core.py": "def test_run():\n    assert True\n",
+            "tests/out.golden.json": "{\"v\": 1}\n",
+            "harnesses/agent-v0.4.2.harness/FIXTURES/case1.json": "{\"ok\": true}\n",
+            "apps/web/__snapshots__/App.test.tsx.snap": "snap v1\n",
+            "harnesses/locales/zh-CN.json": "{\"hello\": \"你好\"}\n",
+        })
+
+        self.install_scripted_pi(
+            "Path('src/core.rs').write_text('pub fn run() -> i32 { 2 }\\npub fn helper() -> i32 { 3 }\\n')\n"
+            "Path('tests/test_core.py').write_text('def test_run():\\n    assert True\\n    assert 2 == 2\\n')\n"
+            "Path('tests/out.golden.json').write_text(''.join(f'\"k{i}\": {i},\\n' for i in range(10)))\n"
+            "Path('harnesses/agent-v0.4.2.harness/FIXTURES/case1.json').write_text(''.join(f'line {i}\\n' for i in range(8)))\n"
+            "Path('apps/web/__snapshots__/App.test.tsx.snap').write_text('snap v2\\nmore\\n')\n"
+            "Path('harnesses/locales/zh-CN.json').write_text(''.join(f'\"m{i}\": \"译{i}\"\\n' for i in range(6)))\n"
+            "emit_answer('更新核心逻辑、单测、golden 快照与翻译文件')\n"
+        )
+        st = self.outcome(self.cli("run", "--worktree", "--workdir", repo, "--name", "golden-cat", "update golden"))
+        self.assertEqual(st["state"], "delivered")
+
+        card = json.loads(self.cli("card", st["run"], "--json", cwd=repo).stdout)
+        bc = card["changes"]["byCategory"]
+        self.assertEqual(bc["code"], {"label": "代码", "files": 1, "added": 2, "deleted": 1})
+        self.assertEqual(bc["test"], {"label": "测试", "files": 1, "added": 1, "deleted": 0})
+        self.assertEqual(bc["snapshot"], {"label": "快照与 fixtures", "files": 3, "added": 20, "deleted": 3})
+        self.assertEqual(bc["custom"], [{"label": "生成翻译", "files": 1, "added": 6, "deleted": 1}])
+
+        human = self.cli("card", st["run"], human=True, cwd=repo).stdout
+        first_line = human.splitlines()[0]
+        self.assertIn("代码 +2/-1（测试 +1/-0）", first_line)
+        self.assertIn("快照与 fixtures：3 个文件 +20/-3", human)
+        self.assertIn("生成翻译：1 个文件 +6/-1", human)
+
+    def test_card_categorizes_generated_files_and_lockfiles(self):
+        repo = self.repo({
+            ".delegate.json": json.dumps({
+                "accept": "true",
+                "generated": {"paths": ["gen/"], "command": "true"},
+            }),
+            "src/app.rs": "pub fn a() -> i32 { 1 }\n",
+            "src/generated/api.rs": "// auto\npub const V: u32 = 1;\n",
+            "Cargo.lock": "version = 3\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            "gen/out.txt": "old\n",
+        })
+
+        self.install_scripted_pi(
+            "Path('src/app.rs').write_text('pub fn a() -> i32 { 2 }\\n')\n"
+            "Path('src/generated/api.rs').write_text(''.join(f'pub const F{i}: u32 = {i};\\n' for i in range(12)))\n"
+            "Path('Cargo.lock').write_text('version = 3\\n[[package]]\\nname = \"demo\"\\nversion = \"0.1.0\"\\n[[package]]\\nname = \"dep\"\\nversion = \"1.0.0\"\\n')\n"
+            "Path('gen/out.txt').write_text('new1\\nnew2\\nnew3\\n')\n"
+            "emit_answer('更新应用代码并重新生成绑定与 lockfile')\n"
+        )
+        st = self.outcome(self.cli("run", "--worktree", "--workdir", repo, "--name", "gen-cat", "update generated"))
+        self.assertEqual(st["state"], "delivered")
+
+        card = json.loads(self.cli("card", st["run"], "--json", cwd=repo).stdout)
+        bc = card["changes"]["byCategory"]
+        self.assertEqual(bc["code"], {"label": "代码", "files": 1, "added": 1, "deleted": 1})
+        self.assertEqual(bc["test"], {"label": "测试", "files": 0, "added": 0, "deleted": 0})
+        self.assertEqual(bc["generated"], {"label": "生成物", "files": 3, "added": 18, "deleted": 3})
+
+        human = self.cli("card", st["run"], human=True, cwd=repo).stdout
+        first_line = human.splitlines()[0]
+        self.assertIn("代码 +1/-1（测试 +0/-0）", first_line)
+        self.assertIn("生成物：3 个文件 +18/-3", human)
+
 
 if __name__ == "__main__":
     unittest.main()

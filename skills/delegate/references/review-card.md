@@ -4,19 +4,19 @@
 
 ## 渐进式披露（L0 → L3）
 
-- **L0（一行）**：出现在 `status`、`wait` 与 `events` 交付通知中，由宿主零锁零 git 子进程直读（结合纯文件系统 `HEAD` 比对）：包含验收结果（含跑/跳层）、审查结论、改动文件与增删行数、风险项计数（如 `风险 3：模型可见文字 2、迁移/Schema 1`）、快进状态（`预合并中` / `快进 ✓（基于 <short>）` / `快进 ✗ 主干已前进` / `预合并冲突：<文件>` / `预合并失败` / 未就绪时 `快进 —`）与下一步命令 `delegate card <run>`。
-- **L1（一屏审查卡）**：`delegate card [run] [--json] [--round]`
+- **L0（一行）**：出现在 `status`、`wait` 与 `events` 交付通知中，由宿主零锁零 git 子进程直读（结合纯文件系统 `HEAD` 比对）：包含验收结果（含跑/跳层）、审查结论、改动文件与增删行数（开启 `git diff -M -C -l0` 重命名/复制检测，目录整体搬家按 rename 仅计内容差异并在有重命名时标注 `含重命名 N`；合入/冲突/保护路径仍严格保持 `--no-renames`）、风险项计数（如 `风险 3：模型可见文字 2、迁移/Schema 1`）、快进状态（`预合并中` / `快进 ✓（基于 <short>）` / `快进 ✗ 主干已前进` / `预合并冲突：<文件>` / `预合并失败` / 未就绪时 `快进 —`）与下一步命令 `delegate card <run>`。
+- **L1（一屏审查卡）**：`delegate card [run] [--json] [--round]`，首行仅展示 `代码 +a/-b（测试 +c/-d）`（基于 `-M -C -l0` 与改动分类，兼容旧 `card.json` 回退总计）：
   1. **做了什么**：宿主跳过 `# 总结` 等泛标题并优先从结论段截取 `result.md` 前 3 行、附原文路径与总行/字数（不修改原文；若代码已改动并跑完验收但回复含待确认问题，另附一行事实提示）；存在多轮返工（`round-N-result.md`）或 `reply` 续做链（含已归档祖先）时紧挨摘要列出每轮原文路径、行/字数与 `delegate result <run> --round <1..=N> / --all` 入口（`--round` 仅看本 run 轮次），另附实际审查模型、审查员一句结论与 `verdictFile` 路径；若审查模型不可用回退则另行写 `审查改用 <别名>（原因）`，开头未识别出明确通过/返工结论时不补问而是原样保留 `review.md`、落 `NEEDS_CONTROLLER` 并附事实提示，配置 `review.extra` 且命中条件时附补充审查结论（不一致标 `意见不一致` 并升 `NEEDS_CONTROLLER`）或额度跳过行 `补充审查跳过：Claude 池剩余 5 小时 N% / 本周 M%`。
   2. **风险项**：按严重度（严重 > 高 > 中 > 低）排序，逐条给出 `文件:行`、规则/来源与一句原因（只指出该看哪里，不做裁决；无则写 `无`）；并与审查员 `## 主控重点看` 清单按同 hunk / ±5 行去重合并（标明 `规则`、`审查员` 或 `规则+审查员`）。
   3. **测试与验收**（旁注本轮审查范围：`全量` / `增量（N 个文件）` / `同步轮未审`）：确定性统计新增/修改/删除测试数，以及验收各层执行结果与跳过/复用/兜底原因；纯同步轮（`git range-diff` 为空且无同文件重叠，或 `--sync=agent` 仅改动冲突块内行）在验收全绿后跳过审查并标「同步轮，沿用上一轮审查 PASS」。
-  4. **其余改动**：未命中风险项的文件按目录折叠成一行一组（目录 + 文件数 + `+A/-D`）。
+  4. **其余改动**：汇总折叠非代码/测试类（快照与 fixtures、生成物、文档、`.delegate.json` 自定义 `diffCategories.extra` 及纯重命名/复制计数），并将未命中风险项的文件按目录折叠成一行一组（目录 + 文件数 + `+A/-D`）。
   5. **下一步**：`delegate diff <run> --risky`、`delegate diff <run> --total`、`delegate apply <run>`（需签字时附 `delegate sign <run>`）。
 - **L2（仅看风险 hunk）**：`delegate diff <run> --risky [--round] [-- paths...]` 只输出命中规则或审查员提示的 hunk，前后各带 5 行上下文及 `# 风险命中:` 标注。
 - **L3（完整 diff）**：`delegate diff <run> [--total]` 保持原样。
 
 ## 风险规则（内置 + `.delegate.json` `riskRules`）
 
-内置 10 类确定性规则（均由宿主基于 diff 计算）：
+内置 10 类确定性规则（均由宿主基于 `-M -C -l0` diff 计算；纯重命名/复制及仅版本号路径搬家且内容仅替换该版本号的文件直接跳过，只对真正发生内容变动的行告警）：
 1. `model_visible`（模型可见文字，高）：沿用 `controllerReviewPaths`。
 2. `migration_schema`（迁移/Schema，高）：`migrations/**`、`*.sql`、`schema.*`、`*.proto`、`*.graphql` 或 SQL DDL。
 3. `weakened_test`（测试减弱，高）：删除测试文件/测试定义、净删减断言或按语言与语法识别新增跳过标记（Rust `#[ignore]`、Python `@pytest.mark.skip`/`@unittest.skip`、JS/TS `it.skip`/`xit(`、Go `t.Skip`，不误命 `sys.exit`）。
@@ -49,6 +49,19 @@
         "reason": "涉及沙箱隔离策略改动"
       }
     ]
+  }
+}
+```
+
+## 改动行数分类（内置 + `.delegate.json` `diffCategories`）
+
+审查卡按路径将改动分为 5 类：代码 / 测试 / 快照与 fixtures（`*.golden.*`、`*.golden`、`FIXTURES/`、`__snapshots__`、`*.snap`）/ 生成物（`src/generated/`、`**/generated/**`、各类 lockfile 及 `.delegate.json` `generated.paths`）/ 文档（`.md`/`.txt`/`.rst`/`docs/`）。首行仅报「代码 +a/-b（测试 +c/-d）」，其余折叠入「4. 其余改动」；仓库可通过 `diffCategories` 补充路径规则（支持 `!` 排除）或自定义分组（优先级：自定义 `diffCategories` > 快照 > 生成物 > 文档 > 测试 > 代码）：
+
+```json
+{
+  "diffCategories": {
+    "snapshot": ["harnesses/*.harness/FIXTURES/**"],
+    "extra": [{"label": "生成翻译", "paths": ["harnesses/locales/**"]}]
   }
 }
 ```

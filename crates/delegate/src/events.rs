@@ -265,6 +265,9 @@ pub fn emit_run_finished(run: &Path, meta: &Value, summary: &Value) {
         payload["files"] = change_totals["files"].clone();
         payload["added"] = change_totals["added"].clone();
         payload["deleted"] = change_totals["deleted"].clone();
+        if n(change_totals, "renamed") > 0 {
+            payload["renamed"] = change_totals["renamed"].clone();
+        }
     }
     if summary["accept"].is_object() {
         payload["acceptOk"] = summary["accept"]["ok"].clone();
@@ -1155,14 +1158,20 @@ pub fn format_human(ev: &Value) -> String {
             }
             if let Some(files) = p["files"].as_u64() {
                 if files > 0 {
+                    let renamed = n(p, "renamed");
+                    let rename_note = if renamed > 0 {
+                        format!("（含重命名 {renamed}）")
+                    } else {
+                        String::new()
+                    };
                     if p["added"].as_u64().is_some() {
                         segs.push(format!(
-                            "改 {files} 个文件 +{}/-{}",
+                            "改 {files} 个文件 +{}/-{}{rename_note}",
                             n(p, "added"),
                             n(p, "deleted")
                         ));
                     } else {
-                        segs.push(format!("改 {files} 个文件"));
+                        segs.push(format!("改 {files} 个文件{rename_note}"));
                     }
                 }
             }

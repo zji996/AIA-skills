@@ -72,7 +72,7 @@ SSH host 只认用户配置；仓库 `remote.host` 始终报错。
 - `checkIn`：wait 检查线时长，`"0"` 关闭；`DELEGATE_CHECK_IN` 优先。未设置时 Claude Code 与 agy（`ANTIGRAVITY_CONVERSATION_ID`）使用 50m，其它调用方不设默认。
 - `agy`：`{"agent":"<名>"}` 为 agy 同事附加 `--agent <名>`（新会话、续做与 `probe` 生效），名称非空且无空白/控制字符，未设不变。agy 1.5.17 起自定义 agent 的对话按更高费率扣额度（上游实测约 4 倍，官方称有意为之），默认不设；同事规则写进 `~/.gemini/GEMINI.md`。
 - `review`（默认关）：`true` 或 `{"enabled"?,"tier"?:"review"|"scout","model"?,"thinking"?,"rubric"?,"extra"?}`（仓库按字段覆盖用户）。模型按 `--review-model` > 仓库 > 用户 > review 档选，快层过与慢层并行审查（[review-rubric.md](review-rubric.md)），`review.extra` 命中条件且额度够时并行给第二意见，详见 [review-card.md](review-card.md)。
-- `acceptRules` / `riskRules`（可选，向后兼容单条 `accept`）：按路径分快/慢验收层与定制审查卡风险/体量预算规则，详见 [review-card.md](review-card.md)。
+- `acceptRules` / `riskRules` / `diffCategories`（可选，向后兼容单条 `accept`）：按路径分快/慢验收层、定制审查卡风险/体量预算规则，以及补充审查卡改动行数分类（`code`/`test`/`snapshot`/`generated`/`docs` 与 `extra` 自定义类），详见 [review-card.md](review-card.md)。
 - `controllerReviewPaths`：glob 数组（`*`/`?`/`**`/末尾 `/`），仓库优先。命中一律升 `NEEDS_CONTROLLER` 并附 diff 与 SHA-256，主控 `delegate sign <run>` 签字（改一字即失效，`sign --check` 验签），并作为审查卡「模型可见文字」规则源。
 - `mergeAccept` / `autoMerge`（仓库级）：`mergeAccept` 为 `delegate merge` 终验命令（默认等于 `accept`）；`autoMerge` 为 glob 数组（默认空，支持 `!` 排除与 `add:` 纯新增），全改动命中且审查 `PASS` 标「可自主合入」，详见 [合入员与 Radar](merge-and-radar.md)。
 - `radar`（仓库级）：`{"collect":[命令或{"name","command"}],"tier"?:"scout"|"review","model"?,"thinking"?,"timeout"?}`；确定性采集算指纹，未变零 token 退出，变化派只读 scout 更新 `<state>/radar/<repo>/board.md`，见 [合入员与 Radar](merge-and-radar.md)。

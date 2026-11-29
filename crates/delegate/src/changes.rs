@@ -305,39 +305,116 @@ pub(crate) fn gitlink(top: &Path, tree: &str, path: &str) -> Res<Option<String>>
             .then(|| fields[2].to_string()),
     )
 }
-pub fn tree_changes(top: &Path, before: &Value, after: &Value, worktree: bool) -> Res<Vec<Value>> {
-    let a = s(before, "tree");
-    let b = s(after, "tree");
-    let num = git(top, &["diff", "--numstat", "-z", "--no-renames", a, b])?;
+fn parse_numstat_z(data: &[u8]) -> BTreeMap<String, (Value, Value)> {
+    let tokens = zstrings(data);
     let mut counts = BTreeMap::new();
-    for row in zstrings(&num) {
-        let parts: Vec<_> = row.splitn(3, '\t').collect();
-        if parts.len() == 3 {
-            counts.insert(
-                parts[2].to_string(),
-                if parts[0] == "-" {
-                    (Value::Null, Value::Null)
-                } else {
-                    (
-                        json!(parts[0].parse::<i64>().unwrap_or(0)),
-                        json!(parts[1].parse::<i64>().unwrap_or(0)),
-                    )
-                },
-            );
+    let mut i = 0;
+    while i < tokens.len() {
+        let parts: Vec<_> = tokens[i].splitn(3, '\t').collect();
+        i += 1;
+        if parts.len() != 3 {
+            continue;
+        }
+        let stats = if parts[0] == "-" {
+            (Value::Null, Value::Null)
+        } else {
+            (
+                json!(parts[0].parse::<i64>().unwrap_or(0)),
+                json!(parts[1].parse::<i64>().unwrap_or(0)),
+            )
+        };
+        let path = if parts[2].is_empty() {
+            // With `-M -C`, git emits `added\tdeleted\t\0old_path\0new_path\0`.
+            if i + 1 < tokens.len() {
+                let new_path = tokens[i + 1].clone();
+                i += 2;
+                new_path
+            } else {
+                break;
+            }
+        } else {
+            parts[2].to_string()
+        };
+        counts.insert(path, stats);
+    }
+    counts
+}
+
+fn parse_name_status_z(
+    data: &[u8],
+    counts: &BTreeMap<String, (Value, Value)>,
+) -> Vec<Value> {
+    let tokens = zstrings(data);
+    let mut changes = vec![];
+    let mut i = 0;
+    while i < tokens.len() {
+        let status_raw = &tokens[i];
+        i += 1;
+        let code = status_raw.chars().next().unwrap_or('M');
+        if matches!(code, 'R' | 'C') {
+            if i + 1 >= tokens.len() {
+                break;
+            }
+            let old_path = tokens[i].clone();
+            let new_path = tokens[i + 1].clone();
+            i += 2;
+            let (added, deleted) = counts
+                .get(&new_path)
+                .cloned()
+                .unwrap_or((Value::Null, Value::Null));
+            let mut entry = json!({
+                "path": new_path,
+                "from": old_path,
+                "status": code.to_string(),
+                "added": added,
+                "deleted": deleted,
+            });
+            if let Ok(sim) = status_raw[1..].parse::<u32>() {
+                entry["similarity"] = json!(sim);
+            }
+            changes.push(entry);
+        } else {
+            if i >= tokens.len() {
+                break;
+            }
+            let path = tokens[i].clone();
+            i += 1;
+            let (added, deleted) = counts
+                .get(&path)
+                .cloned()
+                .unwrap_or((Value::Null, Value::Null));
+            changes.push(json!({
+                "path": path,
+                "status": code.to_string(),
+                "added": added,
+                "deleted": deleted,
+            }));
         }
     }
-    let names = zstrings(&git(
-        top,
-        &["diff", "--name-status", "-z", "--no-renames", a, b],
-    )?);
-    let mut changes = vec![];
-    for pair in names.as_chunks::<2>().0 {
-        let (added, deleted) = counts
-            .get(&pair[1])
-            .cloned()
-            .unwrap_or((Value::Null, Value::Null));
-        changes.push(json!({"path":pair[1],"status":pair[0].chars().next().unwrap_or('M').to_string(),"added":added,"deleted":deleted}));
-    }
+    changes
+}
+
+fn tree_changes_inner(
+    top: &Path,
+    before: &Value,
+    after: &Value,
+    worktree: bool,
+    detect_renames: bool,
+) -> Res<Vec<Value>> {
+    let a = s(before, "tree");
+    let b = s(after, "tree");
+    let num = if detect_renames {
+        git(top, &["diff", "--numstat", "-z", "-M", "-C", "-l0", a, b])?
+    } else {
+        git(top, &["diff", "--numstat", "-z", "--no-renames", a, b])?
+    };
+    let counts = parse_numstat_z(&num);
+    let name_bytes = if detect_renames {
+        git(top, &["diff", "--name-status", "-z", "-M", "-C", "-l0", a, b])?
+    } else {
+        git(top, &["diff", "--name-status", "-z", "--no-renames", a, b])?
+    };
+    let mut changes = parse_name_status_z(&name_bytes, &counts);
     let listed: BTreeSet<_> = changes.iter().map(|x| s(x, "path").to_string()).collect();
     for (kind, flag) in [("large", "large"), ("submodules", "submodule")] {
         let old = before.get(kind).and_then(Value::as_object);
@@ -376,6 +453,40 @@ pub fn tree_changes(top: &Path, before: &Value, after: &Value, worktree: bool) -
     }
     changes.sort_by(|a, b| s(a, "path").cmp(s(b, "path")));
     Ok(changes)
+}
+
+pub fn tree_changes(top: &Path, before: &Value, after: &Value, worktree: bool) -> Res<Vec<Value>> {
+    tree_changes_inner(top, before, after, worktree, false)
+}
+
+/// Tree change summary with `-M -C` rename/copy detection enabled (for display stats in status/card).
+/// Do NOT use for apply/conflict/protect path checks, which require `--no-renames` (`tree_changes`).
+pub fn tree_changes_with_renames(
+    top: &Path,
+    before: &Value,
+    after: &Value,
+    worktree: bool,
+) -> Res<Vec<Value>> {
+    tree_changes_inner(top, before, after, worktree, true)
+}
+
+pub fn summarize_change_totals(changes: &[Value], after_tree: Option<&str>) -> Value {
+    let renamed = changes
+        .iter()
+        .filter(|x| matches!(s(x, "status"), "R" | "C"))
+        .count();
+    let mut totals = json!({
+        "files": changes.len(),
+        "added": changes.iter().map(|x| n(x, "added")).sum::<i64>(),
+        "deleted": changes.iter().map(|x| n(x, "deleted")).sum::<i64>(),
+    });
+    if renamed > 0 {
+        totals["renamed"] = json!(renamed);
+    }
+    if let Some(after) = after_tree {
+        totals["after"] = json!(after);
+    }
+    totals
 }
 pub struct NetBase {
     pub commit: String,
@@ -595,7 +706,14 @@ pub fn record(meta: &mut Value, run: &Path) -> Option<(Vec<Value>, Value)> {
     )
     .ok()?;
     write(run.join("changes.patch"), patch).ok()?;
-    let totals = json!({"files":changes.len(),"added":changes.iter().map(|x|n(x,"added")).sum::<i64>(),"deleted":changes.iter().map(|x|n(x,"deleted")).sum::<i64>(),"after":s(&after,"tree")});
+    let stat_changes = tree_changes_with_renames(
+        &top,
+        &effective_base,
+        &after,
+        meta["worktree"].is_object(),
+    )
+    .unwrap_or_else(|_| changes.clone());
+    let totals = summarize_change_totals(&stat_changes, Some(s(&after, "tree")));
     Some((changes, totals))
 }
 
@@ -866,4 +984,109 @@ pub fn uncommitted(meta: &Value) -> Res<Vec<String>> {
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn parse_numstat_and_name_status_z_handles_renames_copies_and_binary() {
+        let num = b"1\t2\t\0old/a.rs\0new/a.rs\00\t0\t\0old/b.rs\0new/b.rs\0-\t-\t\0old/img.png\0new/img.png\03\t1\tsrc/main.rs\0";
+        let counts = parse_numstat_z(num);
+        assert_eq!(counts.get("new/a.rs"), Some(&(json!(1), json!(2))));
+        assert_eq!(counts.get("new/b.rs"), Some(&(json!(0), json!(0))));
+        assert_eq!(counts.get("new/img.png"), Some(&(Value::Null, Value::Null)));
+        assert_eq!(counts.get("src/main.rs"), Some(&(json!(3), json!(1))));
+
+        let ns = b"R095\0old/a.rs\0new/a.rs\0C100\0old/b.rs\0new/b.rs\0R100\0old/img.png\0new/img.png\0M\0src/main.rs\0";
+        let parsed = parse_name_status_z(ns, &counts);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0]["status"], "R");
+        assert_eq!(parsed[0]["path"], "new/a.rs");
+        assert_eq!(parsed[0]["from"], "old/a.rs");
+        assert_eq!(parsed[0]["similarity"], 95);
+        assert_eq!(parsed[0]["added"], 1);
+        assert_eq!(parsed[0]["deleted"], 2);
+        assert_eq!(parsed[1]["status"], "C");
+        assert_eq!(parsed[1]["path"], "new/b.rs");
+        assert_eq!(parsed[1]["added"], 0);
+        assert_eq!(parsed[2]["status"], "R");
+        assert!(parsed[2]["added"].is_null());
+        assert_eq!(parsed[3]["status"], "M");
+        assert_eq!(parsed[3]["added"], 3);
+    }
+
+    #[test]
+    fn tree_changes_with_renames_counts_directory_move_by_content_diff_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-changes-rename-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("agent-v0.4.1.harness")).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        let big_body: String = (0..50).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.join("agent-v0.4.1.harness/a.txt"), &big_body).unwrap();
+        fs::write(dir.join("agent-v0.4.1.harness/b.txt"), &big_body).unwrap();
+        run_git(&["add", "."]);
+        run_git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        let before_tree = git_text(&dir, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        fs::rename(
+            dir.join("agent-v0.4.1.harness"),
+            dir.join("agent-v0.4.2.harness"),
+        )
+        .unwrap();
+        let mut edited = big_body.clone();
+        edited.push_str("extra line\n");
+        fs::write(dir.join("agent-v0.4.2.harness/b.txt"), edited).unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "rename dir",
+        ]);
+        let after_tree = git_text(&dir, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        let before = json!({"tree": before_tree, "large": {}, "submodules": {}});
+        let after = json!({"tree": after_tree, "large": {}, "submodules": {}});
+
+        // Default `tree_changes` keeps `--no-renames` for apply/protect safety.
+        let raw = tree_changes(&dir, &before, &after, false).unwrap();
+        assert_eq!(raw.len(), 4);
+
+        // `tree_changes_with_renames` counts 2 renamed files with only +1/-0 content diff.
+        let with_ren = tree_changes_with_renames(&dir, &before, &after, false).unwrap();
+        assert_eq!(with_ren.len(), 2, "{with_ren:?}");
+        let totals = summarize_change_totals(&with_ren, Some(&after_tree));
+        assert_eq!(totals["files"], 2);
+        assert_eq!(totals["added"], 1);
+        assert_eq!(totals["deleted"], 0);
+        assert_eq!(totals["renamed"], 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

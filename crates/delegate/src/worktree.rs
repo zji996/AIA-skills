@@ -1,4 +1,7 @@
-use crate::changes::{chain_changes, gitlink, snapshot, tree_changes};
+use crate::changes::{
+    chain_changes, gitlink, snapshot, summarize_change_totals, tree_changes,
+    tree_changes_with_renames,
+};
 use crate::common::*;
 use crate::lane;
 use serde_json::{json, Value};
@@ -819,10 +822,8 @@ pub fn pending_changes(run: &Path, meta: &Value) -> Option<Value> {
     let top = Path::new(s(&rec, "top"));
     let base = effective_chain_base(run, meta, top);
     let after = json!({"tree":rec["after"],"large":rec["afterLarge"]});
-    let changes = tree_changes(top, &base, &after, true).ok()?;
-    Some(
-        json!({"files":changes.len(),"added":changes.iter().map(|c| n(c,"added")).sum::<i64>(),"deleted":changes.iter().map(|c| n(c,"deleted")).sum::<i64>()}),
-    )
+    let changes = tree_changes_with_renames(top, &base, &after, true).ok()?;
+    Some(summarize_change_totals(&changes, None))
 }
 /// Net changed paths of this worktree chain relative to its effective chain baseline
 /// (`chainBase` / `.sync-base` / `netBase`), excluding unrelated source-branch advances.

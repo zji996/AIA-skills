@@ -495,19 +495,21 @@ pub fn human_line_with_repo(
             || !totals.is_object()
             || n(&totals, "files") == n(&display_totals, "files"));
     if count > 0 {
+        let renamed = n(&display_totals, "renamed");
+        let suffix = match (renamed > 0, show_dirs) {
+            (true, true) => format!("（含重命名 {renamed}；{dirs}）"),
+            (true, false) => format!("（含重命名 {renamed}）"),
+            (false, true) => format!("（{dirs}）"),
+            (false, false) => String::new(),
+        };
         parts.push(format!(
-            "改 {count} 个文件{}{}",
+            "改 {count} 个文件{}{suffix}",
             if display_totals.is_object() {
                 format!(
                     " +{}/-{}",
                     n(&display_totals, "added"),
                     n(&display_totals, "deleted")
                 )
-            } else {
-                String::new()
-            },
-            if show_dirs {
-                format!("（{dirs}）")
             } else {
                 String::new()
             }

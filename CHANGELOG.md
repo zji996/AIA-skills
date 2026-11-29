@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：审查卡与 `status`/`events` 改动统计开启 `git diff -M -C -l0` 重命名/复制检测（整目录搬家按 rename 仅计内容差异行数并在有重命名时标 `含重命名 N`，合入/冲突/保护路径仍保留 `--no-renames`）；审查卡按代码 / 测试 / 快照与 fixtures（`*.golden.*`、`FIXTURES/`、`__snapshots__`）/ 生成物（`src/generated/`、lockfile 及 `generated.paths`）/ 文档拆开统计，首行仅报「代码 +a/-b（测试 +c/-d）」，其余折叠入「4. 其余改动」，支持仓库 `.delegate.json` 配置 `diffCategories`（含 `extra` 自定义标签如生成翻译）补充；风险规则（模型可见文字、大段删除、测试减弱等）跳过纯重命名/复制及仅版本号搬家的文件，只报实质内容变动行。
+
 - `delegate`：新增 `delegate work claim <run|Wxx> --note "<在做什么>" [--until <时长>]` 与 `work unclaim` 标记「主控处理中：`<note>`（已 N 分钟）」（默认 2h 到期仅重浮提醒；`status`/`work`/TUI/Stop hook 统一展示且不计入待合入/未通过/需处理计数、不触发 Stop 催促，`apply`/`reply`/`stop`/`clean`/`work close|drop|defer` 自动清除）；已暂缓（`defer`）的 run 在 `status` 状态行与头部显示「暂缓至 HH:MM：`<原因>`」、不计入待合入且 Stop hook（含提问项）不再催促；两步派发写手采用地图的探路 run 改标「地图已采用」并自动关闭，探路名改为基于完整写手名生成不再被首句截断；`reply`（含 `--now`）开出续作后上一轮提问与关联物化工作项自动转 `done`（证据记续作 run id）；`delegate work` 表输出完整可粘贴 `R:<引用>` 与可执行 `next` 命令，`work close/defer/claim/unclaim/show` 统一接受 run id 与唯一前缀；收紧提问判定避免只读侦察报告末尾无问号的陈述性清单/未核实项被误判为「提问」，并同步消除已回复异常终态与已清理物化项的假「卡主控」。
 
 - `delegate`：新增 `delegate reply <run> --now` 紧急打断运行中任务并在同会话、同工作树续下一轮（按原顺序合并未投递追加与本条，保留工作树改动；可与 `--wait` 组合、与 `--when-done` 互斥；`status`/`card`/TUI 标明 `--now` 打断），`stop` 丢弃未投递追加时输出条数与 `appends.json` 路径；`show`/`status <run>`/`card` 显示实际工作树路径（含 pool 槽位或已清理归档位置）与本机试跑命令；未知长参数按同义词（`--brief-file`/`--brief`/`--file`→`--prompt-file`）、前缀与编辑距离给出 1–2 个最接近提示。
