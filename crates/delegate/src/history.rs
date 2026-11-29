@@ -36,6 +36,7 @@ pub struct HistoryEntry {
     pub policy_refused: bool,
     pub parent: String,
     pub children: Vec<String>,
+    pub replied_at: String,
     pub prompt_first_line: String,
     pub prompt_excerpt: String,
     pub conclusion: String,
@@ -116,6 +117,9 @@ impl HistoryEntry {
         }
         if !self.children.is_empty() {
             obj.insert("children".into(), json!(self.children));
+        }
+        if !self.replied_at.is_empty() {
+            obj.insert("repliedAt".into(), json!(self.replied_at));
         }
         if !self.prompt_first_line.is_empty() {
             obj.insert("promptFirstLine".into(), json!(self.prompt_first_line));
@@ -959,6 +963,13 @@ fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
                 if !s(&v, "appliedBy").is_empty() {
                     entry.applied_by = s(&v, "appliedBy").to_string();
                 }
+                if !s(&v, "repliedAt").is_empty() {
+                    entry.replied_at = s(&v, "repliedAt").to_string();
+                }
+                let rb = s(&v, "repliedBy").trim();
+                if !rb.is_empty() && !entry.children.iter().any(|c| c == rb) {
+                    entry.children.push(rb.to_string());
+                }
                 if v["tokens"].is_object() {
                     entry.tokens = v["tokens"].clone();
                 }
@@ -993,6 +1004,13 @@ fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
                 if !s(&v, "appliedBy").is_empty() {
                     entry.applied_by = s(&v, "appliedBy").to_string();
                 }
+                if !s(&v, "repliedAt").is_empty() {
+                    entry.replied_at = s(&v, "repliedAt").to_string();
+                }
+                let rb = s(&v, "repliedBy").trim();
+                if !rb.is_empty() && !entry.children.iter().any(|c| c == rb) {
+                    entry.children.push(rb.to_string());
+                }
                 if !s(&v, "archive").is_empty() {
                     entry.archive = s(&v, "archive").to_string();
                 }
@@ -1008,6 +1026,9 @@ fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
             "reply" => {
                 let entry = map.entry(run_id.clone()).or_default();
                 entry.run = run_id;
+                if !s(&v, "at").is_empty() {
+                    entry.replied_at = s(&v, "at").to_string();
+                }
                 let child = s(&v, "child").to_string();
                 if !child.is_empty() && !entry.children.contains(&child) {
                     entry.children.push(child);
@@ -1398,6 +1419,23 @@ pub fn state_label_full(
     }
 }
 
+pub fn state_label_with_reply(
+    state: &str,
+    question: bool,
+    policy_refused: bool,
+    applied: bool,
+    replied_by: Option<&str>,
+    is_replied: bool,
+) -> String {
+    if is_replied {
+        return match replied_by.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(child) => format!("已续作 → {child}"),
+            None => "已续作".to_string(),
+        };
+    }
+    state_label_full(state, question, policy_refused, applied)
+}
+
 pub fn relative_age(ts: i64) -> String {
     let diff = (epoch() as i64 - ts).max(0);
     if diff < 60 {
@@ -1535,16 +1573,19 @@ fn compact_changes_label(entry: &HistoryEntry) -> String {
 }
 
 fn matches_state_filter(entry: &HistoryEntry, filter: &str) -> bool {
-    let label = state_label_full(
+    let is_replied = !entry.replied_at.is_empty() || !entry.children.is_empty();
+    let label = state_label_with_reply(
         &entry.state,
         entry.question,
         entry.policy_refused,
-        !entry.applied_at.is_empty(),
+        !entry.applied_at.is_empty() && !is_replied,
+        entry.children.last().map(String::as_str),
+        is_replied,
     );
     filter.split(',').map(str::trim).filter(|s| !s.is_empty()).any(|want| {
         let want_lower = want.to_lowercase();
         match want_lower.as_str() {
-            "applied" | "已合入" => !entry.applied_at.is_empty(),
+            "applied" | "已合入" => !entry.applied_at.is_empty() && !is_replied,
             "question" | "提问" => entry.question,
             _ => {
                 entry.state.eq_ignore_ascii_case(want)
@@ -1662,11 +1703,14 @@ pub fn history_command(args: &[String]) -> Res<i32> {
             "未知时间".into()
         };
         let clean_name = entry.name.replace(['\n', '\r'], " ");
-        let st_label = state_label_full(
+        let is_replied = !entry.replied_at.is_empty() || !entry.children.is_empty();
+        let st_label = state_label_with_reply(
             &entry.state,
             entry.question,
             entry.policy_refused,
-            !entry.applied_at.is_empty(),
+            !entry.applied_at.is_empty() && !is_replied,
+            entry.children.last().map(String::as_str),
+            is_replied,
         );
         let model_label =
             compact_model_label(&entry.agent, &entry.model, &entry.model_name, &entry.tier);
@@ -2128,7 +2172,64 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         )
     };
 
-    let commits = if !applied_at.is_empty() {
+    let (meta_replied_at, meta_replied_by, superseded_by) = if let Some(ref dir) = disk_dir {
+        let meta = json(dir.join("meta.json"));
+        let applied = json(dir.join(".applied"));
+        (
+            s(&meta, "repliedAt").trim().to_string(),
+            s(&meta, "repliedBy").trim().to_string(),
+            s(&applied, "supersededBy").trim().to_string(),
+        )
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+    let live_direct_child = {
+        let mut kids: Vec<(u64, String)> = Vec::new();
+        let mut scan = |d: &Path| {
+            if !d.join("meta.json").is_file() {
+                return;
+            }
+            let m = json(d.join("meta.json"));
+            if s(&m, "parent") == run_id {
+                let cid = crate::events::run_id_for(d, &m);
+                if !cid.is_empty() && !kids.iter().any(|(_, id)| id == &cid) {
+                    kids.push((m["startedNs"].as_u64().unwrap_or(0), cid));
+                }
+            }
+        };
+        for r in runs::all_runs() {
+            scan(&r);
+        }
+        if let Some(ref dir) = live_dir {
+            if let Some(p) = dir.parent() {
+                if let Ok(rd) = fs::read_dir(p) {
+                    for ent in rd.flatten() {
+                        scan(&ent.path());
+                    }
+                }
+            }
+        }
+        kids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        kids.pop().map(|(_, id)| id).unwrap_or_default()
+    };
+    let replied_at = if !meta_replied_at.is_empty() {
+        meta_replied_at
+    } else {
+        hist.as_ref().map(|h| h.replied_at.clone()).unwrap_or_default()
+    };
+    let replied_by = if !meta_replied_by.is_empty() {
+        meta_replied_by
+    } else if !live_direct_child.is_empty() {
+        live_direct_child
+    } else if let Some(c) = hist.as_ref().and_then(|h| h.children.last()) {
+        c.clone()
+    } else {
+        superseded_by.clone()
+    };
+    let is_replied = !replied_at.is_empty() || !replied_by.is_empty() || !superseded_by.is_empty();
+    let show_applied = !applied_at.is_empty() && !is_replied;
+
+    let commits = if show_applied {
         subsequent_commits(&source_root, &applied_at, &applied_head, &files)
     } else {
         Vec::new()
@@ -2184,9 +2285,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             "files": files,
             "changes": {"files": changes_files, "added": added, "deleted": deleted},
             "acceptLine": accept_line,
-            "appliedAt": if applied_at.is_empty() { Value::Null } else { json!(applied_at) },
-            "appliedHead": if applied_head.is_empty() { Value::Null } else { json!(applied_head) },
-            "appliedBy": if applied_by.is_empty() { Value::Null } else { json!(applied_by) },
+            "appliedAt": if !show_applied { Value::Null } else { json!(applied_at) },
+            "appliedHead": if !show_applied || applied_head.is_empty() { Value::Null } else { json!(applied_head) },
+            "appliedBy": if !show_applied || applied_by.is_empty() { Value::Null } else { json!(applied_by) },
             "subsequentCommits": commits,
             "chain": chain,
             "dir": live_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -2194,6 +2295,15 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             "originalExpired": original_expired,
             "next": Value::Object(next),
         });
+        if !replied_at.is_empty() {
+            out["repliedAt"] = json!(replied_at);
+        }
+        if !replied_by.is_empty() {
+            out["repliedBy"] = json!(replied_by);
+        }
+        if !superseded_by.is_empty() {
+            out["supersededBy"] = json!(superseded_by);
+        }
         if let Some(ref wt) = wt_info {
             out["worktree"] = json!(wt.path);
             out["worktreeCleaned"] = json!(wt.cleaned);
@@ -2217,7 +2327,14 @@ pub fn show_command(args: &[String]) -> Res<i32> {
     let st_label = if state == "stopped" && interrupted_by_now {
         "已停止（被 --now 打断）".to_string()
     } else {
-        state_label_full(&state, question, policy_refused, !applied_at.is_empty())
+        state_label_with_reply(
+            &state,
+            question,
+            policy_refused,
+            show_applied,
+            (!replied_by.is_empty()).then_some(replied_by.as_str()),
+            is_replied,
+        )
     };
     let model_label = compact_model_label(&agent, &model, &model_name, &tier);
     let mut header = vec![
@@ -2308,7 +2425,21 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         println!("验收：{accept_line}");
     }
 
-    if !applied_at.is_empty() {
+    if is_replied {
+        let at_suffix = if !replied_at.is_empty() {
+            let at_str = iso_epoch(&replied_at)
+                .map(|t| format_epoch(t, true, "%Y-%m-%d %H:%M:%S"))
+                .unwrap_or_else(|| replied_at.clone());
+            format!("（{at_str}）")
+        } else {
+            String::new()
+        };
+        if !replied_by.is_empty() {
+            println!("续作：已续作 → {replied_by}{at_suffix}");
+        } else {
+            println!("续作：已续作{at_suffix}");
+        }
+    } else if show_applied {
         let at_str = iso_epoch(&applied_at)
             .map(|t| format_epoch(t, true, "%Y-%m-%d %H:%M:%S"))
             .unwrap_or_else(|| applied_at.clone());
@@ -3129,5 +3260,27 @@ mod tests {
         assert_eq!(all_ev.events, full_ev);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn state_label_with_reply_never_shows_applied_for_replied_round() {
+        assert_eq!(
+            state_label_with_reply("delivered", false, false, false, Some("20261129-150640-f262"), true),
+            "已续作 → 20261129-150640-f262"
+        );
+        // Even if caller passes applied=true on a replied round, `is_replied` takes precedence.
+        assert_eq!(
+            state_label_with_reply("delivered", false, false, true, Some("20261129-150640-f262"), true),
+            "已续作 → 20261129-150640-f262"
+        );
+        assert_eq!(
+            state_label_with_reply("delivered", false, false, true, None, true),
+            "已续作"
+        );
+        // Non-replied round still shows 已交付/已合入 when applied.
+        assert_eq!(
+            state_label_with_reply("delivered", false, false, true, None, false),
+            "已交付/已合入"
+        );
     }
 }

@@ -700,6 +700,10 @@ pub fn human_line_with_repo(
         .is_some_and(|a| !a.is_empty())
     {
         parts.push("已合入·有冲突待解决".into());
+    } else if !s(status, "repliedBy").trim().is_empty() {
+        parts.push(format!("已续作 → {}", s(status, "repliedBy").trim()));
+    } else if !s(status, "repliedAt").trim().is_empty() {
+        parts.push("已续作".into());
     } else if b(status, "applied") {
         parts.push(
             if s(status, "appliedBy") == "detected" {
@@ -1734,5 +1738,53 @@ mod tests {
         assert!(detail.contains("各轮原文（共 3 轮"), "{detail}");
         assert!(detail.contains("round-2-result.md（共 25 行 / 750 字）"), "{detail}");
         assert!(detail.contains("第 3 轮（20261126-100003-m4 · reply，进行中）"), "{detail}");
+    }
+
+    #[test]
+    fn replied_run_with_propagated_applied_renders_replied_not_applied() {
+        let dummy = Path::new("/tmp/nonexistent-replied-status");
+        let st_replied_by = json!({
+            "run": "20261129-130903-a600",
+            "name": "host-wrapper-english",
+            "state": "delivered",
+            "elapsedSeconds": 15,
+            "agent": "pi",
+            "tier": "write",
+            "applied": true,
+            "appliedBy": "delegate",
+            "repliedAt": "2026-11-29T15:06:40Z",
+            "repliedBy": "20261129-150640-f262",
+        });
+        let line = super::human_line_with_repo(dummy, &st_replied_by, false, None);
+        assert!(line.contains("已续作 → 20261129-150640-f262"), "{line}");
+        assert!(!line.contains("已合入"), "replied run must not render 已合入: {line}");
+
+        let st_replied_at_only = json!({
+            "run": "20261129-130903-a600",
+            "name": "host-wrapper-english",
+            "state": "delivered",
+            "elapsedSeconds": 15,
+            "agent": "pi",
+            "tier": "write",
+            "applied": true,
+            "repliedAt": "2026-11-29T15:06:40Z",
+        });
+        let line_at = super::human_line_with_repo(dummy, &st_replied_at_only, false, None);
+        assert!(line_at.contains("已续作"), "{line_at}");
+        assert!(!line_at.contains("已合入"), "replied run must not render 已合入: {line_at}");
+
+        // Non-replied applied run still renders 已合入.
+        let st_tail = json!({
+            "run": "20261129-150640-f262",
+            "name": "host-wrapper-english",
+            "state": "delivered",
+            "elapsedSeconds": 15,
+            "agent": "pi",
+            "tier": "write",
+            "applied": true,
+            "appliedBy": "delegate",
+        });
+        let line_tail = super::human_line_with_repo(dummy, &st_tail, false, None);
+        assert!(line_tail.contains("已合入"), "{line_tail}");
     }
 }

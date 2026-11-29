@@ -410,7 +410,7 @@ class DelegateReworkFixesTests(unittest.TestCase):
         r2_hist = [e for e in hist_json if e["run"] == r2["run"]][0]
         self.assertEqual(r2_hist["tokensDelta"], {"input": 60, "output": 25, "cacheRead": 3500})
         hist_human = self.cli("history", human=True, cwd=repo).stdout
-        r2_line = [l for l in hist_human.splitlines() if r2["run"] in l][0]
+        r2_line = [l for l in hist_human.splitlines() if f"delegate show {r2['run']}" in l][0]
         self.assertIn("in 60 / out 25 / cache 3500", r2_line)
         self.assertNotIn("cache 8500", r2_line)
 

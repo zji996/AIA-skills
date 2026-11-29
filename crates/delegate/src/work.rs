@@ -1932,7 +1932,142 @@ fn history_files_for_state(state: &Path, extra_repo: Option<&str>) -> Vec<PathBu
         add(runs_dir.join("history.jsonl"));
         add(repo.join(".local/run/delegate/history.jsonl"));
     }
+    let state_hist_dir = state.join("history");
+    if let Ok(rd) = fs::read_dir(&state_hist_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                add(p.join("history.jsonl"));
+            }
+        }
+    }
     dirs
+}
+
+#[derive(Clone, Debug, Default)]
+struct FoldedHistoryRun {
+    run: String,
+    name: String,
+    state: String,
+    question: bool,
+    applied_at: String,
+    applied_head: String,
+    replied_at: String,
+    children: Vec<String>,
+    last_line: usize,
+}
+
+fn folded_history_for_run(
+    run_ref: &str,
+    state: &Path,
+    repo_hint: Option<&str>,
+) -> Option<FoldedHistoryRun> {
+    let needle = run_ref.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    for hist_path in history_files_for_state(state, repo_hint) {
+        let Ok(f) = OpenOptions::new().read(true).open(&hist_path) else {
+            continue;
+        };
+        let mut by_run: HashMap<String, FoldedHistoryRun> = HashMap::new();
+        let mut parent_links: Vec<(String, String, usize)> = Vec::new();
+        for (line_idx, line) in BufReader::new(f).lines().map_while(Result::ok).enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let rid = s(&v, "run").trim();
+            if rid.is_empty() {
+                continue;
+            }
+            let parent = s(&v, "parent").trim();
+            if !parent.is_empty() {
+                parent_links.push((parent.to_string(), rid.to_string(), line_idx));
+            }
+            let entry = by_run.entry(rid.to_string()).or_insert_with(|| FoldedHistoryRun {
+                run: rid.to_string(),
+                ..Default::default()
+            });
+            entry.last_line = line_idx;
+            match s(&v, "event") {
+                "" | "finish" => {
+                    if !s(&v, "name").is_empty() {
+                        entry.name = s(&v, "name").to_string();
+                    }
+                    if !s(&v, "state").is_empty() {
+                        entry.state = s(&v, "state").to_string();
+                    }
+                    if v.get("question").is_some() {
+                        entry.question = b(&v, "question");
+                    }
+                    if !s(&v, "appliedAt").is_empty() {
+                        entry.applied_at = s(&v, "appliedAt").to_string();
+                    }
+                    if !s(&v, "appliedHead").is_empty() {
+                        entry.applied_head = s(&v, "appliedHead").to_string();
+                    }
+                    if !s(&v, "repliedAt").is_empty() {
+                        entry.replied_at = s(&v, "repliedAt").to_string();
+                    }
+                    let rb = s(&v, "repliedBy").trim();
+                    if !rb.is_empty() && !entry.children.iter().any(|c| c == rb) {
+                        entry.children.push(rb.to_string());
+                    }
+                }
+                "apply" => {
+                    if !s(&v, "appliedAt").is_empty() {
+                        entry.applied_at = s(&v, "appliedAt").to_string();
+                    }
+                    if !s(&v, "appliedHead").is_empty() {
+                        entry.applied_head = s(&v, "appliedHead").to_string();
+                    }
+                }
+                "reply" => {
+                    if !s(&v, "at").is_empty() {
+                        entry.replied_at = s(&v, "at").to_string();
+                    }
+                    let child = s(&v, "child").trim();
+                    if !child.is_empty() && !entry.children.iter().any(|c| c == child) {
+                        entry.children.push(child.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Synthesize parent -> children strictly by exact `parent` run ID so unrelated runs never mix.
+        for (parent, child, line_idx) in parent_links {
+            let p = by_run.entry(parent.clone()).or_insert_with(|| FoldedHistoryRun {
+                run: parent,
+                last_line: line_idx,
+                ..Default::default()
+            });
+            if !p.children.contains(&child) {
+                p.children.push(child);
+            }
+        }
+        if let Some(exact) = by_run.get(needle) {
+            return Some(exact.clone());
+        }
+        if let Some(by_name) = by_run
+            .values()
+            .filter(|e| e.name == needle)
+            .max_by(|a, b| a.last_line.cmp(&b.last_line).then_with(|| a.run.cmp(&b.run)))
+        {
+            return Some(by_name.clone());
+        }
+        if let Some(by_loose) = by_run
+            .values()
+            .filter(|e| run_id_matches(&e.run, needle))
+            .max_by(|a, b| a.last_line.cmp(&b.last_line).then_with(|| a.run.cmp(&b.run)))
+        {
+            return Some(by_loose.clone());
+        }
+    }
+    None
 }
 
 fn history_entry_for_run(run_ref: &str, state: &Path, repo_hint: Option<&str>) -> Option<Value> {
@@ -2018,11 +2153,46 @@ fn find_archived_record(run_ref: &str) -> Option<PathBuf> {
     (matches.len() == 1).then(|| matches.remove(0))
 }
 
+fn is_meta_replied(meta: &Value) -> bool {
+    !s(meta, "repliedAt").trim().is_empty() || !s(meta, "repliedBy").trim().is_empty()
+}
+
+fn is_applied_marker_superseded(dir: &Path) -> bool {
+    let marker = dir.join(".applied");
+    marker.exists() && !s(&json(&marker), "supersededBy").trim().is_empty()
+}
+
+/// If `w` is a work item auto-closed strictly because its run was replied to (`replied -> <child>`
+/// or `replied <parent>`), return the run ref that downstream `work_applied:<Wxx>` checks must follow.
+pub(crate) fn replied_auto_close_target(w: &WorkItem) -> Option<String> {
+    if w.state != "done" || w.closed_kind != "auto" || w.applied {
+        return None;
+    }
+    let ev = w.close_evidence.trim();
+    if let Some(child) = ev.strip_prefix("replied -> ").map(str::trim).filter(|c| !c.is_empty()) {
+        return Some(child.to_string());
+    }
+    if let Some(parent) = ev.strip_prefix("replied ").map(str::trim).filter(|p| !p.is_empty()) {
+        return Some(parent.to_string());
+    }
+    if ev.starts_with("replied") {
+        return w.latest_run_id().map(str::to_string);
+    }
+    None
+}
+
+pub(crate) fn is_replied_auto_closed(w: &WorkItem) -> bool {
+    replied_auto_close_target(w).is_some()
+}
+
 fn is_single_run_dir_applied(dir: &Path) -> bool {
+    let meta = json(dir.join("meta.json"));
+    if is_meta_replied(&meta) || is_applied_marker_superseded(dir) {
+        return false;
+    }
     if dir.join(".applied").exists() || dir.join(".applied-cleaned").exists() {
         return true;
     }
-    let meta = json(dir.join("meta.json"));
     if !s(&meta, "appliedAt").is_empty() {
         return true;
     }
@@ -2032,7 +2202,7 @@ fn is_single_run_dir_applied(dir: &Path) -> bool {
 
 /// Collect strict descendants of `dir` in its reply/rework chain, ordered chronologically
 /// (matching `runs::chain_rounds`). Strictly read-only, zero git subprocesses, zero locks.
-fn run_descendants_chronological(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn run_descendants_chronological(dir: &Path) -> Vec<PathBuf> {
     let chain = runs::chain_rounds(dir);
     if chain.len() <= 1 {
         return Vec::new();
@@ -2082,74 +2252,341 @@ fn run_descendants_chronological(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Pure deterministic read-only check: has `run_ref` (including the final round of its
-/// reply/rework chain) been applied? Never writes files or acquires locks.
-pub fn is_run_applied(run_ref: &str, state: &Path, repo_hint: Option<&str>) -> bool {
-    let empty_dirs = BTreeMap::new();
-    if let Some(dir) = find_run_dir(run_ref, &empty_dirs, state) {
-        let descendants = run_descendants_chronological(&dir);
-        if !descendants.is_empty() {
-            if descendants.iter().any(|d| runs::active(&runs::state(d))) {
-                return false;
+fn live_children_of_run_id(parent_id: &str, state: &Path) -> Vec<PathBuf> {
+    let needle = parent_id.trim();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut found: Vec<(u64, String, PathBuf)> = Vec::new();
+    let mut inspect = |p: PathBuf| {
+        if !p.join("meta.json").is_file() || is_archived_run_dir(&p) {
+            return;
+        }
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !seen_canon.insert(canon) {
+            return;
+        }
+        let meta = json(p.join("meta.json"));
+        let par = s(&meta, "parent").trim();
+        if !par.is_empty() && (par == needle || run_id_matches(par, needle)) {
+            let ns = meta["startedNs"].as_u64().unwrap_or(0);
+            let id = events::run_id_for(&p, &meta);
+            found.push((ns, id, p));
+        }
+    };
+    for r in runs::all_runs() {
+        inspect(r);
+    }
+    for (_, runs_dir) in registered_repo_runs(state) {
+        if let Ok(rd) = fs::read_dir(&runs_dir) {
+            for ent in rd.flatten() {
+                inspect(ent.path());
             }
-            return descendants
-                .last()
-                .is_some_and(|latest| is_single_run_dir_applied(latest));
-        }
-        if runs::active(&runs::state(&dir)) {
-            return false;
-        }
-        if is_single_run_dir_applied(&dir) {
-            return true;
         }
     }
-    if let Some(h) = history_entry_for_run(run_ref, state, repo_hint) {
-        if !s(&h, "appliedAt").is_empty() {
-            return true;
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, _, p)| p).collect()
+}
+
+#[derive(Clone, Debug)]
+enum ChainTailResolution {
+    Live {
+        dir: PathBuf,
+        #[allow(dead_code)]
+        run_id: String,
+        any_descendant_active: bool,
+        walked_reply: bool,
+    },
+    NonLive {
+        run_id: String,
+        superseded_unknown_child: bool,
+        walked_reply: bool,
+    },
+}
+
+/// Follow `run_ref` forward along its reply/rework chain (live directories, `repliedBy`,
+/// archived `meta.json`, and `history.jsonl` reply/parent edges) to the latest round.
+/// Strictly read-only, zero git subprocesses, zero locks.
+fn resolve_reply_chain_tail(
+    run_ref: &str,
+    state: &Path,
+    repo_hint: Option<&str>,
+) -> ChainTailResolution {
+    let empty_dirs = BTreeMap::new();
+    let mut cur_ref = run_ref.trim().to_string();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut any_descendant_active = false;
+    let mut walked_reply = false;
+
+    for _ in 0..64 {
+        if cur_ref.is_empty() {
+            break;
         }
-    }
-    // Check archived record (handles runs cleaned after manual merge).
-    if let Some(arch) = find_archived_record(run_ref) {
-        if arch.join(".applied").exists() || arch.join(".applied-cleaned").exists() {
-            return true;
-        }
-        let meta = json(arch.join("meta.json"));
-        if !s(&meta, "appliedAt").is_empty() {
-            return true;
-        }
-        if crate::worktree::is_applied_in_repo_readonly(&arch, &meta) {
-            return true;
-        }
-    }
-    // Fallback: check events.jsonl for `applied` event matching run_ref
-    let ev_path = state.join("events.jsonl");
-    if let Ok(f) = OpenOptions::new().read(true).open(ev_path) {
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || !trimmed.contains("\"applied\"") {
+        let live_dir = find_live_run_dir(&cur_ref, &empty_dirs, state).or_else(|| {
+            runs::resolve_head(&cur_ref)
+                .ok()
+                .filter(|p| p.join("meta.json").is_file() && !is_archived_run_dir(p))
+        });
+
+        if let Some(dir) = live_dir {
+            let meta = json(dir.join("meta.json"));
+            let cur_id = events::run_id_for(&dir, &meta);
+            let canonical_id = if cur_id.is_empty() {
+                cur_ref.clone()
+            } else {
+                cur_id
+            };
+            visited.insert(cur_ref.clone());
+            visited.insert(canonical_id.clone());
+
+            let descendants = run_descendants_chronological(&dir);
+            if !descendants.is_empty() {
+                if descendants.iter().any(|d| runs::active(&runs::state(d))) {
+                    any_descendant_active = true;
+                }
+                if let Some(latest) = descendants.last() {
+                    let lm = json(latest.join("meta.json"));
+                    let next_id = events::run_id_for(latest, &lm);
+                    if !next_id.is_empty() && !visited.contains(&next_id) {
+                        walked_reply = true;
+                        cur_ref = next_id;
+                        continue;
+                    }
+                    return ChainTailResolution::Live {
+                        dir: latest.clone(),
+                        run_id: next_id,
+                        any_descendant_active,
+                        walked_reply: true,
+                    };
+                }
+            }
+
+            let replied_by = s(&meta, "repliedBy").trim().to_string();
+            if !replied_by.is_empty() && !visited.contains(&replied_by) {
+                walked_reply = true;
+                cur_ref = replied_by;
                 continue;
             }
-            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                if s(&v, "kind") == "applied" && run_id_matches(s(&v, "run"), run_ref) {
-                    return true;
+
+            let extra_live = live_children_of_run_id(&canonical_id, state);
+            if !extra_live.is_empty() {
+                if extra_live.iter().any(|d| runs::active(&runs::state(d))) {
+                    any_descendant_active = true;
+                }
+                if let Some(latest) = extra_live.last() {
+                    let lm = json(latest.join("meta.json"));
+                    let next_id = events::run_id_for(latest, &lm);
+                    if !next_id.is_empty() && !visited.contains(&next_id) {
+                        walked_reply = true;
+                        cur_ref = next_id;
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(h) = folded_history_for_run(&canonical_id, state, repo_hint) {
+                if let Some(next_child) = h.children.iter().rev().find(|c| !visited.contains(*c)) {
+                    walked_reply = true;
+                    cur_ref = next_child.clone();
+                    continue;
+                }
+            }
+
+            if is_meta_replied(&meta) || is_applied_marker_superseded(&dir) {
+                return ChainTailResolution::NonLive {
+                    run_id: canonical_id,
+                    superseded_unknown_child: true,
+                    walked_reply: true,
+                };
+            }
+
+            return ChainTailResolution::Live {
+                dir,
+                run_id: canonical_id,
+                any_descendant_active,
+                walked_reply,
+            };
+        }
+
+        // Not found as a live directory: check archived record, live children, and history.
+        let arch = find_archived_record(&cur_ref);
+        let arch_meta = arch.as_ref().map(|a| json(a.join("meta.json")));
+        let canonical_id = arch
+            .as_ref()
+            .and_then(|a| {
+                let id = events::run_id_for(a, arch_meta.as_ref()?);
+                (!id.is_empty()).then_some(id)
+            })
+            .unwrap_or_else(|| cur_ref.clone());
+        visited.insert(cur_ref.clone());
+        visited.insert(canonical_id.clone());
+
+        let live_kids = live_children_of_run_id(&canonical_id, state);
+        if !live_kids.is_empty() {
+            if live_kids.iter().any(|d| runs::active(&runs::state(d))) {
+                any_descendant_active = true;
+            }
+            if let Some(latest) = live_kids.last() {
+                let lm = json(latest.join("meta.json"));
+                let next_id = events::run_id_for(latest, &lm);
+                if !next_id.is_empty() && !visited.contains(&next_id) {
+                    walked_reply = true;
+                    cur_ref = next_id;
+                    continue;
                 }
             }
         }
+
+        if let Some(ref am) = arch_meta {
+            let rb = s(am, "repliedBy").trim();
+            if !rb.is_empty() && !visited.contains(rb) {
+                walked_reply = true;
+                cur_ref = rb.to_string();
+                continue;
+            }
+        }
+
+        let hist = folded_history_for_run(&canonical_id, state, repo_hint);
+        if let Some(ref h) = hist {
+            if let Some(next_child) = h.children.iter().rev().find(|c| !visited.contains(*c)) {
+                walked_reply = true;
+                cur_ref = next_child.clone();
+                continue;
+            }
+        }
+
+        let superseded_unknown_child = arch_meta.as_ref().is_some_and(is_meta_replied)
+            || arch.as_ref().is_some_and(|a| is_applied_marker_superseded(a))
+            || hist
+                .as_ref()
+                .is_some_and(|h| !h.replied_at.is_empty() || !h.children.is_empty());
+
+        return ChainTailResolution::NonLive {
+            run_id: canonical_id,
+            superseded_unknown_child,
+            walked_reply,
+        };
     }
-    false
+
+    ChainTailResolution::NonLive {
+        run_id: cur_ref,
+        superseded_unknown_child: true,
+        walked_reply,
+    }
 }
 
-/// Pure deterministic check: has `run_ref` delivered cleanly?
+/// Pure deterministic read-only check: has `run_ref` (specifically the latest round of its
+/// reply/rework chain) been applied? Never writes files or acquires locks.
+pub fn is_run_applied(run_ref: &str, state: &Path, repo_hint: Option<&str>) -> bool {
+    match resolve_reply_chain_tail(run_ref, state, repo_hint) {
+        ChainTailResolution::Live {
+            dir,
+            any_descendant_active,
+            ..
+        } => {
+            if any_descendant_active || runs::active(&runs::state(&dir)) {
+                return false;
+            }
+            is_single_run_dir_applied(&dir)
+        }
+        ChainTailResolution::NonLive {
+            superseded_unknown_child: true,
+            ..
+        } => false,
+        ChainTailResolution::NonLive {
+            run_id,
+            superseded_unknown_child: false,
+            ..
+        } => {
+            if let Some(arch) = find_archived_record(&run_id) {
+                let meta = json(arch.join("meta.json"));
+                if is_meta_replied(&meta) || is_applied_marker_superseded(&arch) {
+                    return false;
+                }
+                if arch.join(".applied").exists() || arch.join(".applied-cleaned").exists() {
+                    return true;
+                }
+                if !s(&meta, "appliedAt").is_empty() {
+                    return true;
+                }
+                if crate::worktree::is_applied_in_repo_readonly(&arch, &meta) {
+                    return true;
+                }
+            }
+            if let Some(h) = folded_history_for_run(&run_id, state, repo_hint) {
+                if !h.replied_at.is_empty() || !h.children.is_empty() {
+                    return false;
+                }
+                if !h.applied_at.is_empty() {
+                    return true;
+                }
+            }
+            // Fallback: check events.jsonl for `applied` event matching the chain tail `run_id`.
+            let ev_path = state.join("events.jsonl");
+            if let Ok(f) = OpenOptions::new().read(true).open(ev_path) {
+                for line in BufReader::new(f).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || !trimmed.contains("\"applied\"") {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                        if s(&v, "kind") == "applied"
+                            && s(&v, "supersededBy").is_empty()
+                            && s(&v["payload"], "supersededBy").is_empty()
+                            && run_id_matches(s(&v, "run"), &run_id)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Pure deterministic check: has `run_ref` (specifically the latest round of its
+/// reply/rework chain) delivered cleanly?
 pub fn is_run_delivered(run_ref: &str, state: &Path, repo_hint: Option<&str>) -> bool {
-    let empty_dirs = BTreeMap::new();
-    if let Some(dir) = find_run_dir(run_ref, &empty_dirs, state) {
-        return matches!(dag_queue::evaluate_run_dir(&dir), dag_queue::UpstreamVerdict::Satisfied);
+    match resolve_reply_chain_tail(run_ref, state, repo_hint) {
+        ChainTailResolution::Live {
+            dir,
+            any_descendant_active,
+            ..
+        } => {
+            if any_descendant_active {
+                return false;
+            }
+            matches!(
+                dag_queue::evaluate_run_dir(&dir),
+                dag_queue::UpstreamVerdict::Satisfied
+            )
+        }
+        ChainTailResolution::NonLive {
+            superseded_unknown_child: true,
+            ..
+        } => false,
+        ChainTailResolution::NonLive {
+            run_id,
+            superseded_unknown_child: false,
+            ..
+        } => {
+            if let Some(arch) = find_archived_record(&run_id) {
+                return matches!(
+                    dag_queue::evaluate_run_dir(&arch),
+                    dag_queue::UpstreamVerdict::Satisfied
+                );
+            }
+            if let Some(h) = folded_history_for_run(&run_id, state, repo_hint) {
+                if !h.replied_at.is_empty() || !h.children.is_empty() {
+                    return false;
+                }
+                return matches!(h.state.as_str(), "delivered" | "answered") && !h.question;
+            }
+            false
+        }
     }
-    if let Some(h) = history_entry_for_run(run_ref, state, repo_hint) {
-        let st = s(&h, "state");
-        return matches!(st, "delivered" | "answered") && !b(&h, "question");
-    }
-    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2477,6 +2914,29 @@ fn prefetch_reconcile_conditions(
                 let hint = (!repo.is_empty()).then_some(repo);
                 is_run_applied(run_ref, state, hint)
             });
+        } else if let Some(wid) = cond.strip_prefix("work_applied:") {
+            let norm = normalize_work_id(wid).unwrap_or_else(|| wid.to_string());
+            if let Some(target) = items.iter().find(|w| w.id == norm) {
+                let eff_repo = if !repo.is_empty() {
+                    repo
+                } else {
+                    target.repo.as_str()
+                };
+                let hint = (!eff_repo.is_empty()).then_some(eff_repo);
+                if let Some(target_run) = replied_auto_close_target(target) {
+                    let key = (repo.to_string(), target_run.clone());
+                    out.run_applied
+                        .entry(key)
+                        .or_insert_with(|| is_run_applied(&target_run, state, hint));
+                } else if target.applied {
+                    if let Some(latest_rid) = target.latest_run_id() {
+                        let key = (repo.to_string(), latest_rid.to_string());
+                        out.run_applied
+                            .entry(key)
+                            .or_insert_with(|| is_run_applied(latest_rid, state, hint));
+                    }
+                }
+            }
         } else if let Some(sha_raw) = cond.strip_prefix("commit_exists:") {
             let sha = sha_raw.trim();
             if !sha.is_empty() {
@@ -2589,16 +3049,13 @@ fn evaluate_condition_with_prefetch(
     prefetch: Option<&ReconcilePrefetch>,
 ) -> CondEval {
     if let Some(run_ref) = cond.strip_prefix("run_applied:") {
-        let ok = all_items
-            .iter()
-            .any(|w| w.applied && w.matches_run(run_ref))
-            || prefetch
-                .and_then(|p| {
-                    p.run_applied
-                        .get(&(item.repo.clone(), run_ref.to_string()))
-                        .copied()
-                })
-                .unwrap_or_else(|| is_run_applied(run_ref, state, Some(&item.repo)));
+        let ok = prefetch
+            .and_then(|p| {
+                p.run_applied
+                    .get(&(item.repo.clone(), run_ref.to_string()))
+                    .copied()
+            })
+            .unwrap_or_else(|| is_run_applied(run_ref, state, Some(&item.repo)));
         let disp = resolve_run_display_name(run_ref, state, Some(&item.repo));
         return CondEval {
             raw: cond.to_string(),
@@ -2628,11 +3085,76 @@ fn evaluate_condition_with_prefetch(
     if let Some(wid) = cond.strip_prefix("work_applied:") {
         let norm = normalize_work_id(wid).unwrap_or_else(|| wid.to_string());
         let target = all_items.iter().find(|w| w.id == norm);
+        let lookup_run_applied = |run_ref: &str, repo_hint: &str| -> bool {
+            prefetch
+                .and_then(|p| {
+                    p.run_applied
+                        .get(&(item.repo.clone(), run_ref.to_string()))
+                        .or_else(|| p.run_applied.get(&(repo_hint.to_string(), run_ref.to_string())))
+                        .copied()
+                })
+                .unwrap_or_else(|| {
+                    let hint = if !item.repo.is_empty() {
+                        Some(item.repo.as_str())
+                    } else if !repo_hint.is_empty() {
+                        Some(repo_hint)
+                    } else {
+                        None
+                    };
+                    is_run_applied(run_ref, state, hint)
+                })
+        };
         let (ok, detail) = match target {
             Some(w) if w.state == "done" && w.closed_kind == "dropped" => {
                 (false, format!("工作项 {norm} 已放弃（需人工确认）"))
             }
-            Some(w) if w.applied => (true, format!("工作项 {norm} 已合入")),
+            Some(w) if replied_auto_close_target(w).is_some() => {
+                let target_run = replied_auto_close_target(w).unwrap();
+                let applied_now = lookup_run_applied(&target_run, &w.repo);
+                if applied_now {
+                    (true, format!("工作项 {norm} 续作已合入"))
+                } else {
+                    let repo_hint = if !item.repo.is_empty() {
+                        Some(item.repo.as_str())
+                    } else if !w.repo.is_empty() {
+                        Some(w.repo.as_str())
+                    } else {
+                        None
+                    };
+                    let disp = resolve_run_display_name(&target_run, state, repo_hint);
+                    (false, format!("等 {norm} 续作 {disp} 合入"))
+                }
+            }
+            Some(w) if w.applied => {
+                let repo_hint = if !item.repo.is_empty() {
+                    Some(item.repo.as_str())
+                } else if !w.repo.is_empty() {
+                    Some(w.repo.as_str())
+                } else {
+                    None
+                };
+                let replied_followup = w.latest_run_id().filter(|latest_rid| {
+                    match resolve_reply_chain_tail(latest_rid, state, repo_hint) {
+                        ChainTailResolution::Live { walked_reply, .. } => walked_reply,
+                        ChainTailResolution::NonLive {
+                            walked_reply,
+                            superseded_unknown_child,
+                            ..
+                        } => walked_reply || superseded_unknown_child,
+                    }
+                });
+                if let Some(latest_rid) = replied_followup {
+                    let applied_now = lookup_run_applied(latest_rid, &w.repo);
+                    if applied_now {
+                        (true, format!("工作项 {norm} 续作已合入"))
+                    } else {
+                        let disp = resolve_run_display_name(latest_rid, state, repo_hint);
+                        (false, format!("等 {norm} 续作 {disp} 合入"))
+                    }
+                } else {
+                    (true, format!("工作项 {norm} 已合入"))
+                }
+            }
             Some(w) if w.state == "done" => (true, format!("工作项 {norm} 已关闭")),
             Some(w) => (false, format!("等 {norm} 合入（当前 {}）", w.state)),
             None => (false, format!("找不到工作项 {norm}")),
@@ -3264,7 +3786,6 @@ fn reconcile_all_locked_full(
                         live_state = Some("active".into());
                     }
                 } else {
-                    let is_applied = rdir.join(".applied").exists() || rdir.join(".applied-cleaned").exists();
                     let (sibling_child, sibling_scout_writer) =
                         find_sibling_reply_child_and_scout_writer(&live_rid, &rdir);
                     let adopted_writer = is_adopted_scout_run(
@@ -3283,6 +3804,9 @@ fn reconcile_all_locked_full(
                         }
                     };
                     let is_replied = !s(&meta, "repliedAt").trim().is_empty() || replied_by.is_some();
+                    let is_applied = !is_replied
+                        && !is_applied_marker_superseded(&rdir)
+                        && (rdir.join(".applied").exists() || rdir.join(".applied-cleaned").exists());
 
                     if let Some(writer_id) = adopted_writer {
                         if item.owner.is_none()
@@ -4399,7 +4923,7 @@ pub fn blocked_downstream_in(
                 if let Some(u) = normalize_work_id(raw) {
                     if by_id
                         .get(u.as_str())
-                        .is_some_and(|t| !t.applied && t.state != "done")
+                        .is_some_and(|t| !t.applied && (t.state != "done" || is_replied_auto_closed(t)))
                     {
                         adj.entry(u).or_default().push(w.id.clone());
                     }
@@ -4418,7 +4942,7 @@ pub fn blocked_downstream_in(
                 }
             } else if let Some(rref) = cond.strip_prefix("run_applied:") {
                 for u in items {
-                    if u.state == "done" || u.applied || u.id == w.id {
+                    if (u.state == "done" && !is_replied_auto_closed(u)) || u.applied || u.id == w.id {
                         continue;
                     }
                     let u_matches = u.runs.iter().any(|r| run_id_matches(r, rref))
@@ -4447,7 +4971,7 @@ pub fn blocked_downstream_in(
                     return owning_set.contains(&u)
                         && by_id
                             .get(u.as_str())
-                            .is_none_or(|t| !t.applied && t.state != "done");
+                            .is_none_or(|t| !t.applied && (t.state != "done" || is_replied_auto_closed(t)));
                 }
             }
             if let Some(raw) = cond.strip_prefix("work_closed:") {
@@ -5342,9 +5866,11 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
         };
         let mut items = load_raw(&state);
         let now_iso = iso();
-        let is_applied = run.join(".applied").exists()
-            || run.join(".applied-cleaned").exists()
-            || !s(meta, "appliedAt").is_empty();
+        let is_applied = !is_meta_replied(meta)
+            && !is_applied_marker_superseded(run)
+            && (run.join(".applied").exists()
+                || run.join(".applied-cleaned").exists()
+                || !s(meta, "appliedAt").is_empty());
         let mut snap: Option<WorkItem> = None;
         let mut changed = false;
         let mut target_pos: Option<usize> = None;
@@ -5435,7 +5961,27 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
     let repo = events::repo_for_meta(&child_meta);
     let chain_ids = run_chain_ids_from_dir(parent, &state);
 
-    let prefetch = prefetch_reconcile_for_state(&state, &[]);
+    let mut extra_owned: Vec<(String, String)> = Vec::new();
+    let existing_items = load_raw(&state);
+    let mut extra_repos: Vec<String> = vec![repo.clone()];
+    for it in &existing_items {
+        if !it.repo.is_empty() && !extra_repos.contains(&it.repo) {
+            extra_repos.push(it.repo.clone());
+        }
+    }
+    for er in &extra_repos {
+        if !child_id.is_empty() {
+            extra_owned.push((er.clone(), format!("run_applied:{child_id}")));
+        }
+        if !parent_id.is_empty() {
+            extra_owned.push((er.clone(), format!("run_applied:{parent_id}")));
+        }
+    }
+    let extra_refs: Vec<(&str, &str)> = extra_owned
+        .iter()
+        .map(|(r, c)| (r.as_str(), c.as_str()))
+        .collect();
+    let prefetch = prefetch_reconcile_conditions(&state, &existing_items, &extra_refs);
     let outcome = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return;
@@ -5487,6 +6033,7 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
             } else {
                 if !child_id.is_empty() {
                     w.add_run(&child_id, Some(child), (!repo.is_empty()).then_some(repo.as_str()));
+                    w.applied = false;
                     item_changed = true;
                 }
                 if w.state == "deferred" {
@@ -6996,7 +7543,9 @@ fn render_card_with_eta(
                 let st = runs::state(&rdir);
                 let meta = json(rdir.join("meta.json"));
                 let sum = json(rdir.join("summary.json"));
-                let applied_tag = if rdir.join(".applied").exists() || rdir.join(".applied-cleaned").exists() {
+                let applied_tag = if is_meta_replied(&meta) || is_applied_marker_superseded(&rdir) {
+                    " · 已续作"
+                } else if rdir.join(".applied").exists() || rdir.join(".applied-cleaned").exists() {
                     " · 已合入"
                 } else if is_zero_change_delivered(&rdir, &meta, &sum) {
                     " · 已收取"
@@ -7004,15 +7553,19 @@ fn render_card_with_eta(
                     ""
                 };
                 lines.push(format!("  - {rid} · {st}{applied_tag}（delegate show {rid}）"));
-            } else if let Some(h) = history_entry_for_run(rid, state, Some(&item.repo)) {
-                let st = s(&h, "state");
-                let head = s(&h, "appliedHead");
-                let head_tag = if head.is_empty() {
-                    String::new()
+            } else if let Some(h) = folded_history_for_run(rid, state, Some(&item.repo)) {
+                let is_replied = !h.replied_at.is_empty() || !h.children.is_empty();
+                let suffix = if is_replied {
+                    " · 已续作".to_string()
+                } else if !h.applied_head.is_empty() {
+                    format!(" · sha {}", &h.applied_head[..h.applied_head.len().min(7)])
                 } else {
-                    format!(" · sha {}", &head[..head.len().min(7)])
+                    String::new()
                 };
-                lines.push(format!("  - {rid} · {st}{head_tag}（已清理 · delegate show {rid}）"));
+                lines.push(format!(
+                    "  - {rid} · {}{suffix}（已清理 · delegate show {rid}）",
+                    h.state
+                ));
             } else {
                 lines.push(format!("  - {rid}（delegate show {rid}）"));
             }
@@ -13791,6 +14344,375 @@ mod tests {
         // Ambiguous prefix produces a clear error instead of guessing.
         let err = resolve_run_ref_checked("探路-host-wrapper", &state).unwrap_err();
         assert!(err.contains("ambiguous"), "expected ambiguity error, got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_chain_never_satisfies_old_round_for_run_applied_work_applied_or_run_delivered() {
+        let dir = temp_dir("reply-chain-never-satisfies-old-round");
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        let r1_id = "20261129-130903-a600";
+        let r2_id = "20261129-150640-f262";
+        let r3_id = "20261129-153000-c999";
+        let r1 = runs_dir.join(r1_id);
+        let r2 = runs_dir.join(r2_id);
+        let r3 = runs_dir.join(r3_id);
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&r1).unwrap();
+        fs::create_dir_all(&r2).unwrap();
+
+        let runs_key = fs::canonicalize(&runs_dir).unwrap().to_string_lossy().into_owned();
+        let repo_key = fs::canonicalize(&repo).unwrap().to_string_lossy().into_owned();
+        write_json(
+            state.join("repos.json"),
+            &json!({"repos": {runs_key.clone(): {"repo": repo_key.clone(), "runs": runs_key}}}),
+        )
+        .unwrap();
+
+        let ts = "2026-11-29T15:06:40Z";
+        // Poison r1 with EVERY possible stale applied artifact: `.applied`, `meta.appliedAt`,
+        // `history.jsonl` apply event, `events.jsonl` applied event, AND a materialized work item
+        // auto-closed with `replied -> r2` plus an explicit work item with stale `w.applied = true`.
+        let r1_meta = json!({
+            "run": r1_id,
+            "name": "host-wrapper-english",
+            "mode": "write",
+            "startedNs": 1000u64,
+            "workdir": repo_key,
+            "repliedAt": ts,
+            "repliedBy": r2_id,
+            "appliedAt": ts,
+        });
+        write_json(r1.join("meta.json"), &r1_meta).unwrap();
+        write_json(r1.join("summary.json"), &json!({"state": "delivered", "question": false})).unwrap();
+        fs::write(r1.join("exit_code"), "0\n").unwrap();
+        write_json(r1.join(".applied"), &json!({"at": ts, "head": "abc1234", "appliedBy": "detected"})).unwrap();
+        write_json(
+            state.join("events.jsonl"),
+            &json!({"kind": "applied", "run": r1_id, "at": ts}),
+        )
+        .unwrap();
+        let hist_dir = state.join("history").join("demo-000000000000");
+        fs::create_dir_all(&hist_dir).unwrap();
+        fs::write(
+            hist_dir.join("history.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"event": "finish", "run": r1_id, "state": "delivered", "appliedAt": ts}),
+                json!({"event": "reply", "run": r1_id, "child": r2_id, "at": ts}),
+            ),
+        )
+        .unwrap();
+
+        // `is_applied_in_repo_readonly` must refuse any replied-to round.
+        assert!(!crate::worktree::is_applied_in_repo_readonly(&r1, &r1_meta));
+
+        // Round 2 (r2) is still running (active supervisor.pid).
+        write_json(
+            r2.join("meta.json"),
+            &json!({
+                "run": r2_id,
+                "parent": r1_id,
+                "name": "reply: host-wrapper-english",
+                "mode": "write",
+                "startedNs": 2000u64,
+                "workdir": repo_key,
+            }),
+        )
+        .unwrap();
+        fs::write(r2.join("supervisor.pid"), std::process::id().to_string()).unwrap();
+
+        let now_iso = iso();
+        let make_auto = |title: &str, cond: &str| WorkItem {
+            id: String::new(),
+            title: title.into(),
+            repo: repo_key.clone(),
+            state: "blocked".into(),
+            wait_on: vec![cond.into()],
+            auto_dispatch: Some(AutoDispatch {
+                prompt_file: "/tmp/brief.md".into(),
+                start_args: vec!["--worktree".into()],
+                cwd: repo_key.clone(),
+                repo: repo_key.clone(),
+                runs_dir: runs_key.clone(),
+                caller: String::new(),
+                dispatched_run: String::new(),
+            }),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso.clone(),
+            ..Default::default()
+        };
+
+        // W001: materialized item auto-closed on reply (`replied -> r2`).
+        let mut w1_mat = WorkItem {
+            id: "W001".into(),
+            title: "host-wrapper-english".into(),
+            repo: repo_key.clone(),
+            state: "done".into(),
+            origin: "materialize".into(),
+            closed_kind: "auto".into(),
+            close_evidence: format!("replied -> {r2_id}"),
+            runs: vec![r1_id.into()],
+            applied: false,
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso.clone(),
+            ..Default::default()
+        };
+        w1_mat.run_dirs.insert(r1_id.into(), r1.to_string_lossy().into_owned());
+
+        // W002: explicit item with stale `applied = true` pointing to r1.
+        let mut w2_stale_applied = WorkItem {
+            id: "W002".into(),
+            title: "explicit-stale-applied".into(),
+            repo: repo_key.clone(),
+            state: "verify".into(),
+            runs: vec![r1_id.into()],
+            applied: true,
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso.clone(),
+            ..Default::default()
+        };
+        w2_stale_applied.run_dirs.insert(r1_id.into(), r1.to_string_lossy().into_owned());
+
+        let mut w279 = make_auto("wait-run-applied", &format!("run_applied:{r1_id}"));
+        w279.id = "W279".into();
+        let mut w280 = make_auto("wait-work-applied-mat", "work_applied:W001");
+        w280.id = "W280".into();
+        let mut w281 = make_auto("wait-work-applied-stale", "work_applied:W002");
+        w281.id = "W281".into();
+        let mut w282 = make_auto("wait-run-delivered", &format!("run_delivered:{r1_id}"));
+        w282.id = "W282".into();
+
+        let mut items = vec![w1_mat, w2_stale_applied, w279, w280, w281, w282];
+
+        // While r2 is running: NONE of run_applied, work_applied, or run_delivered may satisfy!
+        assert!(!is_run_applied(r1_id, &state, Some(&repo_key)));
+        assert!(!is_run_delivered(r1_id, &state, Some(&repo_key)));
+        let prefetch = prefetch_reconcile_conditions(&state, &items, &[]);
+        {
+            let _guard = crate::locks::acquire_state(&state).unwrap();
+            let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+            assert!(rec.to_auto_dispatch.is_empty(), "must NOT auto-dispatch while r2 active");
+            for idx in 2..=5 {
+                assert_eq!(items[idx].state, "blocked", "{} should stay blocked", items[idx].id);
+            }
+        }
+
+        // r2 finishes delivered (NOT applied yet):
+        // - `run_delivered:r1` unlocks W282
+        // - `run_applied:r1` & `work_applied:*` MUST stay blocked!
+        let _ = fs::remove_file(r2.join("supervisor.pid"));
+        write_json(r2.join("summary.json"), &json!({"state": "delivered", "question": false})).unwrap();
+        fs::write(r2.join("exit_code"), "0\n").unwrap();
+        assert!(!is_run_applied(r1_id, &state, Some(&repo_key)));
+        assert!(is_run_delivered(r1_id, &state, Some(&repo_key)));
+
+        // Multi-level reply chain `r1 -> r2 -> r3`:
+        // Mark r2 replied by r3 (and even give r2 a stale `.applied`!). r3 is delivered, NOT applied.
+        write_json(
+            r2.join("meta.json"),
+            &json!({
+                "run": r2_id,
+                "parent": r1_id,
+                "name": "reply: host-wrapper-english",
+                "mode": "write",
+                "startedNs": 2000u64,
+                "workdir": repo_key,
+                "repliedAt": ts,
+                "repliedBy": r3_id,
+                "appliedAt": ts,
+            }),
+        )
+        .unwrap();
+        write_json(r2.join(".applied"), &json!({"at": ts, "head": "def5678"})).unwrap();
+        fs::create_dir_all(&r3).unwrap();
+        write_json(
+            r3.join("meta.json"),
+            &json!({
+                "run": r3_id,
+                "parent": r2_id,
+                "name": "reply: host-wrapper-english",
+                "mode": "write",
+                "startedNs": 3000u64,
+                "workdir": repo_key,
+            }),
+        )
+        .unwrap();
+        fs::write(r3.join("supervisor.pid"), std::process::id().to_string()).unwrap();
+
+        // While r3 is running: run_applied (r1 & r2), work_applied, AND run_delivered (r1 & r2) are ALL false!
+        assert!(!is_run_applied(r1_id, &state, Some(&repo_key)));
+        assert!(!is_run_applied(r2_id, &state, Some(&repo_key)));
+        assert!(!is_run_delivered(r1_id, &state, Some(&repo_key)));
+        assert!(!is_run_delivered(r2_id, &state, Some(&repo_key)));
+        let prefetch = prefetch_reconcile_conditions(&state, &items, &[]);
+        {
+            let _guard = crate::locks::acquire_state(&state).unwrap();
+            let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+            assert!(rec.to_auto_dispatch.is_empty());
+            for idx in 2..=5 {
+                assert_eq!(items[idx].state, "blocked", "{} must stay blocked while r3 active", items[idx].id);
+            }
+        }
+
+        // r3 finishes delivered (still NOT applied): W282 (run_delivered) unlocks, W279/W280/W281 stay blocked!
+        let _ = fs::remove_file(r3.join("supervisor.pid"));
+        write_json(r3.join("summary.json"), &json!({"state": "delivered", "question": false})).unwrap();
+        fs::write(r3.join("exit_code"), "0\n").unwrap();
+        assert!(!is_run_applied(r1_id, &state, Some(&repo_key)));
+        assert!(!is_run_applied(r2_id, &state, Some(&repo_key)));
+        assert!(is_run_delivered(r1_id, &state, Some(&repo_key)));
+        let prefetch = prefetch_reconcile_conditions(&state, &items, &[]);
+        {
+            let _guard = crate::locks::acquire_state(&state).unwrap();
+            let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+            assert_eq!(items[2].state, "blocked", "W279 stays blocked until r3 applied");
+            assert_eq!(items[3].state, "blocked", "W280 stays blocked until r3 applied");
+            assert_eq!(items[4].state, "blocked", "W281 stays blocked until r3 applied");
+            assert_eq!(items[5].state, "ready", "W282 unlocks after r3 delivered");
+            assert_eq!(
+                rec.to_auto_dispatch.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+                vec!["W282"]
+            );
+        }
+
+        // Now r3 (latest round) truly applies -> W279, W280, W281 ALL unlock and queue auto-dispatch!
+        write_json(r3.join(".applied"), &json!({"at": ts, "head": "999aaaa", "appliedBy": "delegate"})).unwrap();
+        assert!(is_run_applied(r1_id, &state, Some(&repo_key)));
+        assert!(is_run_applied(r2_id, &state, Some(&repo_key)));
+        assert!(is_run_applied(r3_id, &state, Some(&repo_key)));
+        let prefetch = prefetch_reconcile_conditions(&state, &items, &[]);
+        {
+            let _guard = crate::locks::acquire_state(&state).unwrap();
+            let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+            assert_eq!(items[2].state, "ready");
+            assert_eq!(items[3].state, "ready");
+            assert_eq!(items[4].state, "ready");
+            let mut dispatched: Vec<&str> = rec.to_auto_dispatch.iter().map(|w| w.id.as_str()).collect();
+            dispatched.sort();
+            assert_eq!(dispatched, vec!["W279", "W280", "W281"]);
+        }
+
+        // Orphan superseded run (repliedAt set, no child anywhere): never satisfies even with `.applied`.
+        let r_orphan_id = "20261129-160000-orphan";
+        let r_orphan = runs_dir.join(r_orphan_id);
+        fs::create_dir_all(&r_orphan).unwrap();
+        write_json(
+            r_orphan.join("meta.json"),
+            &json!({"run": r_orphan_id, "mode": "write", "repliedAt": ts, "appliedAt": ts}),
+        )
+        .unwrap();
+        write_json(r_orphan.join("summary.json"), &json!({"state": "delivered"})).unwrap();
+        fs::write(r_orphan.join("exit_code"), "0\n").unwrap();
+        write_json(r_orphan.join(".applied"), &json!({"at": ts, "head": "1112222"})).unwrap();
+        assert!(!is_run_applied(r_orphan_id, &state, Some(&repo_key)));
+        assert!(!is_run_delivered(r_orphan_id, &state, Some(&repo_key)));
+
+        // `work show` associated runs must mark replied/superseded runs as `已续作`, not `已合入`.
+        let mut w_show_item = WorkItem {
+            id: "W300".into(),
+            title: "show-chain".into(),
+            repo: repo_key.clone(),
+            state: "active".into(),
+            runs: vec![r1_id.into(), r3_id.into()],
+            ..Default::default()
+        };
+        w_show_item.run_dirs.insert(r1_id.into(), r1.to_string_lossy().into_owned());
+        w_show_item.run_dirs.insert(r3_id.into(), r3.to_string_lossy().into_owned());
+        let rendered_show = render_card(&w_show_item, &items, &state, epoch() as i64);
+        let r1_line = rendered_show
+            .lines()
+            .find(|l| l.contains(r1_id))
+            .expect("r1 line in work show");
+        assert!(r1_line.contains("· 已续作"), "expected 已续作 on r1: {r1_line}");
+        assert!(!r1_line.contains("已合入"), "r1 must not show 已合入: {r1_line}");
+        let r3_line = rendered_show
+            .lines()
+            .find(|l| l.contains(r3_id))
+            .expect("r3 line in work show");
+        assert!(r3_line.contains("· 已合入"), "expected 已合入 on tail r3: {r3_line}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn events_payload_superseded_by_and_history_same_name_do_not_falsely_satisfy_run_applied() {
+        let dir = temp_dir("events-payload-and-history-isolation");
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let repo_key = fs::canonicalize(&repo).unwrap().to_string_lossy().into_owned();
+
+        // 1. Real `events::emit_in` nests `supersededBy` under `payload`:
+        //    with no live dir / archive / history, `is_run_applied` must return `false`.
+        let old_ev_run = "20261129-110000-superseded-ev";
+        let tail_ev_run = "20261129-111000-tail-ev";
+        crate::events::emit_in(
+            &state,
+            old_ev_run,
+            &repo_key,
+            "applied",
+            json!({
+                "name": "superseded-ev",
+                "appliedBy": "detected",
+                "head": "abc1234",
+                "supersededBy": tail_ev_run,
+            }),
+        )
+        .unwrap();
+        assert!(
+            !is_run_applied(old_ev_run, &state, Some(&repo_key)),
+            "events.jsonl applied entry with payload.supersededBy must NOT satisfy is_run_applied"
+        );
+
+        // Genuine direct `applied` event without `supersededBy` still satisfies `is_run_applied`.
+        crate::events::emit_in(
+            &state,
+            tail_ev_run,
+            &repo_key,
+            "applied",
+            json!({
+                "name": "tail-ev",
+                "appliedBy": "delegate",
+                "head": "def5678",
+            }),
+        )
+        .unwrap();
+        assert!(is_run_applied(tail_ev_run, &state, Some(&repo_key)));
+
+        // 2. `folded_history_for_run` isolates unrelated runs sharing the same name / short suffix:
+        //    old run applied, new run NOT applied -> querying new run or shared slug/name returns false!
+        let hist_dir = state.join("history").join("iso-000000000000");
+        fs::create_dir_all(&hist_dir).unwrap();
+        let old_same = "20261128-100000-wrapper";
+        let new_same = "20261129-120000-wrapper";
+        fs::write(
+            hist_dir.join("history.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"event": "finish", "run": old_same, "name": "wrapper", "state": "delivered"}),
+                json!({"event": "apply", "run": old_same, "appliedAt": "2026-11-28T10:05:00Z", "appliedHead": "111aaaa"}),
+                json!({"event": "finish", "run": new_same, "name": "wrapper", "state": "delivered"}),
+            ),
+        )
+        .unwrap();
+
+        assert!(is_run_applied(old_same, &state, Some(&repo_key)));
+        assert!(
+            !is_run_applied(new_same, &state, Some(&repo_key)),
+            "old run appliedAt must not contaminate newer same-name run"
+        );
+        assert!(
+            !is_run_applied("wrapper", &state, Some(&repo_key)),
+            "short name/suffix must resolve to latest unapplied run, not stale applied run"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

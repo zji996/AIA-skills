@@ -161,6 +161,51 @@ pub fn evaluate_run_outcome(
     }
 }
 
+fn evaluate_run_dir_following_reply(dir: &Path) -> UpstreamVerdict {
+    let mut cur = dir.to_path_buf();
+    let mut visited: HashSet<String> = HashSet::new();
+    for _ in 0..64 {
+        let meta = json(cur.join("meta.json"));
+        let cur_id = events::run_id_for(&cur, &meta);
+        if !cur_id.is_empty() {
+            visited.insert(cur_id);
+        }
+        let descendants = crate::work::run_descendants_chronological(&cur);
+        if !descendants.is_empty() {
+            if descendants.iter().any(|d| runs::active(&runs::state(d))) {
+                return UpstreamVerdict::Waiting;
+            }
+            if let Some(latest) = descendants.last() {
+                let lm = json(latest.join("meta.json"));
+                let lid = events::run_id_for(latest, &lm);
+                if !lid.is_empty() && !visited.contains(&lid) {
+                    cur = latest.clone();
+                    continue;
+                }
+                return evaluate_run_dir(latest);
+            }
+        }
+        let replied_by = s(&meta, "repliedBy").trim();
+        if !replied_by.is_empty() && !visited.contains(replied_by) {
+            let next_dir = cur
+                .parent()
+                .map(|p| p.join(replied_by))
+                .filter(|p| p.join("meta.json").is_file())
+                .or_else(|| runs::resolve(replied_by).ok());
+            if let Some(nd) = next_dir {
+                cur = nd;
+                continue;
+            }
+            return UpstreamVerdict::Waiting;
+        }
+        if !s(&meta, "repliedAt").trim().is_empty() {
+            return UpstreamVerdict::Waiting;
+        }
+        return evaluate_run_dir(&cur);
+    }
+    UpstreamVerdict::Waiting
+}
+
 fn evaluate_dep(
     dep: &str,
     after_dirs: &Value,
@@ -174,7 +219,7 @@ fn evaluate_dep(
             "dispatched" => {
                 let rdir = s(up, "runDir");
                 if !rdir.is_empty() {
-                    evaluate_run_dir(Path::new(rdir))
+                    evaluate_run_dir_following_reply(Path::new(rdir))
                 } else {
                     UpstreamVerdict::Waiting
                 }
@@ -196,13 +241,13 @@ fn evaluate_dep(
     // 2. Direct run directory recorded at add time
     if let Some(dir_str) = after_dirs.get(dep).and_then(Value::as_str) {
         if !dir_str.is_empty() {
-            return evaluate_run_dir(Path::new(dir_str));
+            return evaluate_run_dir_following_reply(Path::new(dir_str));
         }
     }
 
     // 3. Fallback: try resolving in current runs_root
     if let Ok(run_dir) = runs::resolve_head(dep) {
-        return evaluate_run_dir(&run_dir);
+        return evaluate_run_dir_following_reply(&run_dir);
     }
 
     UpstreamVerdict::Paused {
@@ -237,7 +282,7 @@ fn evaluate_applied_dep(
                     return UpstreamVerdict::Satisfied;
                 }
                 if !rdir.is_empty() {
-                    match evaluate_run_dir(Path::new(rdir)) {
+                    match evaluate_run_dir_following_reply(Path::new(rdir)) {
                         UpstreamVerdict::Paused { upstream_run, reason, state } => {
                             UpstreamVerdict::Paused { upstream_run, reason, state }
                         }
@@ -266,10 +311,7 @@ fn evaluate_applied_dep(
     if let Some(dir_str) = after_dirs.get(dep).and_then(Value::as_str) {
         if !dir_str.is_empty() {
             let p = Path::new(dir_str);
-            if p.join(".applied").exists() || p.join(".applied-cleaned").exists() {
-                return UpstreamVerdict::Satisfied;
-            }
-            return match evaluate_run_dir(p) {
+            return match evaluate_run_dir_following_reply(p) {
                 UpstreamVerdict::Paused { upstream_run, reason, state } => {
                     UpstreamVerdict::Paused { upstream_run, reason, state }
                 }
@@ -278,10 +320,7 @@ fn evaluate_applied_dep(
         }
     }
     if let Ok(run_dir) = runs::resolve_head(dep) {
-        if run_dir.join(".applied").exists() || run_dir.join(".applied-cleaned").exists() {
-            return UpstreamVerdict::Satisfied;
-        }
-        return match evaluate_run_dir(&run_dir) {
+        return match evaluate_run_dir_following_reply(&run_dir) {
             UpstreamVerdict::Paused { upstream_run, reason, state } => {
                 UpstreamVerdict::Paused { upstream_run, reason, state }
             }
@@ -1276,5 +1315,100 @@ mod tests {
         assert!(has_cycle(&items, "a", &["a".into()]));
         assert!(has_cycle(&items, "a", &["c".into()]));
         assert!(!has_cycle(&items, "d", &["c".into()]));
+    }
+
+    #[test]
+    fn dag_queue_follows_reply_chain_and_ignores_stale_parent_applied() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-dag-reply-chain-{}-{}",
+            std::process::id(),
+            crate::common::epoch()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        let r1_id = "20261129-130000-r1";
+        let r2_id = "20261129-140000-r2";
+        let r3_id = "20261129-150000-r3";
+        let r1 = runs_dir.join(r1_id);
+        let r2 = runs_dir.join(r2_id);
+        let r3 = runs_dir.join(r3_id);
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&r1).unwrap();
+        fs::create_dir_all(&r2).unwrap();
+        fs::create_dir_all(&r3).unwrap();
+
+        let runs_key = fs::canonicalize(&runs_dir).unwrap().to_string_lossy().into_owned();
+        let repo_key = fs::canonicalize(&repo).unwrap().to_string_lossy().into_owned();
+        write_json(
+            state.join("repos.json"),
+            &json!({"repos": {runs_key.clone(): {"repo": repo_key.clone(), "runs": runs_key}}}),
+        )
+        .unwrap();
+
+        let ts = "2026-11-29T15:00:00Z";
+        // r1 delivered + stale .applied, replied by r2; r2 delivered + stale .applied, replied by r3;
+        // r3 still running!
+        write_json(
+            r1.join("meta.json"),
+            &json!({"run": r1_id, "mode": "write", "startedNs": 1000u64, "repliedAt": ts, "repliedBy": r2_id, "appliedAt": ts}),
+        )
+        .unwrap();
+        write_json(r1.join("summary.json"), &json!({"state": "delivered"})).unwrap();
+        fs::write(r1.join("exit_code"), "0\n").unwrap();
+        write_json(r1.join(".applied"), &json!({"at": ts, "head": "aaa"})).unwrap();
+
+        write_json(
+            r2.join("meta.json"),
+            &json!({"run": r2_id, "parent": r1_id, "mode": "write", "startedNs": 2000u64, "repliedAt": ts, "repliedBy": r3_id, "appliedAt": ts}),
+        )
+        .unwrap();
+        write_json(r2.join("summary.json"), &json!({"state": "delivered"})).unwrap();
+        fs::write(r2.join("exit_code"), "0\n").unwrap();
+        write_json(r2.join(".applied"), &json!({"at": ts, "head": "bbb"})).unwrap();
+
+        write_json(
+            r3.join("meta.json"),
+            &json!({"run": r3_id, "parent": r2_id, "mode": "write", "startedNs": 3000u64}),
+        )
+        .unwrap();
+        fs::write(r3.join("supervisor.pid"), std::process::id().to_string()).unwrap();
+
+        let after_dirs = json!({ r1_id: r1.to_string_lossy() });
+        let empty_items = HashMap::new();
+        let empty_prefetch = HashMap::new();
+
+        // While r3 is running: both `--after` and `--after-applied` must wait!
+        assert_eq!(
+            evaluate_dep(r1_id, &after_dirs, &empty_items),
+            UpstreamVerdict::Waiting
+        );
+        assert_eq!(
+            evaluate_applied_dep(r1_id, &after_dirs, &empty_items, &state, &repo_key, &empty_prefetch),
+            UpstreamVerdict::Waiting
+        );
+
+        // r3 finishes delivered (not applied): `--after` satisfies, `--after-applied` still waits!
+        let _ = fs::remove_file(r3.join("supervisor.pid"));
+        write_json(r3.join("summary.json"), &json!({"state": "delivered"})).unwrap();
+        fs::write(r3.join("exit_code"), "0\n").unwrap();
+        assert_eq!(
+            evaluate_dep(r1_id, &after_dirs, &empty_items),
+            UpstreamVerdict::Satisfied
+        );
+        assert_eq!(
+            evaluate_applied_dep(r1_id, &after_dirs, &empty_items, &state, &repo_key, &empty_prefetch),
+            UpstreamVerdict::Waiting
+        );
+
+        // r3 applied -> `--after-applied` satisfies!
+        write_json(r3.join(".applied"), &json!({"at": ts, "head": "ccc"})).unwrap();
+        assert_eq!(
+            evaluate_applied_dep(r1_id, &after_dirs, &empty_items, &state, &repo_key, &empty_prefetch),
+            UpstreamVerdict::Satisfied
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

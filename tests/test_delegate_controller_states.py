@@ -470,6 +470,148 @@ class DelegateControllerStatesTests(unittest.TestCase):
         )
         self.assertEqual(c1.returncode, 0, c1.stdout + c1.stderr)
 
+    def test_reply_chain_blocks_auto_dispatch_and_show_reports_replied(self):
+        repo = self.repo({"f.txt": "v0\n"})
+        self.fake_pi([fixtures.answer("round 1 done"), fixtures.SETTLED], pre="echo v1 > f.txt")
+        r1 = self.outcome(
+            self.cli(
+                "run",
+                "--no-scout",
+                "--worktree",
+                "--workdir",
+                repo,
+                "--accept",
+                "true",
+                "--name",
+                "host-wrapper-english",
+                "round 1 work",
+                cwd=repo,
+            )
+        )
+        rid1 = r1["run"]
+
+        # Materialize W001 via `work claim` on r1 (mirrors 6.65 controller-states workflow).
+        self.assertEqual(
+            self.cli("work", "claim", rid1, "--note", "复核第 1 轮", human=True, cwd=repo).returncode,
+            0,
+        )
+
+        brief = self.work / "downstream-brief.md"
+        brief.write_text("Downstream task after chain apply\n", encoding="utf-8")
+
+        # Downstream W002 waits on `run_applied:<rid1>` with auto-dispatch.
+        add_w2 = self.cli(
+            "work", "add", "downstream-run-applied",
+            "--json",
+            "--brief", str(brief),
+            "--after-applied", rid1,
+            "--auto", "--", "--no-scout", "--read-only",
+            cwd=repo,
+        )
+        self.assertEqual(add_w2.returncode, 0, add_w2.stdout + add_w2.stderr)
+        w2_id = json.loads(add_w2.stdout)["id"]
+
+        # Downstream W003 waits on `work_applied:W001` (`--after-applied W001`) with auto-dispatch.
+        add_w3 = self.cli(
+            "work", "add", "downstream-work-applied",
+            "--json",
+            "--brief", str(brief),
+            "--after-applied", "W001",
+            "--auto", "--", "--no-scout", "--read-only",
+            cwd=repo,
+        )
+        self.assertEqual(add_w3.returncode, 0, add_w3.stdout + add_w3.stderr)
+        w3_id = json.loads(add_w3.stdout)["id"]
+
+        # Downstream W004 waits on `run_delivered:<rid1>` (`--after-delivered`).
+        add_w4 = self.cli(
+            "work", "add", "downstream-run-delivered",
+            "--json",
+            "--brief", str(brief),
+            "--after-delivered", rid1,
+            cwd=repo,
+        )
+        self.assertEqual(add_w4.returncode, 0, add_w4.stdout + add_w4.stderr)
+        w4_id = json.loads(add_w4.stdout)["id"]
+
+        # Reply to r1 -> launches r2 (r1 is NEVER applied).
+        self.fake_pi([fixtures.answer("round 2 done"), fixtures.SETTLED], pre="echo v2 > f.txt")
+        r2 = self.outcome(self.cli("reply", "--wait", rid1, "继续补改第 2 轮", cwd=repo))
+        rid2 = r2["run"]
+
+        # W001 auto-closed with `replied -> <rid2>`, yet W002 & W003 MUST remain blocked (⏳) with NO auto-dispatch!
+        w1 = json.loads(self.cli("work", "show", "W001", "--json", cwd=repo).stdout)
+        self.assertEqual(w1["state"], "done", w1)
+        self.assertIn(rid2, w1.get("closeEvidence", ""), w1)
+
+        for wid in (w2_id, w3_id):
+            w_json = json.loads(self.cli("work", "show", wid, "--json", cwd=repo).stdout)
+            self.assertEqual(w_json["state"], "blocked", f"{wid} unlocked prematurely after reply: {w_json}")
+            self.assertEqual(w_json.get("autoDispatch", {}).get("dispatchedRun", ""), "", w_json)
+            w_human = self.cli("work", "show", wid, human=True, cwd=repo)
+            self.assertIn("⏳", w_human.stdout, w_human.stdout)
+
+        # `delegate show <rid1>` MUST show `已续作 → <rid2>` and MUST NOT say `已合入`.
+        show_r1 = self.cli("show", rid1, human=True, cwd=repo)
+        self.assertEqual(show_r1.returncode, 0, show_r1.stdout + show_r1.stderr)
+        self.assertIn(f"已续作 → {rid2}", show_r1.stdout)
+        self.assertNotIn("已合入", show_r1.stdout)
+        show_r1_json = json.loads(self.cli("show", rid1, "--json", cwd=repo).stdout)
+        self.assertEqual(show_r1_json.get("repliedBy"), rid2)
+        self.assertIsNone(show_r1_json.get("appliedAt"))
+
+        # Multi-level reply chain: reply to r2 -> launches r3 (`r1 -> r2 -> r3`), still unapplied!
+        self.fake_pi([fixtures.answer("round 3 done"), fixtures.SETTLED], pre="echo v3 > f.txt")
+        r3 = self.outcome(self.cli("reply", "--wait", "--minor", rid2, "再补第 3 轮", cwd=repo))
+        rid3 = r3["run"]
+
+        # `delegate show <rid2>` shows `已续作 → <rid3>` and NOT `已合入`.
+        show_r2 = self.cli("show", rid2, human=True, cwd=repo)
+        self.assertEqual(show_r2.returncode, 0, show_r2.stdout + show_r2.stderr)
+        self.assertIn(f"已续作 → {rid3}", show_r2.stdout)
+        self.assertNotIn("已合入", show_r2.stdout)
+
+        # W002 & W003 STILL stay blocked with ⏳ and no auto-dispatch (r3 not applied yet).
+        for wid in (w2_id, w3_id):
+            w_json = json.loads(self.cli("work", "show", wid, "--json", cwd=repo).stdout)
+            self.assertEqual(w_json["state"], "blocked", f"{wid} must stay blocked until r3 applied: {w_json}")
+            self.assertEqual(w_json.get("autoDispatch", {}).get("dispatchedRun", ""), "", w_json)
+            w_human = self.cli("work", "show", wid, human=True, cwd=repo)
+            self.assertIn("⏳", w_human.stdout, w_human.stdout)
+
+        # W004 (`run_delivered:<rid1>`) is satisfied once chain tail r3 delivered cleanly.
+        w4_json = json.loads(self.cli("work", "show", w4_id, "--json", cwd=repo).stdout)
+        self.assertEqual(w4_json["state"], "ready", w4_json)
+
+        # Apply the chain tail r3 -> W002 & W003 BOTH unlock and auto-dispatch!
+        self.fake_pi([fixtures.answer("downstream ok"), fixtures.SETTLED])
+        ap3 = self.cli("apply", rid3, human=True, cwd=repo)
+        self.assertEqual(ap3.returncode, 0, ap3.stdout + ap3.stderr)
+
+        for wid in (w2_id, w3_id):
+            dispatched = fixtures.wait_until(
+                lambda wid=wid: json.loads(self.cli("work", "show", wid, "--json", cwd=repo).stdout)
+                .get("autoDispatch", {})
+                .get("dispatchedRun")
+                or False,
+                f"{wid} auto-dispatched after r3 apply",
+                timeout=15,
+                interval=0.05,
+            )
+            self.assertTrue(dispatched, f"{wid} did not auto-dispatch after tail apply")
+            waited = self.cli("wait", dispatched, cwd=repo)
+            self.assertEqual(waited.returncode, 0, waited.stdout + waited.stderr)
+
+        # After tail r3 apply: `show r3` reports 已交付/已合入; old rounds r1 & r2 STILL show 已续作 (never 已合入).
+        show_r3 = self.cli("show", rid3, human=True, cwd=repo)
+        self.assertIn("已交付/已合入", show_r3.stdout)
+        show_r1_after = self.cli("show", rid1, human=True, cwd=repo)
+        self.assertIn(f"已续作 → {rid2}", show_r1_after.stdout)
+        self.assertNotIn("已合入", show_r1_after.stdout)
+        show_r2_after = self.cli("show", rid2, human=True, cwd=repo)
+        self.assertIn(f"已续作 → {rid3}", show_r2_after.stdout)
+        self.assertNotIn("已合入", show_r2_after.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

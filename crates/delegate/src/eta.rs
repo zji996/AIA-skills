@@ -2441,10 +2441,13 @@ fn parse_work_wait_on(item: &WorkItem, all_by_id: &HashMap<String, &WorkItem>, n
     for cond in &item.wait_on {
         if let Some(wid_raw) = cond.strip_prefix("work_applied:") {
             let wid = work::normalize_work_id(wid_raw).unwrap_or_else(|| wid_raw.to_string());
-            let satisfied = all_by_id
-                .get(&wid)
-                .is_some_and(|w| w.applied || (w.state == "done" && w.closed_kind != "dropped"));
-            if !satisfied {
+            if let Some(w) = all_by_id.get(&wid) {
+                if let Some(target_run) = work::replied_auto_close_target(w) {
+                    run_deps.push((target_run, true));
+                } else if !(w.applied || (w.state == "done" && w.closed_kind != "dropped")) {
+                    work_deps.push((wid, true));
+                }
+            } else {
                 work_deps.push((wid, true));
             }
         } else if let Some(wid_raw) = cond.strip_prefix("work_closed:") {
@@ -2458,12 +2461,7 @@ fn parse_work_wait_on(item: &WorkItem, all_by_id: &HashMap<String, &WorkItem>, n
         } else if let Some(run_ref_raw) = cond.strip_prefix("run_applied:") {
             let run_ref = run_ref_raw.trim();
             if !run_ref.is_empty() {
-                let satisfied = all_by_id
-                    .values()
-                    .any(|w| w.applied && w.matches_run(run_ref));
-                if !satisfied {
-                    run_deps.push((run_ref.to_string(), true));
-                }
+                run_deps.push((run_ref.to_string(), true));
             }
         } else if let Some(run_ref_raw) = cond.strip_prefix("run_delivered:") {
             let run_ref = run_ref_raw.trim();
@@ -2620,7 +2618,11 @@ pub fn estimate_work_dag_in(
         let pw = parse_work_wait_on(w, &all_by_id, now_ts);
         // Resolve first unsatisfied upstream live run (`run_applied:` / `run_delivered:`) once per run dir.
         for (run_ref, needs_applied) in &pw.run_deps {
-            if let Some(rdir) = ctx.resolve_live_run(run_ref, &w.run_dirs) {
+            if let Some(base_dir) = ctx.resolve_live_run(run_ref, &w.run_dirs) {
+                let rdir = work::run_descendants_chronological(&base_dir)
+                    .into_iter()
+                    .last()
+                    .unwrap_or(base_dir);
                 let up_re = up_run_cache
                     .entry(rdir.clone())
                     .or_insert_with(|| estimate_run_in(&rdir, model, ctx))

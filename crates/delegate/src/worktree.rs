@@ -1053,7 +1053,19 @@ fn commit_contained_in_head(root: &Path, wt_head: &str, base_head: &str) -> bool
 /// (matching working tree, matching HEAD tree, or worktree commits contained in HEAD)?
 /// Never writes files or acquires locks.
 pub fn is_applied_in_repo_readonly(run: &Path, meta: &Value) -> bool {
-    if run.join(".applied").exists() || run.join(".applied-cleaned").exists() {
+    // A superseded round (already replied to) must never be detected as applied on its own;
+    // only the reply chain's latest round can satisfy apply checks.
+    if !s(meta, "repliedAt").trim().is_empty() || !s(meta, "repliedBy").trim().is_empty() {
+        return false;
+    }
+    let applied_marker = run.join(".applied");
+    if applied_marker.exists() {
+        if !s(&json(&applied_marker), "supersededBy").trim().is_empty() {
+            return false;
+        }
+        return true;
+    }
+    if run.join(".applied-cleaned").exists() {
         return true;
     }
     if !s(meta, "appliedAt").is_empty() {

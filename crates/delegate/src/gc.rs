@@ -458,6 +458,15 @@ fn auto_reclaim_applied_and_dropped(state: &Path) {
             if is_run_dropped(run, meta, &work_items) {
                 continue;
             }
+            let run_id = crate::notes::run_id(run, meta);
+            let has_reply = !s(meta, "repliedAt").trim().is_empty()
+                || !s(meta, "repliedBy").trim().is_empty()
+                || all.iter().enumerate().any(|(oi, other)| {
+                    oi != idx && other.is_dir() && s(&metas[oi], "parent") == run_id
+                });
+            if has_reply {
+                continue;
+            }
             if s(meta, "mode") == "write" && run.join("exit_code").is_file() {
                 let _ = crate::worktree::detect_applied(run, meta);
             }

@@ -211,13 +211,17 @@ class DelegateSessionFrictionsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("could not remove worktree", result.stderr)
         self.assertTrue(Path(state["worktree"]).exists(), "pool slot stays cached")
-        # 6.33 P1-4: superseded predecessor `state` is auto-cleaned & archived with `.applied`,
-        # while tail `reply` keeps lightweight `.applied-cleaned` record; both report 已合入.
+        # 6.33 P1-4 + reply-chain semantics: superseded predecessor `state` is auto-cleaned &
+        # archived with `.applied` (so clean never warns "never applied") and reports 已续作 → tail,
+        # while applied tail `reply` keeps lightweight `.applied-cleaned` record and reports 已合入.
         state_arch = Path(self.env["XDG_CACHE_HOME"]) / "delegate" / "archive" / state["run"] / "record"
         self.assertTrue((state_arch / ".applied").exists())
         self.assertTrue((Path(reply["dir"]) / ".applied").exists())
+        state_status = self.cli("status", state["run"], human=True).stdout
+        self.assertIn(f"已续作 → {reply['run']}", state_status)
+        self.assertNotIn("已合入", state_status)
+        self.assertIn("已合入", self.cli("status", reply["run"], human=True).stdout)
         for run in (state, reply):
-            self.assertIn("已合入", self.cli("status", run["run"], human=True).stdout)
             self.assertNotIn("never applied", self.cli("clean", "--force", run["run"]).stdout)
 
     def test_pool_cleanup_releases_slot_without_failed_removal_warning(self):

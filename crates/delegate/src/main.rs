@@ -2738,9 +2738,14 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                 cur_dir = pdir;
                 cur_meta = pmeta;
             }
+            let tail_id = events::run_id_for(run, &run_meta);
             for other in propagate_targets {
                 let mut other_meta = json(other.join("meta.json"));
-                let _ = write(other.join(".applied"), read(run.join(".applied")));
+                let mut other_applied = applied_json.clone();
+                if !tail_id.is_empty() && other_applied.is_object() {
+                    other_applied["supersededBy"] = json!(&tail_id);
+                }
+                let _ = write_json(other.join(".applied"), &other_applied);
                 if !s(&applied_json, "at").is_empty() {
                     other_meta["appliedAt"] = applied_json["at"].clone();
                 }
@@ -3286,6 +3291,10 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                 "finishedAt": run_finished,
                 "elapsedMs": run_elapsed_ms,
             });
+            let superseded_by = s(&applied, "supersededBy");
+            if !superseded_by.is_empty() {
+                ev_payload["supersededBy"] = json!(superseded_by);
+            }
             if let Some(d) = done_item {
                 if d.conclusion["fastForward"].is_object() {
                     ev_payload["fastForward"] = json!(b(&d.conclusion["fastForward"], "hit"));

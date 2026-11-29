@@ -1251,10 +1251,16 @@ pub(crate) fn apply_fast_forward(
             "fastForward": true,
             "mergedTree": plan.merged_tree,
         });
+        let tail_id = crate::events::run_id_for(run, &json(run.join("meta.json")));
         let mut chain = run.to_path_buf();
+        let mut is_tail = true;
         loop {
-            write_json(chain.join(".applied"), &state)?;
-            write_json(chain.join(".sync-base"), &state)?;
+            let mut chain_state = state.clone();
+            if !is_tail && !tail_id.is_empty() && chain_state.is_object() {
+                chain_state["supersededBy"] = json!(&tail_id);
+            }
+            write_json(chain.join(".applied"), &chain_state)?;
+            write_json(chain.join(".sync-base"), &chain_state)?;
             let mut chain_meta = json(chain.join("meta.json"));
             chain_meta["appliedAt"] = json!(at);
             if !plan.base_head.is_empty() {
@@ -1280,6 +1286,7 @@ pub(crate) fn apply_fast_forward(
                 break;
             }
             chain = chain.parent().unwrap().join(parent);
+            is_tail = false;
         }
     }
 
