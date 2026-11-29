@@ -1848,6 +1848,31 @@ pub fn leaked(answer: &str) -> bool {
         chars.peek() == Some(&'{')
     })
 }
+fn format_spawn_error(
+    cmd_prog: &std::ffi::OsStr,
+    agent_program: &str,
+    workdir: &str,
+    err: &std::io::Error,
+) -> String {
+    if workdir.is_empty() || !Path::new(workdir).is_dir() {
+        return format!("spawn failed: workdir does not exist: {workdir} ({err})");
+    }
+    let prog = cmd_prog.to_string_lossy();
+    if prog == agent_program {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("spawn failed: executable not found: {agent_program} (workdir={workdir}; {err})")
+        } else {
+            format!("spawn failed: {agent_program} (workdir={workdir}): {err}")
+        }
+    } else if err.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "spawn failed: executable not found: {prog} (agent={agent_program}, workdir={workdir}; {err})"
+        )
+    } else {
+        format!("spawn failed: {prog} (agent={agent_program}, workdir={workdir}): {err}")
+    }
+}
+
 pub fn run_agent(
     meta: &Value,
     run: &Path,
@@ -1932,7 +1957,8 @@ pub fn run_agent_cancellable(
     let (prompt_file_stdin, initial_agy_line, initial_pi_rpc_line) = if on_agy {
         // agy takes the prompt as one stream-json message; the addendum Pi gets as a
         // system-prompt append opens a new conversation's first message.
-        let task = fs::read_to_string(&prompt_path).map_err(|e| e.to_string())?;
+        let task = fs::read_to_string(&prompt_path)
+            .map_err(|e| format!("failed to read {}: {e}", prompt_path.display()))?;
         let addendum = if s(meta, "fork").is_empty() { addendum_text } else { "" };
         let images = meta["images"].as_array().cloned().unwrap_or_default();
         let line = crate::agy::input(addendum, &task, &images);
@@ -1943,11 +1969,12 @@ pub fn run_agent_cancellable(
             let f = OpenOptions::new()
                 .read(true)
                 .open(&agy_input_log)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("failed to open {}: {e}", agy_input_log.display()))?;
             (Some(f), None, None)
         }
     } else if on_pi_rpc {
-        let task = fs::read_to_string(&prompt_path).map_err(|e| e.to_string())?;
+        let task = fs::read_to_string(&prompt_path)
+            .map_err(|e| format!("failed to read {}: {e}", prompt_path.display()))?;
         let line = format!(
             "{}\n",
             json!({"id": "p-1", "type": "prompt", "message": task})
@@ -1958,29 +1985,31 @@ pub fn run_agent_cancellable(
         let f = OpenOptions::new()
             .read(true)
             .open(&prompt_path)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("failed to open {}: {e}", prompt_path.display()))?;
         (Some(f), None, None)
     };
     if on_pi_rpc {
         touch(run.join(crate::pending_reply::PI_RPC_STEER_MARKER));
     }
+    let stderr_path = run.join("stderr.log");
     let stderr = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(run.join("stderr.log"))
-        .map_err(|e| e.to_string())?;
+        .open(&stderr_path)
+        .map_err(|e| format!("failed to open {}: {e}", stderr_path.display()))?;
+    let events_path = run.join("events.jsonl");
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(run.join("events.jsonl"))
-        .map_err(|e| e.to_string())?;
+        .open(&events_path)
+        .map_err(|e| format!("failed to open {}: {e}", events_path.display()))?;
     if let Some(id) = &session {
         writeln!(
             log,
             "{}",
             json!({"e":"session","id":id,"attempt":attempt,"at":iso()})
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("failed to write {}: {e}", events_path.display()))?;
     }
     let (agy_account, mut agy_overlay) = if on_agy {
         let is_reviewer = b(meta, "isReviewer");
@@ -2210,9 +2239,10 @@ pub fn run_agent_cancellable(
     } else {
         (None, None)
     };
+    let wd = s(meta, "workdir");
     let mut c =
         crate::cleanup::scoped_command(run, &format!("agent-{attempt}"), &args[0], &args[1..]);
-    c.current_dir(s(meta, "workdir"))
+    c.current_dir(wd)
         .stdin(match prompt_file_stdin {
             Some(f) => Stdio::from(f),
             None => Stdio::piped(),
@@ -2237,7 +2267,10 @@ pub fn run_agent_cancellable(
         .env("DELEGATE_RUN_DIR", s(meta, "dir"));
     c.env("PI_DELEGATE_ACTIVE", "1");
     group(&mut c);
-    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    let spawn_prog = c.get_program().to_os_string();
+    let mut child = c
+        .spawn()
+        .map_err(|e| format_spawn_error(&spawn_prog, &args[0], wd, &e))?;
     let mut agy_stdin = if on_agy { child.stdin.take() } else { None };
     if let (Some(line), Some(ref mut stdin_pipe)) = (initial_agy_line, agy_stdin.as_mut()) {
         if stdin_pipe.write_all(line.as_bytes()).is_err() || stdin_pipe.flush().is_err() {
@@ -3615,5 +3648,33 @@ mod tests {
             true,
             &json!({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "hi"}})
         ));
+    }
+
+    #[test]
+    fn format_spawn_error_names_missing_workdir_or_executable() {
+        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let missing_dir = env::temp_dir().join(format!(
+            "delegate-nonexistent-wd-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let msg = format_spawn_error(
+            std::ffi::OsStr::new("pi"),
+            "pi",
+            &missing_dir.to_string_lossy(),
+            &not_found,
+        );
+        assert!(msg.contains("workdir does not exist"), "{msg}");
+        assert!(msg.contains(&missing_dir.to_string_lossy().to_string()), "{msg}");
+
+        let existing_dir = env::temp_dir();
+        let msg = format_spawn_error(
+            std::ffi::OsStr::new("/no/such/bin/pi"),
+            "/no/such/bin/pi",
+            &existing_dir.to_string_lossy(),
+            &not_found,
+        );
+        assert!(msg.contains("executable not found"), "{msg}");
+        assert!(msg.contains("/no/such/bin/pi"), "{msg}");
     }
 }

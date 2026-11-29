@@ -748,7 +748,8 @@ pub fn atomic_write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> Res<()> {
     let path = path.as_ref();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
         }
     }
     let tmp = atomic_tmp_path(path);
@@ -763,11 +764,15 @@ pub fn atomic_write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> Res<()> {
     })();
     if let Err(err) = res {
         let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
+        return Err(format!("failed to write {}: {err}", path.display()));
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
+        return Err(format!(
+            "failed to rename {} -> {}: {err}",
+            tmp.display(),
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -874,7 +879,8 @@ pub fn lock(path: &Path, exclusive: bool, nonblock: bool) -> io::Result<File> {
 }
 pub fn locked_file(path: &Path, content: &str) -> Res<File> {
     let tmp = atomic_tmp_path(path);
-    let mut f = lock(&tmp, true, false).map_err(|e| e.to_string())?;
+    let mut f = lock(&tmp, true, false)
+        .map_err(|e| format!("failed to lock {}: {e}", path.display()))?;
     let res = (|| -> io::Result<()> {
         f.set_len(0)?;
         f.write_all(content.as_bytes())?;
@@ -883,11 +889,15 @@ pub fn locked_file(path: &Path, content: &str) -> Res<File> {
     })();
     if let Err(err) = res {
         let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
+        return Err(format!("failed to write {}: {err}", path.display()));
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
+        return Err(format!(
+            "failed to rename {} -> {}: {err}",
+            tmp.display(),
+            path.display()
+        ));
     }
     Ok(f)
 }

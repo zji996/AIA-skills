@@ -59,6 +59,7 @@ pub struct HistoryEntry {
     pub map_source: String,
     pub map_base_commit: String,
     pub map_drifted_files: Vec<String>,
+    pub workdir_fallback: String,
 }
 
 impl HistoryEntry {
@@ -184,6 +185,9 @@ impl HistoryEntry {
                 obj.insert("mapBaseCommit".into(), json!(self.map_base_commit));
             }
             obj.insert("mapDriftedFiles".into(), json!(self.map_drifted_files));
+        }
+        if !self.workdir_fallback.is_empty() {
+            obj.insert("workdirFallback".into(), json!(self.workdir_fallback));
         }
         Value::Object(obj)
     }
@@ -718,6 +722,10 @@ fn build_finish_record(run: &Path) -> Option<(String, Value)> {
         };
         rec.insert("mapDriftedFiles".into(), json!(drifted));
     }
+    let workdir_fallback = s(&meta, "workdirFallback");
+    if !workdir_fallback.is_empty() {
+        rec.insert("workdirFallback".into(), json!(workdir_fallback));
+    }
     if !first_line.is_empty() {
         rec.insert("promptFirstLine".into(), json!(first_line));
     }
@@ -1042,6 +1050,9 @@ fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
                 }
                 if !s(&v, "sourceRoot").is_empty() {
                     entry.source_root = s(&v, "sourceRoot").to_string();
+                }
+                if !s(&v, "workdirFallback").is_empty() {
+                    entry.workdir_fallback = s(&v, "workdirFallback").to_string();
                 }
             }
             "apply" => {
@@ -2047,6 +2058,7 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         map_source,
         map_base_commit,
         map_drifted_files,
+        workdir_fallback,
     ) = if let Some(ref dir) = disk_dir {
         let meta = json(dir.join("meta.json"));
         let sum = json(dir.join("summary.json"));
@@ -2087,6 +2099,7 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         } else {
             strings(&meta["scout"]["driftedPaths"])
         };
+        let wf = s(&meta, "workdirFallback").to_string();
         (
             crate::worktree::display_info(dir, &meta),
             b(&sum, "interruptedByNow"),
@@ -2096,6 +2109,7 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             ms,
             mb,
             md,
+            wf,
         )
     } else {
         (
@@ -2107,6 +2121,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             hist.as_ref().map(|h| h.map_source.clone()).unwrap_or_default(),
             hist.as_ref().map(|h| h.map_base_commit.clone()).unwrap_or_default(),
             hist.as_ref().map(|h| h.map_drifted_files.clone()).unwrap_or_default(),
+            hist.as_ref()
+                .map(|h| h.workdir_fallback.clone())
+                .unwrap_or_default(),
         )
     };
 
@@ -2446,6 +2463,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             out["mapDriftedFiles"] = json!(map_drifted_files);
             out["mapDriftedCount"] = json!(map_drifted_files.len());
         }
+        if !workdir_fallback.is_empty() {
+            out["workdirFallback"] = json!(workdir_fallback);
+        }
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return Ok(0);
     }
@@ -2528,6 +2548,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             )
         };
         println!("探路：地图复用自 {map_source}{base_note} · {drift_note}");
+    }
+    if !workdir_fallback.is_empty() {
+        println!("{}", crate::launch::workdir_fallback_line(&workdir_fallback));
     }
 
     if !started_at.is_empty() || !finished_at.is_empty() {

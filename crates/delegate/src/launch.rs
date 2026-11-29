@@ -3537,8 +3537,131 @@ fn tree_source_warnings(extra: &Value) -> Vec<String> {
     }
     warnings
 }
+pub fn workdir_fallback_line(rel: &str) -> String {
+    format!("工作目录 {rel} 在工作区里不存在（未纳入 git），已改在工作区根目录启动")
+}
+
+pub(crate) fn worktree_rel_workdir(source: &Path, origin: &Path) -> Option<PathBuf> {
+    let rel = if let Ok(r) = origin.strip_prefix(source) {
+        r.to_path_buf()
+    } else {
+        let canon_src = fs::canonicalize(source).ok()?;
+        let canon_org = fs::canonicalize(origin).ok()?;
+        canon_org.strip_prefix(&canon_src).ok()?.to_path_buf()
+    };
+    (!rel.as_os_str().is_empty()).then_some(rel)
+}
+
+/// Predict whether `rel` (a non-empty relative path inside `source`) will exist as a directory
+/// inside the newly-prepared worktree for `tree` and `share`.
+fn worktree_subdir_will_exist(tree: &Value, source: &Path, rel: &Path, share: &[String]) -> bool {
+    let rel_str = rel.to_string_lossy();
+    let reconstructed = s(tree, "reconstructedTree");
+    if !reconstructed.is_empty() {
+        let rev_spec = format!("{reconstructed}:{}", rel_str.replace('\\', "/"));
+        if git(source, &["cat-file", "-e", &rev_spec]).is_ok() {
+            return true;
+        }
+        let arch_str = s(tree, "reconstructedArchive");
+        if !arch_str.is_empty() {
+            let manifest = json(Path::new(arch_str).join("manifest.json"));
+            for file in strings(&manifest["files"]) {
+                if Path::new(&file).starts_with(rel) {
+                    return true;
+                }
+            }
+        }
+    } else {
+        let pathspec = format!(":(literal){rel_str}");
+        if let Ok(out) = git(
+            source,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                &pathspec,
+            ],
+        ) {
+            if !out.is_empty() {
+                return true;
+            }
+        }
+    }
+    for key in ["copy", "link"] {
+        if let Some(items) = tree["config"][key].as_array() {
+            for item in items.iter().filter_map(Value::as_str) {
+                let item_path = Path::new(item);
+                let src_item = source.join(item_path);
+                if (src_item.exists() || src_item.is_symlink())
+                    && (rel.starts_with(item_path) || item_path.starts_with(rel))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    for item in share {
+        let item_abs = Path::new(item);
+        if !item_abs.exists() && !item_abs.is_symlink() {
+            continue;
+        }
+        if let Some(item_rel) = worktree_rel_workdir(source, item_abs) {
+            if rel.starts_with(&item_rel) || item_rel.starts_with(rel) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the relative workdir for a worktree run and decide whether it must fall back to the
+/// worktree root because the subdirectory will not exist in the checked-out worktree.
+/// Returns `(effective_rel_for_wd, fallback_rel_if_missing)`.
+pub(crate) fn resolve_worktree_subdir(
+    tree: &Value,
+    workdir: &Path,
+    share: &[String],
+) -> (PathBuf, Option<String>) {
+    if !tree.is_object() {
+        return (PathBuf::new(), None);
+    }
+    let source = Path::new(s(tree, "source"));
+    if source.as_os_str().is_empty() {
+        return (PathBuf::new(), None);
+    }
+    let origin = if tree["in"].is_string() && s(tree, "reconstructedTree").is_empty() {
+        let sw = s(tree, "sourceWorkdir");
+        if !sw.is_empty() {
+            Path::new(sw)
+        } else {
+            workdir
+        }
+    } else {
+        workdir
+    };
+    let Some(rel) = worktree_rel_workdir(source, origin) else {
+        return (PathBuf::new(), None);
+    };
+    if worktree_subdir_will_exist(tree, source, &rel, share) {
+        (rel, None)
+    } else {
+        (PathBuf::new(), Some(rel.to_string_lossy().into_owned()))
+    }
+}
+
 /// Queued tasks claim pool slots only after admission, under the start lock.
-pub fn allocate_tree(tree: &mut Value, wd: &mut PathBuf, workdir: &Path, run: &Path, mode: &str) {
+/// Returns `Some(relative_path)` if the workdir fell back to the worktree root.
+pub fn allocate_tree(
+    tree: &mut Value,
+    wd: &mut PathBuf,
+    workdir: &Path,
+    run: &Path,
+    mode: &str,
+    share: &[String],
+) -> Option<String> {
     if tree.is_object() && s(tree, "path").is_empty() {
         let slots = tree["config"]["pool"].as_u64().unwrap_or(0);
         let slot = (mode == "write" && slots > 0 && tree["in"].is_null())
@@ -3564,17 +3687,15 @@ pub fn allocate_tree(tree: &mut Value, wd: &mut PathBuf, workdir: &Path, run: &P
             tree["claimedBy"] = json!(run.file_name().unwrap_or_default().to_string_lossy());
         }
         tree["path"] = json!(path);
-        let origin = if tree["in"].is_string() && s(tree, "reconstructedTree").is_empty() {
-            Path::new(s(tree, "sourceWorkdir"))
+        let (rel, fallback) = resolve_worktree_subdir(tree, workdir, share);
+        *wd = if rel.as_os_str().is_empty() {
+            path
         } else {
-            workdir
+            path.join(rel)
         };
-        *wd = path.join(
-            origin
-                .strip_prefix(s(tree, "source"))
-                .unwrap_or(Path::new("")),
-        );
+        return fallback;
     }
+    None
 }
 pub fn launch(
     mut o: Options,
@@ -4196,8 +4317,40 @@ pub fn launch(
     }
     let mut tree = extra["worktree"].clone();
     let mut wd = workdir.to_path_buf();
+    // Only an already-allocated worktree (e.g. `reply` reusing its parent's checkout) skips
+    // `worktree::prepare`; newly allocated trees and newly claimed pool slots are reset/checked
+    // out by `_supervise`, so inspecting their stale on-disk directory here would misclassify
+    // newly tracked subdirectories in a reused pool slot.
+    let reused_existing_tree = tree.is_object() && !s(&tree, "path").is_empty();
+    let mut workdir_fallback: Option<String> = None;
     if !deferred && !scout_first {
-        allocate_tree(&mut tree, &mut wd, workdir, &run, mode);
+        workdir_fallback = allocate_tree(&mut tree, &mut wd, workdir, &run, mode, &o.share);
+    } else if tree.is_object() && s(&tree, "path").is_empty() {
+        let (_, fb) = resolve_worktree_subdir(&tree, workdir, &o.share);
+        workdir_fallback = fb;
+    }
+    if reused_existing_tree && workdir_fallback.is_none() {
+        let wt_path_str = s(&tree, "path");
+        if !wt_path_str.is_empty() && !wd.is_dir() && Path::new(wt_path_str).is_dir() {
+            let wt_path = Path::new(wt_path_str);
+            let rel = worktree_rel_workdir(wt_path, &wd)
+                .or_else(|| {
+                    let src = s(&tree, "source");
+                    let sw = s(&tree, "sourceWorkdir");
+                    (!src.is_empty() && !sw.is_empty())
+                        .then(|| worktree_rel_workdir(Path::new(src), Path::new(sw)))
+                        .flatten()
+                })
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|r| !r.is_empty());
+            wd = wt_path.to_path_buf();
+            workdir_fallback = rel;
+        }
+    }
+    if let Some(ref rel) = workdir_fallback {
+        if !b(extra, "scoutForWrite") {
+            eprintln!("{}", workdir_fallback_line(rel));
+        }
     }
     let run_id = run.file_name().unwrap_or_default().to_string_lossy();
     let claimed_slot = b(&tree, "pooled") && s(&tree, "claimedBy") == run_id;
@@ -4270,6 +4423,9 @@ pub fn launch(
     }
     if b(extra, "replyNow") {
         meta["replyNow"] = json!(true);
+    }
+    if let Some(ref rel) = workdir_fallback {
+        meta["workdirFallback"] = json!(rel);
     }
     // A forked session continues on the executable that wrote it: Pi and rpi
     // keep different session formats.
@@ -4599,8 +4755,11 @@ pub fn launch(
         None
     };
     touch(run.join("events.jsonl"));
-    let log = File::create(run.join("supervisor.log")).map_err(|e| e.to_string())?;
-    let mut c = Command::new(script());
+    let supervisor_log = run.join("supervisor.log");
+    let log = File::create(&supervisor_log)
+        .map_err(|e| format!("failed to create {}: {e}", supervisor_log.display()))?;
+    let supervisor_bin = script();
+    let mut c = Command::new(&supervisor_bin);
     c.arg("_supervise")
         .arg(&run)
         .stdin(Stdio::null())
@@ -4611,9 +4770,13 @@ pub fn launch(
     let mut child = match c.spawn() {
         Ok(child) => child,
         Err(error) => {
+            let msg = format!(
+                "failed to spawn supervisor {}: {error}",
+                supervisor_bin.display()
+            );
             rollback.armed = false;
-            fail_launch(&run, &error.to_string())?;
-            return Err(error.to_string());
+            fail_launch(&run, &msg)?;
+            return Err(msg);
         }
     };
     if let Some(startup_timeout) = explicit_startup_timeout {
@@ -5032,6 +5195,73 @@ mod purpose_tests {
         assert!(resolved_run
             .source_roots
             .contains(&scout_wd.to_string_lossy().into_owned()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_worktree_subdir_detects_ignored_empty_tracked_and_managed_dirs() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-workdir-fallback-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]).unwrap();
+        git(&dir, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&dir, &["config", "user.name", "Test"]).unwrap();
+
+        fs::write(dir.join(".gitignore"), ".local/\n").unwrap();
+        fs::create_dir_all(dir.join("tracked/sub")).unwrap();
+        fs::write(dir.join("tracked/sub/a.txt"), "ok\n").unwrap();
+        git(&dir, &["add", ".gitignore", "tracked/sub/a.txt"]).unwrap();
+        git(&dir, &["commit", "-q", "-m", "init"]).unwrap();
+
+        let ignored = dir.join(".local/plan/settings-audit");
+        fs::create_dir_all(&ignored).unwrap();
+        fs::write(ignored.join("notes.md"), "plan\n").unwrap();
+
+        let empty_untracked = dir.join("scratch/empty");
+        fs::create_dir_all(&empty_untracked).unwrap();
+
+        let untracked_with_file = dir.join("scratch/with-file");
+        fs::create_dir_all(&untracked_with_file).unwrap();
+        fs::write(untracked_with_file.join("x.txt"), "hi\n").unwrap();
+
+        let base_tree = json!({
+            "source": dir,
+            "sourceWorkdir": ignored,
+            "config": {"copy": [], "link": []}
+        });
+        let (rel, fb) = resolve_worktree_subdir(&base_tree, &ignored, &[]);
+        assert!(rel.as_os_str().is_empty());
+        assert_eq!(fb.as_deref(), Some(".local/plan/settings-audit"));
+
+        let (rel, fb) = resolve_worktree_subdir(&base_tree, &empty_untracked, &[]);
+        assert!(rel.as_os_str().is_empty());
+        assert_eq!(fb.as_deref(), Some("scratch/empty"));
+
+        let (rel, fb) = resolve_worktree_subdir(&base_tree, &dir.join("tracked/sub"), &[]);
+        assert_eq!(rel, PathBuf::from("tracked/sub"));
+        assert!(fb.is_none());
+
+        let (rel, fb) = resolve_worktree_subdir(&base_tree, &untracked_with_file, &[]);
+        assert_eq!(rel, PathBuf::from("scratch/with-file"));
+        assert!(fb.is_none());
+
+        let copied_tree = json!({
+            "source": dir,
+            "sourceWorkdir": ignored,
+            "config": {"copy": [".local"], "link": []}
+        });
+        let (rel, fb) = resolve_worktree_subdir(&copied_tree, &ignored, &[]);
+        assert_eq!(rel, PathBuf::from(".local/plan/settings-audit"));
+        assert!(fb.is_none());
+
+        let shared = vec![dir.join(".local").to_string_lossy().into_owned()];
+        let (rel, fb) = resolve_worktree_subdir(&base_tree, &ignored, &shared);
+        assert_eq!(rel, PathBuf::from(".local/plan/settings-audit"));
+        assert!(fb.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

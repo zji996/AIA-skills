@@ -1749,19 +1749,34 @@ fn prepare_run_in_supervisor(run: &Path, meta: &mut Value) -> Res<()> {
         let source = PathBuf::from(s(&meta["pendingFork"], "source"));
         let target = PathBuf::from(s(&meta["pendingFork"], "target"));
         if !source.is_file() {
-            return Err("missing parent session".into());
+            return Err(format!("missing parent session: {}", source.display()));
         }
         if let Some(dir) = target.parent() {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
         }
-        fs::copy(&source, &target).map_err(|e| e.to_string())?;
+        fs::copy(&source, &target).map_err(|e| {
+            format!(
+                "failed to copy {} -> {}: {e}",
+                source.display(),
+                target.display()
+            )
+        })?;
         let beside = |path: &Path| {
             let mut name = path.as_os_str().to_owned();
             name.push(".progress.jsonl");
             PathBuf::from(name)
         };
-        if beside(&source).is_file() {
-            fs::copy(beside(&source), beside(&target)).map_err(|e| e.to_string())?;
+        let beside_src = beside(&source);
+        if beside_src.is_file() {
+            let beside_dst = beside(&target);
+            fs::copy(&beside_src, &beside_dst).map_err(|e| {
+                format!(
+                    "failed to copy {} -> {}: {e}",
+                    beside_src.display(),
+                    beside_dst.display()
+                )
+            })?;
         }
         if let Some(obj) = meta.as_object_mut() {
             obj.remove("pendingFork");
@@ -2647,6 +2662,9 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
             Err(e) => Some(clip(&format!("worktree setup failed: {e}"), 300)),
         };
     }
+    if setup_error.is_none() && meta["worktree"].is_object() {
+        ensure_worktree_workdir_exists(run, &mut meta)?;
+    }
     if setup_error.is_none() {
         crate::deny::prepare(&meta, run)?;
     }
@@ -3002,18 +3020,27 @@ fn admit_waiting(run: &Path, meta: &mut Value) -> Res<bool> {
             meta["startedEpoch"] = json!(epoch() as i64);
             meta["startedAt"] = json!(iso());
             write_json(run.join("meta.json"), meta)?;
-            fs::remove_file(run.join(".waiting")).map_err(|e| e.to_string())?;
+            let waiting_file = run.join(".waiting");
+            fs::remove_file(&waiting_file)
+                .map_err(|e| format!("failed to remove {}: {e}", waiting_file.display()))?;
             drop(state_guard);
             // Claim worktree pool slot outside `.state.lock` under `PoolClaim`.
             let origin = PathBuf::from(s(meta, "workdir"));
             let mut wd = origin.clone();
             let mut tree = meta["worktree"].clone();
-            launch::allocate_tree(&mut tree, &mut wd, &origin, run, s(meta, "mode"));
+            let share = strings(&meta["share"]);
+            let fallback =
+                launch::allocate_tree(&mut tree, &mut wd, &origin, run, s(meta, "mode"), &share);
             if tree.is_object() && s(&meta["worktree"], "path").is_empty() {
                 meta["top"] = tree["path"].clone();
             }
             meta["workdir"] = json!(wd);
             meta["worktree"] = tree;
+            if let Some(rel) = fallback {
+                if s(meta, "workdirFallback").is_empty() {
+                    meta["workdirFallback"] = json!(rel);
+                }
+            }
             write_json(run.join("meta.json"), meta)?;
             crate::events::emit(
                 &crate::events::run_id_for(run, meta),
@@ -3031,6 +3058,35 @@ fn admit_waiting(run: &Path, meta: &mut Value) -> Res<bool> {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+fn ensure_worktree_workdir_exists(run: &Path, meta: &mut Value) -> Res<()> {
+    let wt_path_str = s(&meta["worktree"], "path").to_string();
+    let wd_str = s(meta, "workdir").to_string();
+    if wt_path_str.is_empty() || wd_str.is_empty() {
+        return Ok(());
+    }
+    let wt_path = Path::new(&wt_path_str);
+    let wd = Path::new(&wd_str);
+    if wd.is_dir() || !wt_path.is_dir() {
+        return Ok(());
+    }
+    let rel = launch::worktree_rel_workdir(wt_path, wd)
+        .or_else(|| {
+            let src = s(&meta["worktree"], "source");
+            let sw = s(&meta["worktree"], "sourceWorkdir");
+            (!src.is_empty() && !sw.is_empty())
+                .then(|| launch::worktree_rel_workdir(Path::new(src), Path::new(sw)))
+                .flatten()
+        })
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    meta["workdir"] = json!(wt_path_str);
+    if !rel.is_empty() && s(meta, "workdirFallback").is_empty() {
+        meta["workdirFallback"] = json!(&rel);
+    }
+    write_json(run.join("meta.json"), meta)?;
+    Ok(())
+}
+
 pub fn supervise(run: &Path) -> Res<()> {
     let setup = (|| -> Res<(File, File)> {
         if cfg!(debug_assertions) {
@@ -3041,12 +3097,12 @@ pub fn supervise(run: &Path) -> Res<()> {
             }
         }
         crate::cleanup::probe_systemd();
-        let life = locked_file(
-            &run.join("supervisor.lock"),
-            &std::process::id().to_string(),
-        )?;
-        write(run.join("pid"), std::process::id().to_string())?;
-        let signals = lane::supervisor_signal_pipe().map_err(|e| e.to_string())?;
+        let lock_path = run.join("supervisor.lock");
+        let life = locked_file(&lock_path, &std::process::id().to_string())?;
+        let pid_path = run.join("pid");
+        write(&pid_path, std::process::id().to_string())?;
+        let signals = lane::supervisor_signal_pipe()
+            .map_err(|e| format!("failed to create supervisor signal pipe: {e}"))?;
         Ok((life, signals))
     })();
     let (_life, mut signals) = match setup {
