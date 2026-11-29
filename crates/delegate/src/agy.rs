@@ -172,6 +172,19 @@ pub fn effort(thinking: &str) -> Option<&'static str> {
     }
 }
 
+/// agy (since 1.5.20) lists each model once per effort (`gemini-4-neon-high`) and rejects
+/// `--effort` on the bare name, so the level goes into the id. An id that already ends in
+/// a level is passed as written.
+pub fn with_effort(model: &str, level: Option<&str>) -> String {
+    let suffixed = ["low", "medium", "high", "xhigh", "max"]
+        .iter()
+        .any(|l| model.ends_with(&format!("-{l}")));
+    match level {
+        Some(level) if !suffixed => format!("{model}-{level}"),
+        _ => model.to_string(),
+    }
+}
+
 /// Validates an `agy.agent` name: non-empty, no whitespace or control characters.
 pub fn validate_agent(name: &str) -> Res<()> {
     if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -232,10 +245,10 @@ pub fn command(meta: &Value, conversation: Option<&str>) -> Vec<String> {
         a.extend(["--agent".into(), agent.into()]);
     }
     let model = model_id(s(meta, "model"));
+    let level = effort(s(meta, "thinking"));
     if !model.is_empty() {
-        a.extend(["--model".into(), model.into()]);
-    }
-    if let Some(level) = effort(s(meta, "thinking")) {
+        a.extend(["--model".into(), with_effort(model, level)]);
+    } else if let Some(level) = level {
         a.extend(["--effort".into(), level.into()]);
     }
     if let Some(id) = conversation.filter(|id| !id.is_empty()) {
@@ -562,14 +575,24 @@ mod tests {
                 "--dangerously-skip-permissions",
                 "--disable-slash-commands",
                 "--model",
-                "gemini-4-neon",
-                "--effort",
-                "high",
+                "gemini-4-neon-high",
                 "--conversation",
                 "c-1"
             ]
         );
         assert!(!command(&json!({"model":"agy/m"}), None).contains(&"--conversation".into()));
+    }
+
+    #[test]
+    fn effort_goes_into_the_model_id_unless_already_there() {
+        let id = |model: &str, thinking: &str| {
+            let c = command(&json!({"model": model, "thinking": thinking}), None);
+            assert!(!c.contains(&"--effort".into()));
+            c[c.iter().position(|x| x == "--model").unwrap() + 1].clone()
+        };
+        assert_eq!(id("agy/gemini-4-hydrogen", "xhigh"), "gemini-4-hydrogen-xhigh");
+        assert_eq!(id("agy/gemini-4-neon-medium", "high"), "gemini-4-neon-medium");
+        assert_eq!(id("agy/gemini-4-neon", ""), "gemini-4-neon");
     }
 
     #[test]

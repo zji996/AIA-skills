@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：适配 agy 1.5.20 的模型目录——同一模型按档位分别列出（`gemini-4-neon-high`），裸名加 `--effort` 会被拒（`--effort is not supported for model`）；派发与探测改为把 thinking 档位并进模型名，已带档位的模型名原样传，不再单独传 `--effort`。
+
 - `delegate`：修复续作链旧轮次被误判为已合入/已交付的 bug：`run_applied:`、`work_applied:`（`--after-applied <Wxx>`）、`run_delivered:`（`--after-delivered`）与 DAG 队列均统一沿续作链追到最新一轮，旧轮次（含已 `reply` 自动转 `done` 的物化工作项、已有 `repliedAt`/`repliedBy` 或传播 `.applied` 的旧轮次）永不单独满足前置或触发 `detect_applied`；`delegate show` 与 `history` 对被续作轮次显示「已续作 → `<新 run>`」而非「已交付/已合入」。
 
 - `delegate`：审查卡与 `status`/`events` 改动统计开启 `git diff -M -C -l0` 重命名/复制检测（整目录搬家按 rename 仅计内容差异行数并在有重命名时标 `含重命名 N`，合入/冲突/保护路径仍保留 `--no-renames`）；审查卡按代码 / 测试 / 快照与 fixtures（`*.golden.*`、`FIXTURES/`、`__snapshots__`）/ 生成物（`src/generated/`、lockfile 及 `generated.paths`）/ 文档拆开统计，首行仅报「代码 +a/-b（测试 +c/-d）」，其余折叠入「4. 其余改动」，支持仓库 `.delegate.json` 配置 `diffCategories`（含 `extra` 自定义标签如生成翻译）补充；风险规则（模型可见文字、大段删除、测试减弱等）跳过纯重命名/复制及仅版本号搬家的文件，只报实质内容变动行。
