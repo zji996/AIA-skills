@@ -67,6 +67,10 @@ for i, a in enumerate(argv):
         model = argv[i + 1]
     elif a == '--conversation' and i + 1 < len(argv):
         conv_in = argv[i + 1]
+for _lvl in ('xhigh', 'medium', 'high', 'low', 'max'):
+    if model.endswith('-' + _lvl):
+        model = model[:-len(_lvl) - 1]
+        break
 
 raw_in = sys.stdin.readline()
 msg = json.loads(raw_in.strip().splitlines()[-1]) if raw_in.strip() else {{}}
