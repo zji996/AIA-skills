@@ -2293,48 +2293,152 @@ fn apply_scout_summary(meta: &Value, sum: &mut Value) {
     sum["scout"] = scout.clone();
 }
 
-/// Execute the scouting phase for a two-step write run:
+/// Settle the result of a waited-upon shared `--map <active-scout|review>` run once it exits.
+/// Never modifies or consumes the shared scout run.
+/// Returns `Ok(Some(note))` when the shared map is valid and adopted;
+/// returns `Ok(None)` when the write run has been fail-closed (`state = "failed"`) per P7.
+fn settle_shared_map_wait(
+    run: &Path,
+    meta: &mut Value,
+    scout_dir: &Path,
+    scout_id: &str,
+    source_repo: &Path,
+    phase_start: f64,
+) -> Res<Option<String>> {
+    let map_source = {
+        let ms = s(meta, "mapSource");
+        if !ms.is_empty() {
+            ms.to_string()
+        } else {
+            scout_id.to_string()
+        }
+    };
+    let scout_read_dir = if scout_dir.is_dir() {
+        scout_dir.to_path_buf()
+    } else {
+        let archived = cache_dir().join("archive").join(scout_id).join("record");
+        if archived.is_dir() {
+            archived
+        } else {
+            scout_dir.to_path_buf()
+        }
+    };
+    let scout_state = runs::state(&scout_read_dir);
+    let scout_meta = json(scout_read_dir.join("meta.json"));
+    let scout_sum = json(scout_read_dir.join("summary.json"));
+    let scout_result = read(scout_read_dir.join("result.md"));
+    let scout_policy_refused = b(&scout_sum, "policyRefused")
+        || b(&scout_sum, "policyRefusal")
+        || crate::agy::is_policy_refusal(&scout_result);
+
+    if !["answered", "delivered"].contains(&scout_state.as_str())
+        || scout_result.trim().is_empty()
+        || scout_policy_refused
+    {
+        let err_msg = if scout_policy_refused {
+            format!("共享地图来源 {map_source} 被内容策略拦截，无法复用")
+        } else if !["answered", "delivered"].contains(&scout_state.as_str()) {
+            format!("共享地图来源 {map_source} 未正常完成（状态：{scout_state}），无法复用")
+        } else {
+            format!("共享地图来源 {map_source} 未产出有效结果（result.md 为空），无法复用")
+        };
+        let _ = crate::pending_reply::close_scouting_channel(run);
+        let _ = fs::remove_file(run.join(".scouting"));
+        meta["phase"] = json!("finished");
+        meta["scout"] = json!({
+            "run": scout_id,
+            "status": "failed",
+            "reused": true,
+            "mapSource": map_source,
+            "mapSourceKind": "run",
+            "error": err_msg,
+        });
+        write_meta_preserving_caller(run, meta)?;
+        let mut sum = json!({
+            "state": "failed",
+            "error": err_msg,
+            "elapsedSeconds": (epoch() - phase_start).max(0.0) as i64,
+            "turns": 0,
+            "files": [],
+        });
+        apply_scout_summary(meta, &mut sum);
+        finish_run(run, sum, 1)?;
+        return Ok(None);
+    }
+
+    write(run.join("scout-map.md"), &scout_result)?;
+    let map_base = crate::scout_first::resolve_map_base_commit(
+        &scout_read_dir,
+        None,
+        &scout_meta,
+        source_repo.is_dir().then_some(source_repo),
+    );
+    if !map_base.is_empty() {
+        meta["mapBaseCommit"] = json!(&map_base);
+    }
+    let mut source_roots = strings(&meta["scout"]["sourceRoots"]);
+    for root in crate::scout_first::collect_map_source_roots(&scout_meta) {
+        if !root.is_empty() && !source_roots.contains(&root) {
+            source_roots.push(root);
+        }
+    }
+    let map_abs = run
+        .join("scout-map.md")
+        .canonicalize()
+        .unwrap_or_else(|_| run.join("scout-map.md"));
+    let mut scout_doc = json!({
+        "run": scout_id,
+        "status": "accepted",
+        "reused": true,
+        "mapSource": map_source,
+        "mapSourceKind": "run",
+        "mapPath": map_abs,
+    });
+    if !map_base.is_empty() {
+        scout_doc["mapBaseCommit"] = json!(&map_base);
+    }
+    if !source_roots.is_empty() {
+        scout_doc["sourceRoots"] = json!(source_roots);
+    }
+    meta["scout"] = scout_doc;
+    Ok(Some(scout_result.trim().to_string()))
+}
+
+/// Execute the scouting phase for a two-step write run (or shared `--map <active-run>` wait):
 /// wait for the read-only scout run, loosely scan paths & record git blob SHAs against the
 /// scout's own snapshot tree (before marking scout consumed), save `scout-map.md`, enter
 /// `question` state when scout asks the controller to decide, or transition to writer admission.
-/// Returns `Ok(Some(()))` if the write run has already finished (stopped or question);
+/// For shared `--map` waits (`meta["mapSource"]` non-empty), never stop or consume the shared
+/// scout run, and fail-closed per P7 if the shared scout fails, stops, or yields no valid result.
+/// Returns `Ok(Some(()))` if the write run has already finished (stopped, failed, or question);
 /// returns `Ok(None)` to proceed with writer execution.
 fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
     let phase_start = epoch();
     let scout_dir = PathBuf::from(s(meta, "scoutRunDir"));
     let scout_id = s(meta, "scoutRun").to_string();
+    let is_shared_map = !s(meta, "mapSource").is_empty();
 
     while runs::active(&runs::state(&scout_dir)) {
         if lane::stopped() {
-            stop_scout_run(&scout_dir);
+            if !is_shared_map {
+                stop_scout_run(&scout_dir);
+            }
+            let _ = crate::pending_reply::close_scouting_channel(run);
             let _ = fs::remove_file(run.join(".scouting"));
-            finish_run(run, json!({"state":"stopped","scoutRun":scout_id}), 1)?;
+            let mut sum = json!({"state":"stopped","scoutRun":scout_id});
+            apply_scout_summary(meta, &mut sum);
+            finish_run(run, sum, 1)?;
             return Ok(Some(()));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     if lane::stopped() {
+        let _ = crate::pending_reply::close_scouting_channel(run);
         let _ = fs::remove_file(run.join(".scouting"));
-        finish_run(run, json!({"state":"stopped","scoutRun":scout_id}), 1)?;
+        let mut sum = json!({"state":"stopped","scoutRun":scout_id});
+        apply_scout_summary(meta, &mut sum);
+        finish_run(run, sum, 1)?;
         return Ok(Some(()));
-    }
-
-    // Read scout artifacts and inspect its own snapshot tree BEFORE calling `mark_scout_consumed`,
-    // so concurrent GC cannot reclaim the scout worktree while we read files/blobs from it.
-    let scout_state = runs::state(&scout_dir);
-    let scout_meta = json(scout_dir.join("meta.json"));
-    let scout_sum = json(scout_dir.join("summary.json"));
-    let scout_result = read(scout_dir.join("result.md"));
-    let scout_tokens = if scout_sum["tokens"]
-        .as_object()
-        .is_some_and(|o| !o.is_empty())
-    {
-        scout_sum["tokens"].clone()
-    } else {
-        Value::Null
-    };
-    if !scout_result.trim().is_empty() {
-        let _ = write(run.join("scout-map.md"), &scout_result);
     }
 
     let source_repo = {
@@ -2345,33 +2449,6 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
             PathBuf::from(s(meta, "workdir"))
         }
     };
-    let scout_wt = PathBuf::from(s(&scout_meta["worktree"], "path"));
-    let scout_tree = s(&scout_meta["base"], "tree").to_string();
-    let tree_source = if !scout_wt.as_os_str().is_empty() && scout_wt.is_dir() {
-        crate::scout_first::TreeSource::Dir(&scout_wt)
-    } else if !scout_tree.is_empty() && source_repo.is_dir() {
-        crate::scout_first::TreeSource::GitTree {
-            repo: &source_repo,
-            tree: &scout_tree,
-        }
-    } else {
-        crate::scout_first::TreeSource::Dir(&source_repo)
-    };
-
-    let mut root_bufs: Vec<PathBuf> = Vec::new();
-    for p in [&scout_wt, &source_repo] {
-        if !p.as_os_str().is_empty() {
-            if !root_bufs.contains(p) {
-                root_bufs.push(p.clone());
-            }
-            if let Ok(canon) = fs::canonicalize(p) {
-                if !root_bufs.contains(&canon) {
-                    root_bufs.push(canon);
-                }
-            }
-        }
-    }
-    let strip_roots: Vec<&Path> = root_bufs.iter().map(PathBuf::as_path).collect();
 
     let prompt_md = read(run.join("prompt.md"));
     let split = meta["scoutPromptSplit"]
@@ -2385,117 +2462,172 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
     };
     let mut accepted_note: Option<String> = None;
 
-    if !["answered", "delivered"].contains(&scout_state.as_str())
-        || scout_result.trim().is_empty()
-        || b(&scout_sum, "policyRefusal")
-    {
-        mark_scout_consumed(&scout_dir);
-        let (code, reason) = if b(&scout_sum, "policyRefusal") {
-            ("policy_refusal", "探路被内容策略拦截".to_string())
-        } else if !["answered", "delivered"].contains(&scout_state.as_str()) {
-            ("scout_failed", format!("探路失败（{scout_state}）"))
-        } else {
-            ("empty_map", "探路输出为空".to_string())
-        };
-        emit_scout_map_dropped(run, meta, &scout_id, code, &reason, &[]);
-        meta["scout"] = json!({
-            "run": scout_id,
-            "status": "dropped",
-            "dropCode": code,
-            "dropReason": reason,
-            "dropDetails": [],
-            "tokens": scout_tokens,
-        });
+    if is_shared_map {
+        match settle_shared_map_wait(run, meta, &scout_dir, &scout_id, &source_repo, phase_start)? {
+            Some(note) => accepted_note = Some(note),
+            None => return Ok(Some(())),
+        }
     } else {
-        let brief_has_existing = crate::scout_first::brief_has_existing_paths(
-            &orig_brief_owned,
-            &tree_source,
-            &strip_roots,
-        );
-        let outcome = crate::scout_first::evaluate_map(
-            &scout_result,
-            &tree_source,
-            &strip_roots,
-            brief_has_existing,
-        );
-        let writer_run_id = crate::events::run_id_for(run, meta);
-        match outcome {
-            crate::scout_first::MapOutcome::Dropped {
-                code,
-                reason,
-                details,
-                blobs,
-            } => {
-                mark_scout_consumed(&scout_dir);
-                emit_scout_map_dropped(run, meta, &scout_id, code, &reason, &details);
-                meta["scout"] = json!({
-                    "run": scout_id,
-                    "status": "dropped",
-                    "dropCode": code,
-                    "dropReason": reason,
-                    "dropDetails": details,
-                    "blobs": blobs,
-                    "tokens": scout_tokens,
-                });
+        // Read scout artifacts and inspect its own snapshot tree BEFORE calling `mark_scout_consumed`,
+        // so concurrent GC cannot reclaim the scout worktree while we read files/blobs from it.
+        let scout_state = runs::state(&scout_dir);
+        let scout_meta = json(scout_dir.join("meta.json"));
+        let scout_sum = json(scout_dir.join("summary.json"));
+        let scout_result = read(scout_dir.join("result.md"));
+        let scout_tokens = if scout_sum["tokens"]
+            .as_object()
+            .is_some_and(|o| !o.is_empty())
+        {
+            scout_sum["tokens"].clone()
+        } else {
+            Value::Null
+        };
+        if !scout_result.trim().is_empty() {
+            let _ = write(run.join("scout-map.md"), &scout_result);
+        }
+
+        let scout_wt = PathBuf::from(s(&scout_meta["worktree"], "path"));
+        let scout_tree = s(&scout_meta["base"], "tree").to_string();
+        let tree_source = if !scout_wt.as_os_str().is_empty() && scout_wt.is_dir() {
+            crate::scout_first::TreeSource::Dir(&scout_wt)
+        } else if !scout_tree.is_empty() && source_repo.is_dir() {
+            crate::scout_first::TreeSource::GitTree {
+                repo: &source_repo,
+                tree: &scout_tree,
             }
-            crate::scout_first::MapOutcome::Accepted {
-                note,
-                is_question,
-                check,
-            } => {
-                let will_ask = is_question || b(&scout_sum, "question");
-                mark_scout_consumed_by(
-                    &scout_dir,
-                    (!writer_run_id.is_empty()).then_some(writer_run_id.as_str()),
-                    !will_ask,
-                );
-                let map_abs = run
-                    .join("scout-map.md")
-                    .canonicalize()
-                    .unwrap_or_else(|_| run.join("scout-map.md"));
-                let paths_total = check.existing_paths.len() + check.missing_paths.len();
-                let mut scout_doc = json!({
-                    "run": scout_id,
-                    "status": "accepted",
-                    "pathsTotal": paths_total,
-                    "existingPaths": check.existing_paths.len(),
-                    "blobs": check.blobs,
-                    "tokens": scout_tokens,
-                    "mapPath": map_abs,
-                });
-                if !check.missing_paths.is_empty() {
-                    scout_doc["missingPaths"] = json!(check.missing_paths);
+        } else {
+            crate::scout_first::TreeSource::Dir(&source_repo)
+        };
+
+        let mut root_bufs: Vec<PathBuf> = Vec::new();
+        for p in [&scout_wt, &source_repo] {
+            if !p.as_os_str().is_empty() {
+                if !root_bufs.contains(p) {
+                    root_bufs.push(p.clone());
                 }
-                meta["scout"] = scout_doc;
-                if will_ask {
-                    let run_id = crate::events::run_id_for(run, meta);
-                    meta["scoutQuestion"] = json!(true);
-                    meta["scoutNote"] = json!(&note);
-                    meta["scoutMapPath"] = json!(&map_abs);
-                    meta["phase"] = json!("finished");
-                    write_meta_preserving_caller(run, meta)?;
-                    let q_text = format!(
-                        "{}\n\n回复后起写手：delegate reply {run_id} \"<修正或决定>\"\n",
-                        note.trim()
-                    );
-                    write(run.join("result.md"), &q_text)?;
-                    let _ = crate::pending_reply::close_scouting_channel(run);
-                    let mut sum = json!({
-                        "state": "answered",
-                        "question": true,
-                        "scoutQuestion": true,
-                        "elapsedSeconds": (epoch() - phase_start).max(0.0) as i64,
-                        "turns": 0,
-                        "files": [],
-                        "preEditSteps": 0,
+                if let Ok(canon) = fs::canonicalize(p) {
+                    if !root_bufs.contains(&canon) {
+                        root_bufs.push(canon);
+                    }
+                }
+            }
+        }
+        let strip_roots: Vec<&Path> = root_bufs.iter().map(PathBuf::as_path).collect();
+
+        let scout_policy_refused =
+            b(&scout_sum, "policyRefused") || b(&scout_sum, "policyRefusal");
+        if !["answered", "delivered"].contains(&scout_state.as_str())
+            || scout_result.trim().is_empty()
+            || scout_policy_refused
+        {
+            mark_scout_consumed(&scout_dir);
+            let (code, reason) = if scout_policy_refused {
+                ("policy_refusal", "探路被内容策略拦截".to_string())
+            } else if !["answered", "delivered"].contains(&scout_state.as_str()) {
+                ("scout_failed", format!("探路失败（{scout_state}）"))
+            } else {
+                ("empty_map", "探路输出为空".to_string())
+            };
+            emit_scout_map_dropped(run, meta, &scout_id, code, &reason, &[]);
+            meta["scout"] = json!({
+                "run": scout_id,
+                "status": "dropped",
+                "dropCode": code,
+                "dropReason": reason,
+                "dropDetails": [],
+                "tokens": scout_tokens,
+            });
+        } else {
+            let brief_has_existing = crate::scout_first::brief_has_existing_paths(
+                &orig_brief_owned,
+                &tree_source,
+                &strip_roots,
+            );
+            let outcome = crate::scout_first::evaluate_map(
+                &scout_result,
+                &tree_source,
+                &strip_roots,
+                brief_has_existing,
+            );
+            let writer_run_id = crate::events::run_id_for(run, meta);
+            match outcome {
+                crate::scout_first::MapOutcome::Dropped {
+                    code,
+                    reason,
+                    details,
+                    blobs,
+                } => {
+                    mark_scout_consumed(&scout_dir);
+                    emit_scout_map_dropped(run, meta, &scout_id, code, &reason, &details);
+                    meta["scout"] = json!({
+                        "run": scout_id,
+                        "status": "dropped",
+                        "dropCode": code,
+                        "dropReason": reason,
+                        "dropDetails": details,
+                        "blobs": blobs,
+                        "tokens": scout_tokens,
                     });
-                    apply_scout_summary(meta, &mut sum);
-                    crate::lane::save_priority(run)?;
-                    crate::card::generate_and_save(run, meta, &mut sum);
-                    finish_run(run, sum, 0)?;
-                    return Ok(Some(()));
                 }
-                accepted_note = Some(note);
+                crate::scout_first::MapOutcome::Accepted {
+                    note,
+                    is_question,
+                    check,
+                } => {
+                    let will_ask = is_question || b(&scout_sum, "question");
+                    mark_scout_consumed_by(
+                        &scout_dir,
+                        (!writer_run_id.is_empty()).then_some(writer_run_id.as_str()),
+                        !will_ask,
+                    );
+                    let map_abs = run
+                        .join("scout-map.md")
+                        .canonicalize()
+                        .unwrap_or_else(|_| run.join("scout-map.md"));
+                    let paths_total = check.existing_paths.len() + check.missing_paths.len();
+                    let mut scout_doc = json!({
+                        "run": scout_id,
+                        "status": "accepted",
+                        "pathsTotal": paths_total,
+                        "existingPaths": check.existing_paths.len(),
+                        "blobs": check.blobs,
+                        "tokens": scout_tokens,
+                        "mapPath": map_abs,
+                    });
+                    if !check.missing_paths.is_empty() {
+                        scout_doc["missingPaths"] = json!(check.missing_paths);
+                    }
+                    meta["scout"] = scout_doc;
+                    if will_ask {
+                        let run_id = crate::events::run_id_for(run, meta);
+                        meta["scoutQuestion"] = json!(true);
+                        meta["scoutNote"] = json!(&note);
+                        meta["scoutMapPath"] = json!(&map_abs);
+                        meta["phase"] = json!("finished");
+                        write_meta_preserving_caller(run, meta)?;
+                        let q_text = format!(
+                            "{}\n\n回复后起写手：delegate reply {run_id} \"<修正或决定>\"\n",
+                            note.trim()
+                        );
+                        write(run.join("result.md"), &q_text)?;
+                        let _ = crate::pending_reply::close_scouting_channel(run);
+                        let mut sum = json!({
+                            "state": "answered",
+                            "question": true,
+                            "scoutQuestion": true,
+                            "elapsedSeconds": (epoch() - phase_start).max(0.0) as i64,
+                            "turns": 0,
+                            "files": [],
+                            "preEditSteps": 0,
+                        });
+                        apply_scout_summary(meta, &mut sum);
+                        crate::lane::save_priority(run)?;
+                        crate::card::generate_and_save(run, meta, &mut sum);
+                        finish_run(run, sum, 0)?;
+                        return Ok(Some(()));
+                    }
+                    accepted_note = Some(note);
+                }
             }
         }
     }
@@ -2565,7 +2697,9 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
     crate::queue::enter(run, meta)?;
     crate::board::refresh_for_run(run);
     if !admit_waiting(run, meta)? {
-        finish_run(run, json!({"state":"stopped"}), 1)?;
+        let mut sum = json!({"state":"stopped"});
+        apply_scout_summary(meta, &mut sum);
+        finish_run(run, sum, 1)?;
         return Ok(Some(()));
     }
     Ok(None)
@@ -3608,6 +3742,144 @@ mod token_tests {
             s(&json(run.join("meta.json")), "callerSource"),
             "ANTIGRAVITY_CONVERSATION_ID"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn settle_shared_map_wait_adopts_without_consuming_scout_and_fails_closed_on_error() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-shared-map-wait-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        // Case 1: shared scout succeeds -> writer adopts map, does NOT consume scout, classified as reused-map.
+        let scout_ok = base.join("20261130-130000-scout-shared");
+        let writer_ok = base.join("20261130-130005-writer-1");
+        fs::create_dir_all(&scout_ok).unwrap();
+        fs::create_dir_all(&writer_ok).unwrap();
+        write_json(
+            scout_ok.join("meta.json"),
+            &json!({
+                "run": "20261130-130000-scout-shared",
+                "mode": "read-only",
+                "tier": "scout",
+                "workdir": repo,
+                "base": {"head": "abc1234567890"},
+            }),
+        )
+        .unwrap();
+        write(scout_ok.join("result.md"), "请改 `src/lib.rs` 第 10 行。\n").unwrap();
+        write(scout_ok.join("exit_code"), "0\n").unwrap();
+        write_json(scout_ok.join("summary.json"), &json!({"state": "answered"})).unwrap();
+
+        let mut w_meta = json!({
+            "run": "20261130-130005-writer-1",
+            "mode": "write",
+            "tier": "write",
+            "workdir": repo,
+            "mapSource": "20261130-130000-scout-shared",
+            "scoutRun": "20261130-130000-scout-shared",
+            "scoutRunDir": scout_ok,
+            "scout": {
+                "run": "20261130-130000-scout-shared",
+                "status": "waiting",
+                "reused": true,
+                "mapSource": "20261130-130000-scout-shared",
+                "mapSourceKind": "run",
+            },
+        });
+        write_json(writer_ok.join("meta.json"), &w_meta).unwrap();
+        touch(writer_ok.join(".scouting"));
+
+        let note = settle_shared_map_wait(
+            &writer_ok,
+            &mut w_meta,
+            &scout_ok,
+            "20261130-130000-scout-shared",
+            &repo,
+            epoch(),
+        )
+        .unwrap()
+        .expect("expected adopted note");
+        assert!(note.contains("src/lib.rs"), "{note}");
+        assert!(read(writer_ok.join("scout-map.md")).contains("src/lib.rs"));
+        assert_eq!(s(&w_meta, "mapSource"), "20261130-130000-scout-shared");
+        assert_eq!(s(&w_meta, "mapBaseCommit"), "abc1234567890");
+        assert_eq!(s(&w_meta["scout"], "status"), "accepted");
+        assert!(b(&w_meta["scout"], "reused"));
+        // Shared scout must NOT be marked consumed or delivered.
+        assert!(!scout_ok.join(".delivered").exists());
+        let scout_meta_after = json(scout_ok.join("meta.json"));
+        assert!(s(&scout_meta_after, "repliedAt").is_empty());
+        assert!(s(&scout_meta_after, "scoutAdoptedBy").is_empty());
+
+        // Verify `usage --by scout` sees this writer as `reused-map`.
+        write_json(writer_ok.join("meta.json"), &w_meta).unwrap();
+        let mut w_sum = json!({"state": "delivered"});
+        apply_scout_summary(&w_meta, &mut w_sum);
+        write_json(writer_ok.join("summary.json"), &w_sum).unwrap();
+        assert_eq!(s(&w_sum, "mapSource"), "20261130-130000-scout-shared");
+        assert!(b(&w_sum["scout"], "reused"));
+
+        // Case 2: shared scout fails / stops / policyRefused / empty -> fail-closed per P7.
+        for (tag, scout_state, result_body, sum_doc, expected_err) in [
+            ("failed", "failed", "", json!({"state": "failed"}), "未正常完成（状态：failed）"),
+            ("stopped", "stopped", "", json!({"state": "stopped"}), "未正常完成（状态：stopped）"),
+            ("empty", "answered", "   \n", json!({"state": "answered"}), "result.md 为空"),
+            (
+                "policy",
+                "answered",
+                "some text",
+                json!({"state": "answered", "policyRefused": true}),
+                "内容策略拦截",
+            ),
+        ] {
+            let s_dir = base.join(format!("scout-{tag}"));
+            let w_dir = base.join(format!("writer-{tag}"));
+            fs::create_dir_all(&s_dir).unwrap();
+            fs::create_dir_all(&w_dir).unwrap();
+            let sid = format!("20261130-130100-scout-{tag}");
+            write_json(
+                s_dir.join("meta.json"),
+                &json!({"run": sid, "mode": "read-only", "tier": "scout"}),
+            )
+            .unwrap();
+            if !result_body.is_empty() {
+                write(s_dir.join("result.md"), result_body).unwrap();
+            }
+            write(s_dir.join("exit_code"), if scout_state == "answered" { "0\n" } else { "1\n" })
+                .unwrap();
+            write_json(s_dir.join("summary.json"), &sum_doc).unwrap();
+
+            let mut wm = json!({
+                "run": format!("20261130-130105-writer-{tag}"),
+                "mode": "write",
+                "tier": "write",
+                "workdir": repo,
+                "mapSource": sid,
+                "scoutRun": sid,
+                "scoutRunDir": s_dir,
+            });
+            write_json(w_dir.join("meta.json"), &wm).unwrap();
+            touch(w_dir.join(".scouting"));
+
+            let res = settle_shared_map_wait(&w_dir, &mut wm, &s_dir, &sid, &repo, epoch()).unwrap();
+            assert!(res.is_none(), "case {tag} must fail-closed");
+            assert!(!w_dir.join(".scouting").exists(), "case {tag} must remove .scouting");
+            assert_eq!(read(w_dir.join("exit_code")).trim(), "1");
+            let wsum = json(w_dir.join("summary.json"));
+            assert_eq!(s(&wsum, "state"), "failed");
+            assert!(
+                s(&wsum, "error").contains(expected_err),
+                "case {tag} unexpected error: {}",
+                s(&wsum, "error")
+            );
+            assert!(!s_dir.join(".delivered").exists(), "case {tag} must not touch shared scout");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

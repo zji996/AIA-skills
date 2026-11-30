@@ -527,6 +527,89 @@ class DelegateMapTests(unittest.TestCase):
         self.assertIn("自带侦察 (self-scout)", u_human.stdout)
         self.assertIn("无侦察 (no-scout)", u_human.stdout)
 
+    def test_read_only_reuse_hint_preflight_discovery_and_shared_active_scout_wait(self):
+        gate = self.work / "scout-release.gate"
+        scout_started = self.work / "scout-started.flag"
+        self.fake_pi(
+            # 1st call: standalone finished scout
+            [_pi_answer_with_usage(SHARED_MAP, inp=1000, out=400), fixtures.SETTLED],
+            # 2nd & 3rd calls: write without --map still runs its own scout + writer
+            [_pi_answer_with_usage(SHARED_MAP, inp=1000, out=400), fixtures.SETTLED],
+            [_pi_answer_with_usage("self writer done", inp=1500, out=500), fixtures.SETTLED],
+            # 4th call: long-running scout gated by `gate`
+            [_pi_answer_with_usage(SHARED_MAP, inp=1000, out=400), fixtures.SETTLED],
+            # 5th & 6th calls: two parallel writers sharing the 4th scout
+            [_pi_answer_with_usage("shared writer 1 done", inp=1500, out=500), fixtures.SETTLED],
+            [_pi_answer_with_usage("shared writer 2 done", inp=1500, out=500), fixtures.SETTLED],
+            pre=(
+                f'if [ -f "$DELEGATE_RUN_DIR/scout-map.md" ]; then echo "// edit" >> src/alpha.rs; fi; '
+                f'if grep -q "GATED-ACTIVE-SCOUT" "$DELEGATE_RUN_DIR/prompt.md" 2>/dev/null; then '
+                f'  touch "{scout_started}"; '
+                f'  while [ ! -f "{gate}" ]; do sleep 0.05; done; '
+                f'fi'
+            ),
+        )
+        repo = self._base_repo()
+
+        # 1. Read-only scout delivery shows `--map` next-step in wait, status, and show
+        s1_res = self.cli("start", "--tier", "scout", "--workdir", repo, "摸清 `src/alpha.rs` 结构")
+        self.assertEqual(s1_res.returncode, 0, s1_res.stderr)
+        s1_id = json.loads(s1_res.stdout.splitlines()[0])["run"]
+        wait_h = self.cli("wait", s1_id, human=True)
+        self.assertEqual(wait_h.returncode, 0, wait_h.stderr)
+        expected_hint = f"复用地图：delegate start --tier write --map {s1_id} ..."
+        self.assertIn(expected_hint, wait_h.stdout)
+        show_h = self.cli("show", s1_id, human=True)
+        self.assertEqual(show_h.returncode, 0, show_h.stderr)
+        self.assertIn(expected_hint, show_h.stdout)
+        show_j = json.loads(self.cli("show", s1_id, "--json").stdout)
+        self.assertEqual(show_j["next"].get("reuseMap"), f"delegate start --tier write --map {s1_id} ...")
+
+        # 2. Write start without --map/--no-scout prints preflight hint to stderr and does NOT skip scout
+        w_self_res = self.cli(
+            "start", "--worktree", "--workdir", repo, "--accept", "true",
+            "修改 `src/alpha.rs` 返回值",
+        )
+        self.assertEqual(w_self_res.returncode, 0, w_self_res.stderr)
+        self.assertIn(f"可复用地图：{s1_id}（重叠 1 路径，同 HEAD）· 下次可传 --map {s1_id} 省探路", w_self_res.stderr)
+        self.assertIn("探路：先探路", w_self_res.stderr)
+        w_self_id = json.loads(w_self_res.stdout.splitlines()[0])["run"]
+        self.assertEqual(self.cli("wait", w_self_id).returncode, 0)
+
+        # 3. Start an active read-only scout and share it across 2 writers via `--map <active-scout>`
+        s2_res = self.cli("start", "--tier", "scout", "--workdir", repo, "GATED-ACTIVE-SCOUT 检查 `src/beta.rs`")
+        self.assertEqual(s2_res.returncode, 0, s2_res.stderr)
+        s2_id = json.loads(s2_res.stdout.splitlines()[0])["run"]
+        self.until(lambda: scout_started.exists(), "gated scout should start")
+
+        shared_writers = []
+        for brief in ("共享写手 1 改 `src/alpha.rs`", "共享写手 2 改 `src/beta.rs`"):
+            wr = self.cli(
+                "start", "--worktree", "--workdir", repo, "--accept", "true",
+                "--map", s2_id, "--allow-parallel-writes", brief,
+            )
+            self.assertEqual(wr.returncode, 0, wr.stderr)
+            self.assertIn(f"探路：共享等待地图（{s2_id}）", wr.stderr)
+            started = json.loads(wr.stdout.splitlines()[0])
+            self.assertEqual(started["state"], "scouting")
+            self.assertEqual(started["mapSource"], s2_id)
+            shared_writers.append(started["run"])
+
+        # Release the gated scout -> both writers automatically adopt the map and finish
+        gate.write_text("go\n", encoding="utf-8")
+        self.assertEqual(self.cli("wait", s2_id).returncode, 0)
+        for wid in shared_writers:
+            self.assertEqual(self.cli("wait", wid).returncode, 0)
+            wmeta = json.loads((self._run_dir(wid) / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(wmeta["mapSource"], s2_id)
+            self.assertTrue(wmeta["scout"]["reused"])
+            self.assertEqual(wmeta["scout"]["status"], "accepted")
+            self.assertTrue((self._run_dir(wid) / "scout-map.md").is_file())
+
+        # Shared scout must NOT be marked consumed/adopted by the sharing writers
+        s2_meta = json.loads((self._run_dir(s2_id) / "meta.json").read_text(encoding="utf-8"))
+        self.assertFalse(s2_meta.get("scoutAdoptedBy"))
+
 
 if __name__ == "__main__":
     unittest.main()

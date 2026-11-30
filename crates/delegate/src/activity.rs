@@ -323,8 +323,11 @@ pub fn inspect(run: &Path, meta: &Value, state: &str) -> Value {
     };
 
     if state == "scouting" || run.join(".scouting").exists() {
+        let map_src = s(meta, "mapSource");
         let srun = s(meta, "scoutRun");
-        let label = if !srun.is_empty() {
+        let label = if !map_src.is_empty() {
+            format!("等待共享地图（{map_src}）")
+        } else if !srun.is_empty() {
             format!("探路中（{srun}）")
         } else {
             "探路中".to_string()

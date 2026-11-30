@@ -3521,4 +3521,53 @@ mod tests {
         assert!(human.contains("自带侦察 (self-scout)"));
         assert!(human.contains("50% (1/2)"));
     }
+
+    #[test]
+    fn inspect_scout_run_classifies_shared_waiting_writer_as_reused_map() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-usage-shared-map-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let run = base.join("20261130-140000-writer-shared");
+        fs::create_dir_all(&run).unwrap();
+        write_json(
+            run.join("meta.json"),
+            &json!({
+                "run": "20261130-140000-writer-shared",
+                "mode": "write",
+                "scoutRun": "20261130-135900-探路-shared",
+                "mapSource": "20261130-135900-探路-shared",
+                "scout": {
+                    "run": "20261130-135900-探路-shared",
+                    "status": "accepted",
+                    "reused": true,
+                    "mapSource": "20261130-135900-探路-shared",
+                    "mapSourceKind": "run"
+                }
+            }),
+        )
+        .unwrap();
+        write_json(
+            run.join("summary.json"),
+            &json!({
+                "state": "delivered",
+                "scoutRun": "20261130-135900-探路-shared",
+                "mapSource": "20261130-135900-探路-shared",
+                "scout": {"run": "20261130-135900-探路-shared", "status": "accepted", "reused": true}
+            }),
+        )
+        .unwrap();
+
+        let (id, raw) = inspect_scout_run(&run).expect("inspect shared writer");
+        assert_eq!(id, "20261130-140000-writer-shared");
+        assert!(raw.reused_map);
+        assert!(!raw.self_scout);
+        let mut map = HashMap::new();
+        map.insert(id.clone(), raw);
+        let resolved = resolve_scout_run_map(map);
+        assert_eq!(resolved[&id].group, "reused-map");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

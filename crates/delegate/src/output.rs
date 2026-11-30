@@ -804,13 +804,17 @@ pub fn human_line_with_repo(
         }
     };
     if !map_source.is_empty() {
-        let drifted = status["mapDriftedFiles"]
-            .as_array()
-            .map(Vec::len)
-            .or_else(|| status["scout"]["driftedPaths"].as_array().map(Vec::len))
-            .or_else(|| status["mapDriftedCount"].as_u64().map(|v| v as usize))
-            .unwrap_or(0);
-        parts.push(format!("地图复用自 {map_source}（漂移文件 {drifted}）"));
+        if state == "scouting" {
+            parts.push(format!("等待共享地图：{map_source}"));
+        } else {
+            let drifted = status["mapDriftedFiles"]
+                .as_array()
+                .map(Vec::len)
+                .or_else(|| status["scout"]["driftedPaths"].as_array().map(Vec::len))
+                .or_else(|| status["mapDriftedCount"].as_u64().map(|v| v as usize))
+                .unwrap_or(0);
+            parts.push(format!("地图复用自 {map_source}（漂移文件 {drifted}）"));
+        }
     }
     let pending_notes = n(status, "pendingNotes");
     if pending_notes > 0 {
@@ -845,7 +849,9 @@ pub fn human_line_with_repo(
             format!("改动保留，续做不计返工次数：{}", s(status, "next"))
         } else if matches!(state, "delivered" | "answered") {
             let rverdict = s(&status["review"], "verdict");
-            if rverdict == crate::review::REVIEW_VERDICT_ENV_ERROR
+            if s(status, "mode") == "read-only" && matches!(s(status, "tier"), "scout" | "review") {
+                s(status, "next").to_string()
+            } else if rverdict == crate::review::REVIEW_VERDICT_ENV_ERROR
                 || b(&status["review"], "envError")
             {
                 let reason = {
@@ -1818,5 +1824,43 @@ mod tests {
         });
         let line_tail = super::human_line_with_repo(dummy, &st_tail, false, None);
         assert!(line_tail.contains("已合入"), "{line_tail}");
+    }
+
+    #[test]
+    fn human_line_preserves_reuse_map_next_for_read_only_scout_and_review() {
+        let dummy = Path::new("/tmp/nonexistent-ro-map-status");
+        let st_scout = json!({
+            "run": "20261130-110000-scout-a",
+            "name": "scout-a",
+            "state": "answered",
+            "mode": "read-only",
+            "tier": "scout",
+            "elapsedSeconds": 18,
+            "agent": "agy",
+            "next": "复用地图：delegate start --tier write --map 20261130-110000-scout-a ...",
+        });
+        let line = super::human_line_with_repo(dummy, &st_scout, false, None);
+        assert!(
+            line.contains("下一步：复用地图：delegate start --tier write --map 20261130-110000-scout-a ..."),
+            "{line}"
+        );
+        assert!(
+            !line.contains("先看审查卡"),
+            "read-only scout must not be overwritten with delegate card hint: {line}"
+        );
+
+        let st_waiting = json!({
+            "run": "20261130-110100-writer-b",
+            "name": "writer-b",
+            "state": "scouting",
+            "mode": "write",
+            "tier": "write",
+            "elapsedSeconds": 3,
+            "agent": "agy",
+            "mapSource": "20261130-110000-scout-a",
+        });
+        let wait_line = super::human_line_with_repo(dummy, &st_waiting, false, None);
+        assert!(wait_line.contains("等待共享地图：20261130-110000-scout-a"), "{wait_line}");
+        assert!(!wait_line.contains("漂移文件"), "{wait_line}");
     }
 }

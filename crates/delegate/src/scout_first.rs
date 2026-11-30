@@ -4,11 +4,11 @@
 //! for missing or baseline-changed paths, natural-language scout question detection,
 //! and `preEditSteps` counting.
 use crate::brief_check::{self, PathMention};
-use crate::common::{git_command, s};
+use crate::common::{b, git_command, git_text, json, read, s};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const SCOUT_PROMPT_TEMPLATE: &str = "\
 # 只读探路：为接手改代码的同事写一份交接笔记
@@ -544,6 +544,553 @@ pub fn evaluate_map(
     }
 }
 
+/// Lookback window (6 hours) when scanning same-repo runs for reusable scout/review maps.
+pub const REUSABLE_MAP_WINDOW_SECS: i64 = 6 * 3600;
+/// Maximum number of reusable-map preflight hints emitted on stderr.
+pub const MAX_REUSABLE_MAP_HINTS: usize = 2;
+
+/// Collect deduplicated root directories (including canonicalized forms) from a run's `meta.json`
+/// so absolute and `file://` path mentions in a map can be stripped to repo-relative paths.
+pub fn collect_map_source_roots(meta: &Value) -> Vec<String> {
+    let mut source_roots: Vec<String> = Vec::new();
+    let mut push_root = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let owned = trimmed.to_string();
+        if !source_roots.contains(&owned) {
+            source_roots.push(owned);
+        }
+        let p = Path::new(trimmed);
+        if p.exists() {
+            if let Ok(canon) = fs::canonicalize(p) {
+                let cstr = canon.to_string_lossy().into_owned();
+                if !cstr.is_empty() && !source_roots.contains(&cstr) {
+                    source_roots.push(cstr);
+                }
+            }
+        }
+    };
+    push_root(s(&meta["worktree"], "path"));
+    push_root(s(meta, "workdir"));
+    push_root(s(&meta["worktree"], "source"));
+    push_root(s(meta, "top"));
+    source_roots
+}
+
+/// Resolve the baseline commit SHA recorded on a scout/review run (for drift detection).
+pub fn resolve_map_base_commit(
+    run_dir: &Path,
+    archive_dir: Option<&Path>,
+    meta: &Value,
+    repo: Option<&Path>,
+) -> String {
+    let wt_base = [
+        Some(run_dir.join("worktree-base-commit")),
+        archive_dir.map(|d| d.join("worktree-base-commit")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file())
+    .map(|p| read(&p).trim().to_string())
+    .unwrap_or_default();
+    let base_head = s(&meta["base"], "head").to_string();
+    let net_base = s(meta, "netBase").to_string();
+    let candidates = [wt_base, base_head, net_base];
+    if let Some(top) = repo {
+        candidates
+            .iter()
+            .find(|sha| {
+                !sha.is_empty()
+                    && crate::launch::git_object_type(top, sha).as_deref() == Some("commit")
+            })
+            .cloned()
+            .or_else(|| candidates.into_iter().find(|sha| !sha.is_empty()))
+            .unwrap_or_default()
+    } else {
+        candidates
+            .into_iter()
+            .find(|sha| !sha.is_empty())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReusableMapKind {
+    Finished {
+        same_head: bool,
+        drifted_count: usize,
+        overlap_drifted: bool,
+    },
+    Running,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReusableMapCandidate {
+    pub run_id: String,
+    pub map_arg: String,
+    pub kind: ReusableMapKind,
+    pub exact_overlap: usize,
+    pub dir_overlap: usize,
+    pub overlap_count: usize,
+    pub started_ns: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PathFingerprint {
+    files: BTreeSet<String>,
+    dirs: BTreeSet<String>,
+    all: BTreeSet<String>,
+}
+
+fn build_strip_roots(top: &Path, extra_roots: &[String]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |p: &Path| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        if !roots.iter().any(|r| r == p) {
+            roots.push(p.to_path_buf());
+        }
+        if let Ok(canon) = fs::canonicalize(p) {
+            if !roots.iter().any(|r| r == &canon) {
+                roots.push(canon);
+            }
+        }
+    };
+    push(top);
+    for raw in extra_roots {
+        if !raw.trim().is_empty() {
+            push(Path::new(raw.trim()));
+        }
+    }
+    roots
+}
+
+fn extract_path_fingerprint(text: &str, top: &Path, strip_roots: &[&Path]) -> PathFingerprint {
+    let mut fp = PathFingerprint::default();
+    for m in brief_check::scan_path_mentions(text, strip_roots) {
+        let raw_is_dir = m.path.ends_with('/');
+        let norm = m.path.trim_end_matches('/').to_string();
+        if norm.is_empty() || norm.starts_with('/') || norm.split('/').any(|c| c == "..") {
+            continue;
+        }
+        fp.all.insert(norm.clone());
+        let full = top.join(&norm);
+        let is_dir = raw_is_dir
+            || full.is_dir()
+            || (!full.is_file() && !brief_check::has_known_file_extension(&norm));
+        if is_dir {
+            fp.dirs.insert(norm);
+        } else {
+            fp.files.insert(norm.clone());
+            if let Some((parent, _)) = norm.rsplit_once('/') {
+                if !parent.is_empty() {
+                    fp.dirs.insert(parent.to_string());
+                }
+            }
+        }
+    }
+    fp
+}
+
+struct OverlapStats {
+    exact_files: BTreeSet<String>,
+    dir_overlaps: BTreeSet<String>,
+}
+
+impl OverlapStats {
+    fn is_significant(&self) -> bool {
+        !self.exact_files.is_empty() || self.dir_overlaps.len() >= 2
+    }
+
+    fn overlap_count(&self) -> usize {
+        if !self.exact_files.is_empty() {
+            self.exact_files.len()
+        } else {
+            self.dir_overlaps.len()
+        }
+    }
+}
+
+fn compute_path_overlap(brief: &PathFingerprint, cand: &PathFingerprint) -> OverlapStats {
+    let exact_files: BTreeSet<String> = brief.files.intersection(&cand.files).cloned().collect();
+    let mut dir_overlaps: BTreeSet<String> = brief.dirs.intersection(&cand.dirs).cloned().collect();
+
+    for d in &brief.dirs {
+        let prefix = format!("{d}/");
+        if cand.all.iter().any(|p| p.starts_with(&prefix)) {
+            dir_overlaps.insert(d.clone());
+        }
+    }
+    for d in &cand.dirs {
+        let prefix = format!("{d}/");
+        if brief.all.iter().any(|p| p.starts_with(&prefix)) {
+            dir_overlaps.insert(d.clone());
+        }
+    }
+
+    OverlapStats {
+        exact_files,
+        dir_overlaps,
+    }
+}
+
+fn same_repo_for_candidate(meta: &Value, current_repo_key: &str, top: &Path) -> bool {
+    if let Some(rk) = meta["repoKey"].as_str().filter(|v| !v.is_empty()) {
+        return !current_repo_key.is_empty() && rk == current_repo_key;
+    }
+    for field in [
+        s(&meta["worktree"], "source"),
+        s(meta, "top"),
+        s(meta, "workdir"),
+    ] {
+        if field.is_empty() {
+            continue;
+        }
+        let p = Path::new(field);
+        let key = crate::launch::repo_key(p);
+        if !current_repo_key.is_empty() && !key.is_empty() && key == current_repo_key {
+            return true;
+        }
+        let norm_top = fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf());
+        let norm_p = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if norm_top == norm_p {
+            return true;
+        }
+    }
+    false
+}
+
+fn candidate_run_id(run_dir: &Path, meta: &Value) -> String {
+    let r = s(meta, "run");
+    if !r.is_empty() {
+        r.to_string()
+    } else {
+        run_dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Pure-local, zero-model preflight scan of same-repo runs within the last 6 hours to find
+/// reusable completed maps (read-only `scout`/`review` results or produced `scout-map.md`)
+/// and active `scout`/`探路-*` runs whose paths significantly overlap `prompt`.
+/// Returns at most `MAX_REUSABLE_MAP_HINTS` (2) highest-ranked candidates.
+pub fn discover_reusable_maps(
+    prompt: &str,
+    top: &Path,
+    candidate_runs: &[PathBuf],
+) -> Vec<ReusableMapCandidate> {
+    let brief_roots = build_strip_roots(top, &[]);
+    let brief_root_refs: Vec<&Path> = brief_roots.iter().map(PathBuf::as_path).collect();
+    let brief_fp = extract_path_fingerprint(prompt, top, &brief_root_refs);
+    if brief_fp.all.is_empty() {
+        return Vec::new();
+    }
+
+    let current_repo_key = crate::launch::repo_key(top);
+    let current_head = git_text(top, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+        .unwrap_or_default();
+
+    let mut seen_sources: BTreeSet<String> = BTreeSet::new();
+    let mut results: Vec<ReusableMapCandidate> = Vec::new();
+
+    // Pass 1: read-only scout/review runs (both active and finished), including auto-created `探路-*`.
+    for run_dir in candidate_runs {
+        let meta = json(run_dir.join("meta.json"));
+        if !meta.is_object() {
+            continue;
+        }
+        if !same_repo_for_candidate(&meta, &current_repo_key, top) {
+            continue;
+        }
+        if !crate::runs::age_seconds(&meta).is_some_and(|age| age <= REUSABLE_MAP_WINDOW_SECS) {
+            continue;
+        }
+        if s(&meta, "mode") != "read-only"
+            || !(matches!(s(&meta, "tier"), "scout" | "review") || b(&meta, "scoutForWrite"))
+        {
+            continue;
+        }
+        let run_id = candidate_run_id(run_dir, &meta);
+        if run_id.is_empty() || seen_sources.contains(&run_id) {
+            continue;
+        }
+        let st = crate::runs::state(run_dir);
+        let extra_roots = collect_map_source_roots(&meta);
+        let root_bufs = build_strip_roots(top, &extra_roots);
+        let root_refs: Vec<&Path> = root_bufs.iter().map(PathBuf::as_path).collect();
+        let started_ns = meta["startedNs"].as_u64().unwrap_or(0);
+
+        if crate::runs::active(&st) {
+            let brief_text = {
+                let raw = read(run_dir.join("raw-brief.md"));
+                if !raw.trim().is_empty() {
+                    raw
+                } else {
+                    read(run_dir.join("prompt.md"))
+                }
+            };
+            if brief_text.trim().is_empty() {
+                continue;
+            }
+            let cand_fp = extract_path_fingerprint(&brief_text, top, &root_refs);
+            let overlap = compute_path_overlap(&brief_fp, &cand_fp);
+            if !overlap.is_significant() {
+                continue;
+            }
+            seen_sources.insert(run_id.clone());
+            results.push(ReusableMapCandidate {
+                map_arg: run_id.clone(),
+                run_id,
+                kind: ReusableMapKind::Running,
+                exact_overlap: overlap.exact_files.len(),
+                dir_overlap: overlap.dir_overlaps.len(),
+                overlap_count: overlap.overlap_count(),
+                started_ns,
+            });
+        } else if matches!(st.as_str(), "delivered" | "answered") {
+            let sum = json(run_dir.join("summary.json"));
+            if b(&sum, "policyRefused") || b(&sum, "policyRefusal") {
+                continue;
+            }
+            let result_text = read(run_dir.join("result.md"));
+            if result_text.trim().is_empty() || crate::agy::is_policy_refusal(&result_text) {
+                continue;
+            }
+            let cand_fp = extract_path_fingerprint(&result_text, top, &root_refs);
+            let overlap = compute_path_overlap(&brief_fp, &cand_fp);
+            if !overlap.is_significant() {
+                continue;
+            }
+            let base_commit = resolve_map_base_commit(run_dir, None, &meta, Some(top));
+            let meta_base_head = s(&meta["base"], "head");
+            let meta_net_base = s(&meta, "netBase");
+            let exact_same_commit =
+                !current_head.is_empty() && !base_commit.is_empty() && base_commit == current_head;
+            let (drifted_count, overlap_drifted) =
+                if exact_same_commit || base_commit.is_empty() || current_head.is_empty() {
+                    (0, false)
+                } else {
+                    let drift = detect_map_drift(
+                        top,
+                        &result_text,
+                        &root_refs,
+                        &base_commit,
+                        "",
+                        &current_head,
+                    );
+                    let hit_overlap = drift
+                        .drifted_files
+                        .iter()
+                        .any(|f| overlap.exact_files.contains(f) || brief_fp.files.contains(f));
+                    (drift.drifted_files.len(), hit_overlap)
+                };
+            let same_head = exact_same_commit
+                || (!current_head.is_empty()
+                    && drifted_count == 0
+                    && (meta_base_head == current_head
+                        || meta_net_base == current_head
+                        || (!base_commit.is_empty()
+                            && git_text(
+                                top,
+                                &["rev-parse", "-q", "--verify", &format!("{base_commit}^")],
+                            )
+                            .ok()
+                            .as_deref()
+                                == Some(current_head.as_str()))));
+            seen_sources.insert(run_id.clone());
+            results.push(ReusableMapCandidate {
+                map_arg: run_id.clone(),
+                run_id,
+                kind: ReusableMapKind::Finished {
+                    same_head,
+                    drifted_count,
+                    overlap_drifted,
+                },
+                exact_overlap: overlap.exact_files.len(),
+                dir_overlap: overlap.dir_overlaps.len(),
+                overlap_count: overlap.overlap_count(),
+                started_ns,
+            });
+        }
+    }
+
+    // Pass 2: write runs that already produced a non-dropped `scout-map.md` whose source scout
+    // wasn't already discovered in Pass 1 (e.g. original scout run was cleaned or came from a file).
+    for run_dir in candidate_runs {
+        let meta = json(run_dir.join("meta.json"));
+        if !meta.is_object() || s(&meta, "mode") != "write" {
+            continue;
+        }
+        if !same_repo_for_candidate(&meta, &current_repo_key, top) {
+            continue;
+        }
+        if !crate::runs::age_seconds(&meta).is_some_and(|age| age <= REUSABLE_MAP_WINDOW_SECS) {
+            continue;
+        }
+        if s(&meta["scout"], "status") == "dropped" {
+            continue;
+        }
+        let map_file = run_dir.join("scout-map.md");
+        if !map_file.is_file() {
+            continue;
+        }
+        let source_key = {
+            let sr = s(&meta, "scoutRun");
+            if !sr.is_empty() {
+                sr.to_string()
+            } else {
+                let ms = s(&meta, "mapSource");
+                if !ms.is_empty() {
+                    ms.to_string()
+                } else {
+                    candidate_run_id(run_dir, &meta)
+                }
+            }
+        };
+        if source_key.is_empty() || seen_sources.contains(&source_key) {
+            continue;
+        }
+        let map_text = read(&map_file);
+        if map_text.trim().is_empty() || crate::agy::is_policy_refusal(&map_text) {
+            continue;
+        }
+        let mut extra_roots = collect_map_source_roots(&meta);
+        for sr in crate::common::strings(&meta["scout"]["sourceRoots"]) {
+            if !sr.is_empty() && !extra_roots.contains(&sr) {
+                extra_roots.push(sr);
+            }
+        }
+        let root_bufs = build_strip_roots(top, &extra_roots);
+        let root_refs: Vec<&Path> = root_bufs.iter().map(PathBuf::as_path).collect();
+        let cand_fp = extract_path_fingerprint(&map_text, top, &root_refs);
+        let overlap = compute_path_overlap(&brief_fp, &cand_fp);
+        if !overlap.is_significant() {
+            continue;
+        }
+        let base_commit = {
+            let mb = s(&meta, "mapBaseCommit");
+            if !mb.is_empty() {
+                mb.to_string()
+            } else {
+                let smb = s(&meta["scout"], "mapBaseCommit");
+                if !smb.is_empty() {
+                    smb.to_string()
+                } else {
+                    resolve_map_base_commit(run_dir, None, &meta, Some(top))
+                }
+            }
+        };
+        let meta_base_head = s(&meta["base"], "head");
+        let meta_net_base = s(&meta, "netBase");
+        let exact_same_commit =
+            !current_head.is_empty() && !base_commit.is_empty() && base_commit == current_head;
+        let (drifted_count, overlap_drifted) =
+            if exact_same_commit || base_commit.is_empty() || current_head.is_empty() {
+                (0, false)
+            } else {
+                let drift = detect_map_drift(
+                    top,
+                    &map_text,
+                    &root_refs,
+                    &base_commit,
+                    "",
+                    &current_head,
+                );
+                let hit_overlap = drift
+                    .drifted_files
+                    .iter()
+                    .any(|f| overlap.exact_files.contains(f) || brief_fp.files.contains(f));
+                (drift.drifted_files.len(), hit_overlap)
+            };
+        let same_head = exact_same_commit
+            || (!current_head.is_empty()
+                && drifted_count == 0
+                && (meta_base_head == current_head
+                    || meta_net_base == current_head
+                    || (!base_commit.is_empty()
+                        && git_text(
+                            top,
+                            &["rev-parse", "-q", "--verify", &format!("{base_commit}^")],
+                        )
+                        .ok()
+                        .as_deref()
+                            == Some(current_head.as_str()))));
+        let map_arg = map_file.to_string_lossy().into_owned();
+        let label = format!("{}/scout-map.md", candidate_run_id(run_dir, &meta));
+        let started_ns = meta["startedNs"].as_u64().unwrap_or(0);
+        seen_sources.insert(source_key);
+        results.push(ReusableMapCandidate {
+            run_id: label,
+            map_arg,
+            kind: ReusableMapKind::Finished {
+                same_head,
+                drifted_count,
+                overlap_drifted,
+            },
+            exact_overlap: overlap.exact_files.len(),
+            dir_overlap: overlap.dir_overlaps.len(),
+            overlap_count: overlap.overlap_count(),
+            started_ns,
+        });
+    }
+
+    results.sort_by_key(|c| {
+        let (overlap_drifted, heavy_drift, not_fresh, drifted_count) = match c.kind {
+            ReusableMapKind::Finished {
+                same_head,
+                drifted_count,
+                overlap_drifted,
+            } => (overlap_drifted, drifted_count > 5, !same_head, drifted_count),
+            ReusableMapKind::Running => (false, false, false, 0),
+        };
+        (
+            overlap_drifted,
+            heavy_drift,
+            std::cmp::Reverse(c.exact_overlap),
+            std::cmp::Reverse(c.dir_overlap),
+            not_fresh,
+            drifted_count,
+            std::cmp::Reverse(c.started_ns),
+        )
+    });
+    results.truncate(MAX_REUSABLE_MAP_HINTS);
+    results
+}
+
+pub fn format_reusable_map_hints(candidates: &[ReusableMapCandidate]) -> Vec<String> {
+    candidates
+        .iter()
+        .take(MAX_REUSABLE_MAP_HINTS)
+        .map(|c| match c.kind {
+            ReusableMapKind::Finished {
+                same_head,
+                drifted_count,
+                ..
+            } => {
+                let drift_label = if same_head {
+                    "同 HEAD".to_string()
+                } else {
+                    format!("漂移 {drifted_count} 文件")
+                };
+                format!(
+                    "可复用地图：{}（重叠 {} 路径，{drift_label}）· 下次可传 --map {} 省探路",
+                    c.run_id, c.overlap_count, c.map_arg
+                )
+            }
+            ReusableMapKind::Running => format!(
+                "运行中探路：{}（重叠 {} 路径）· 可传 --map {} 共享等待同一张地图",
+                c.run_id, c.overlap_count, c.map_arg
+            ),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,5 +1542,264 @@ mod tests {
         assert!(idx_map < idx_note && idx_note < idx_sep);
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn discover_reusable_maps_matches_finished_running_and_ranks_drift() {
+        let root = temp_dir("discover-reusable");
+        let repo = root.join("repo");
+        let other_repo = root.join("other-repo");
+        let runs_dir = root.join("runs");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&other_repo).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        git_ok(&repo, &["init", "-q"]);
+        write_files(
+            &repo,
+            &[
+                "crates/delegate/src/launch.rs",
+                "crates/delegate/src/supervise.rs",
+                "crates/delegate/src/runs.rs",
+                "skills/delegate/references/commands.md",
+                "docs/other.md",
+            ],
+        );
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(&repo, &["commit", "-qm", "c1"]);
+        let c1 = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Advance HEAD on launch.rs so c1 has drift on overlapping path.
+        fs::write(repo.join("crates/delegate/src/launch.rs"), "// updated v2\n").unwrap();
+        git_ok(&repo, &["commit", "-qam", "c2 touch launch"]);
+        let c2 = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        let repo_key = crate::launch::repo_key(&repo);
+        let now_ep = crate::common::epoch();
+
+        // 1. Finished scout at c1 (drifted on overlapping launch.rs)
+        let r_drifted = runs_dir.join("20261130-100000-scout-drifted");
+        fs::create_dir_all(&r_drifted).unwrap();
+        crate::common::write_json(
+            r_drifted.join("meta.json"),
+            &json!({
+                "run": "20261130-100000-scout-drifted",
+                "mode": "read-only",
+                "tier": "scout",
+                "repoKey": repo_key,
+                "top": repo,
+                "startedEpoch": now_ep - 600.0,
+                "startedNs": 1000u64,
+                "base": {"head": c1},
+            }),
+        )
+        .unwrap();
+        fs::write(
+            r_drifted.join("result.md"),
+            "重点文件：`crates/delegate/src/launch.rs` 和 `crates/delegate/src/supervise.rs`。\n",
+        )
+        .unwrap();
+        fs::write(r_drifted.join("exit_code"), "0\n").unwrap();
+        crate::common::write_json(r_drifted.join("summary.json"), &json!({"state": "answered"}))
+            .unwrap();
+
+        // 2. Finished scout at c2 (same HEAD, exact overlap on launch.rs)
+        let r_same_head = runs_dir.join("20261130-101000-scout-same-head");
+        fs::create_dir_all(&r_same_head).unwrap();
+        crate::common::write_json(
+            r_same_head.join("meta.json"),
+            &json!({
+                "run": "20261130-101000-scout-same-head",
+                "mode": "read-only",
+                "tier": "scout",
+                "repoKey": repo_key,
+                "top": repo,
+                "startedEpoch": now_ep - 300.0,
+                "startedNs": 2000u64,
+                "base": {"head": c2},
+            }),
+        )
+        .unwrap();
+        fs::write(
+            r_same_head.join("result.md"),
+            "请看 `crates/delegate/src/launch.rs`。\n",
+        )
+        .unwrap();
+        fs::write(r_same_head.join("exit_code"), "0\n").unwrap();
+        crate::common::write_json(
+            r_same_head.join("summary.json"),
+            &json!({"state": "answered"}),
+        )
+        .unwrap();
+
+        // 3. Active running 探路-* run overlapping on launch.rs + supervise.rs
+        let r_running = runs_dir.join("20261130-102000-探路-shared");
+        fs::create_dir_all(&r_running).unwrap();
+        crate::common::write_json(
+            r_running.join("meta.json"),
+            &json!({
+                "run": "20261130-102000-探路-shared",
+                "mode": "read-only",
+                "tier": "scout",
+                "scoutForWrite": true,
+                "repoKey": repo_key,
+                "top": repo,
+                "startedEpoch": now_ep - 10.0,
+                "startedNs": 3000u64,
+            }),
+        )
+        .unwrap();
+        fs::write(
+            r_running.join("supervisor.pid"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+        fs::write(
+            r_running.join("raw-brief.md"),
+            "修改 `crates/delegate/src/launch.rs` 和 `crates/delegate/src/supervise.rs`\n",
+        )
+        .unwrap();
+
+        // 4. Expired (> 6h) scout -> must be ignored
+        let r_old = runs_dir.join("20261130-010000-scout-expired");
+        fs::create_dir_all(&r_old).unwrap();
+        crate::common::write_json(
+            r_old.join("meta.json"),
+            &json!({
+                "run": "20261130-010000-scout-expired",
+                "mode": "read-only",
+                "tier": "scout",
+                "repoKey": repo_key,
+                "top": repo,
+                "startedEpoch": now_ep - (REUSABLE_MAP_WINDOW_SECS as f64 + 120.0),
+                "startedNs": 500u64,
+                "base": {"head": c2},
+            }),
+        )
+        .unwrap();
+        fs::write(
+            r_old.join("result.md"),
+            "改 `crates/delegate/src/launch.rs` 和 `crates/delegate/src/supervise.rs`\n",
+        )
+        .unwrap();
+        fs::write(r_old.join("exit_code"), "0\n").unwrap();
+        crate::common::write_json(r_old.join("summary.json"), &json!({"state": "answered"}))
+            .unwrap();
+
+        // 5. Other-repo scout -> must be ignored
+        let r_other = runs_dir.join("20261130-102500-scout-other-repo");
+        fs::create_dir_all(&r_other).unwrap();
+        crate::common::write_json(
+            r_other.join("meta.json"),
+            &json!({
+                "run": "20261130-102500-scout-other-repo",
+                "mode": "read-only",
+                "tier": "scout",
+                "repoKey": other_repo.to_string_lossy(),
+                "top": other_repo,
+                "startedEpoch": now_ep - 60.0,
+                "startedNs": 4000u64,
+                "base": {"head": c2},
+            }),
+        )
+        .unwrap();
+        fs::write(
+            r_other.join("result.md"),
+            "改 `crates/delegate/src/launch.rs` 和 `crates/delegate/src/supervise.rs`\n",
+        )
+        .unwrap();
+        fs::write(r_other.join("exit_code"), "0\n").unwrap();
+        crate::common::write_json(r_other.join("summary.json"), &json!({"state": "answered"}))
+            .unwrap();
+
+        let all = vec![
+            r_drifted.clone(),
+            r_same_head.clone(),
+            r_running.clone(),
+            r_old.clone(),
+            r_other.clone(),
+        ];
+
+        let brief = "在 `crates/delegate/src/launch.rs` 和 `crates/delegate/src/supervise.rs` 加共享等待。";
+        let found = discover_reusable_maps(brief, &repo, &all);
+        assert_eq!(found.len(), 2, "must cap at top 2 candidates: {found:?}");
+        // Non-drifted running (2 exact overlaps) and same-HEAD finished (1 exact overlap) beat overlap-drifted c1!
+        assert_eq!(found[0].run_id, "20261130-102000-探路-shared");
+        assert_eq!(found[0].kind, ReusableMapKind::Running);
+        assert_eq!(found[1].run_id, "20261130-101000-scout-same-head");
+        assert_eq!(
+            found[1].kind,
+            ReusableMapKind::Finished {
+                same_head: true,
+                drifted_count: 0,
+                overlap_drifted: false,
+            }
+        );
+
+        let hints = format_reusable_map_hints(&found);
+        assert_eq!(
+            hints[0],
+            "运行中探路：20261130-102000-探路-shared（重叠 2 路径）· 可传 --map 20261130-102000-探路-shared 共享等待同一张地图"
+        );
+        assert_eq!(
+            hints[1],
+            "可复用地图：20261130-101000-scout-same-head（重叠 1 路径，同 HEAD）· 下次可传 --map 20261130-101000-scout-same-head 省探路"
+        );
+
+        // Single broad directory mention (`crates/delegate/`) without exact file overlap -> NO match.
+        let broad_only = discover_reusable_maps(
+            "在 `crates/delegate/` 做无关改动",
+            &repo,
+            std::slice::from_ref(&r_same_head),
+        );
+        assert!(broad_only.is_empty(), "single directory must not trigger hint: {broad_only:?}");
+
+        // >= 2 module directory overlap without exact file match -> triggers hint.
+        let r_two_dirs = runs_dir.join("20261130-103000-review-two-dirs");
+        fs::create_dir_all(&r_two_dirs).unwrap();
+        crate::common::write_json(
+            r_two_dirs.join("meta.json"),
+            &json!({
+                "run": "20261130-103000-review-two-dirs",
+                "mode": "read-only",
+                "tier": "review",
+                "repoKey": repo_key,
+                "top": repo,
+                "startedEpoch": now_ep - 100.0,
+                "startedNs": 5000u64,
+                "base": {"head": c2},
+            }),
+        )
+        .unwrap();
+        fs::write(
+            r_two_dirs.join("result.md"),
+            "检查了 `crates/delegate/src/runs.rs` 和 `skills/delegate/references/commands.md`。\n",
+        )
+        .unwrap();
+        fs::write(r_two_dirs.join("exit_code"), "0\n").unwrap();
+        crate::common::write_json(
+            r_two_dirs.join("summary.json"),
+            &json!({"state": "delivered"}),
+        )
+        .unwrap();
+
+        let two_dir_brief = "修改 `crates/delegate/src/other_new.rs` 并更新 `skills/delegate/references/other.md`。";
+        let two_dir_hits = discover_reusable_maps(two_dir_brief, &repo, &[r_two_dirs]);
+        assert_eq!(two_dir_hits.len(), 1, "2-dir overlap must match: {two_dir_hits:?}");
+        assert_eq!(two_dir_hits[0].exact_overlap, 0);
+        assert_eq!(two_dir_hits[0].dir_overlap, 2);
+        assert_eq!(two_dir_hits[0].overlap_count, 2);
+
+        // Drifted-only candidate formats `漂移 M 文件`.
+        let drifted_only = discover_reusable_maps(brief, &repo, &[r_drifted]);
+        assert_eq!(drifted_only.len(), 1);
+        let drifted_hints = format_reusable_map_hints(&drifted_only);
+        assert!(
+            drifted_hints[0].contains("漂移 1 文件"),
+            "{:?}",
+            drifted_hints
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -2378,6 +2378,21 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             })
         });
 
+    let has_git_top = disk_dir
+        .as_ref()
+        .is_some_and(|dir| !s(&json(dir.join("meta.json")), "top").is_empty());
+    let reuse_map_cmd = show_reuse_map_command(
+        &run_id,
+        &mode,
+        &tier,
+        &state,
+        question,
+        policy_refused,
+        has_result,
+        original_expired,
+        has_git_top,
+    );
+
     if json_mode {
         let mut next = serde_json::Map::new();
         if has_result {
@@ -2388,6 +2403,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         }
         if let Some(ref cmd) = try_local_cmd {
             next.insert("tryLocal".into(), json!(cmd));
+        }
+        if let Some(ref cmd) = reuse_map_cmd {
+            next.insert("reuseMap".into(), json!(cmd));
         }
         if archive_alive {
             next.insert("archive".into(), json!(archive_path));
@@ -2694,6 +2712,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         if let Some(ref cmd) = try_local_cmd {
             next_parts.push(format!("本机试跑 {cmd}"));
         }
+        if let Some(ref cmd) = reuse_map_cmd {
+            next_parts.push(format!("复用地图：{cmd}"));
+        }
         if archive_alive {
             next_parts.push(format!("原文归档 {archive_path}"));
         }
@@ -2702,6 +2723,33 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         }
     }
     Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_reuse_map_command(
+    run_id: &str,
+    mode: &str,
+    tier: &str,
+    state: &str,
+    question: bool,
+    policy_refused: bool,
+    has_result: bool,
+    original_expired: bool,
+    has_git_top: bool,
+) -> Option<String> {
+    if !original_expired
+        && mode == "read-only"
+        && matches!(tier, "scout" | "review")
+        && matches!(state, "delivered" | "answered")
+        && !question
+        && !policy_refused
+        && has_result
+        && has_git_top
+    {
+        Some(format!("delegate start --tier write --map {run_id} ..."))
+    } else {
+        None
+    }
 }
 
 /// Compact per-run record folded from `<state>/history/*/history.jsonl` in a single tail-chunk pass.
@@ -3445,6 +3493,44 @@ mod tests {
         assert_eq!(all_ev.events, full_ev);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn show_reuse_map_command_filters_git_state_and_tier() {
+        assert_eq!(
+            show_reuse_map_command("r-scout", "read-only", "scout", "answered", false, false, true, false, true)
+                .as_deref(),
+            Some("delegate start --tier write --map r-scout ...")
+        );
+        assert_eq!(
+            show_reuse_map_command("r-rev", "read-only", "review", "delivered", false, false, true, false, true)
+                .as_deref(),
+            Some("delegate start --tier write --map r-rev ...")
+        );
+        assert_eq!(
+            show_reuse_map_command("r-nongit", "read-only", "scout", "answered", false, false, true, false, false),
+            None
+        );
+        assert_eq!(
+            show_reuse_map_command("r-fail", "read-only", "scout", "failed", false, false, true, false, true),
+            None
+        );
+        assert_eq!(
+            show_reuse_map_command("r-q", "read-only", "scout", "answered", true, false, true, false, true),
+            None
+        );
+        assert_eq!(
+            show_reuse_map_command("r-pol", "read-only", "scout", "answered", false, true, true, false, true),
+            None
+        );
+        assert_eq!(
+            show_reuse_map_command("r-exp", "read-only", "scout", "answered", false, false, true, true, true),
+            None
+        );
+        assert_eq!(
+            show_reuse_map_command("r-write", "write", "write", "delivered", false, false, true, false, true),
+            None
+        );
     }
 
     #[test]

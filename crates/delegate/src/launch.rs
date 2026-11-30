@@ -1872,6 +1872,7 @@ fn launch_scout_for_write(
     launch(scout_o, &scout_prompt, workdir, "read-only", &extra, None)
 }
 
+#[derive(Debug)]
 struct ResolvedMap {
     source: String,
     kind: &'static str,
@@ -1880,11 +1881,52 @@ struct ResolvedMap {
     source_roots: Vec<String>,
 }
 
+#[derive(Debug)]
+struct PendingMap {
+    source: String,
+    run_dir: PathBuf,
+    source_roots: Vec<String>,
+}
+
+#[derive(Debug)]
+enum ReusedMapResolution {
+    Ready(ResolvedMap),
+    Pending(PendingMap),
+}
+
+fn same_repo_for_map(prior_meta: &Value, workdir: &Path, repo: Option<&Path>) -> bool {
+    let cur_root = repo.unwrap_or(workdir);
+    let cur_key = repo_key(cur_root);
+    if let Some(rk) = prior_meta["repoKey"].as_str().filter(|v| !v.is_empty()) {
+        return !cur_key.is_empty() && rk == cur_key;
+    }
+    for field in [
+        s(&prior_meta["worktree"], "source"),
+        s(prior_meta, "top"),
+        s(prior_meta, "workdir"),
+    ] {
+        if field.is_empty() {
+            continue;
+        }
+        let p = Path::new(field);
+        let key = repo_key(p);
+        if !cur_key.is_empty() && !key.is_empty() && key == cur_key {
+            return true;
+        }
+        let norm_cur = fs::canonicalize(cur_root).unwrap_or_else(|_| cur_root.to_path_buf());
+        let norm_p = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if norm_cur == norm_p {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_reused_map(
     raw_arg: &str,
     workdir: &Path,
     repo: Option<&Path>,
-) -> Res<ResolvedMap> {
+) -> Res<ReusedMapResolution> {
     let arg = raw_arg.trim();
     if arg.is_empty() {
         return Err("--map 不能为空：请指定侦察运行 id 或地图文件路径".into());
@@ -1913,13 +1955,13 @@ fn resolve_reused_map(
             let base_commit = repo
                 .and_then(|top| git_text(top, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]).ok())
                 .unwrap_or_default();
-            return Ok(ResolvedMap {
+            return Ok(ReusedMapResolution::Ready(ResolvedMap {
                 source: arg.to_string(),
                 kind: "file",
                 base_commit,
                 text,
                 source_roots: Vec::new(),
-            });
+            }));
         }
         if path.is_dir() && !path.join("meta.json").is_file() {
             return Err(format!("--map 目标是目录而非地图文件或运行目录：{arg}"));
@@ -1951,9 +1993,25 @@ fn resolve_reused_map(
     };
     let st = runs::state(&run_dir);
     if runs::active(&st) {
-        return Err(format!(
-            "--map 运行 {run_id} 尚未结束（当前状态：{st}），尚无最终结果"
-        ));
+        let prior_mode = s(&prior_meta, "mode");
+        let prior_tier = s(&prior_meta, "tier");
+        let is_ro_scout_or_review = prior_mode == "read-only"
+            && (matches!(prior_tier, "scout" | "review") || b(&prior_meta, "scoutForWrite"));
+        if !is_ro_scout_or_review {
+            return Err(format!(
+                "--map 运行 {run_id} 尚未结束（当前状态：{st}），且不是只读 scout/review（mode={prior_mode}, tier={prior_tier}），无法共享等待"
+            ));
+        }
+        if !same_repo_for_map(&prior_meta, workdir, repo) {
+            return Err(format!(
+                "--map 运行 {run_id} 属于其他仓库，无法共享等待运行中的探路"
+            ));
+        }
+        return Ok(ReusedMapResolution::Pending(PendingMap {
+            source: run_id,
+            run_dir,
+            source_roots: crate::scout_first::collect_map_source_roots(&prior_meta),
+        }));
     }
     let archive_dir = resolve_upstream_archive_dir(&run_dir, &prior_meta);
     let Some(result_path) =
@@ -1973,59 +2031,21 @@ fn resolve_reused_map(
         ));
     }
 
-    let wt_base =
-        find_upstream_record_file(&run_dir, archive_dir.as_deref(), "worktree-base-commit")
-            .map(|p| read(&p).trim().to_string())
-            .unwrap_or_default();
-    let base_head = s(&prior_meta["base"], "head").to_string();
-    let net_base = s(&prior_meta, "netBase").to_string();
-    let candidates = [wt_base, base_head, net_base];
-    let base_commit = if let Some(top) = repo {
-        candidates
-            .iter()
-            .find(|sha| !sha.is_empty() && git_object_type(top, sha).as_deref() == Some("commit"))
-            .cloned()
-            .or_else(|| candidates.into_iter().find(|sha| !sha.is_empty()))
-            .unwrap_or_default()
-    } else {
-        candidates
-            .into_iter()
-            .find(|sha| !sha.is_empty())
-            .unwrap_or_default()
-    };
+    let base_commit = crate::scout_first::resolve_map_base_commit(
+        &run_dir,
+        archive_dir.as_deref(),
+        &prior_meta,
+        repo,
+    );
+    let source_roots = crate::scout_first::collect_map_source_roots(&prior_meta);
 
-    let mut source_roots: Vec<String> = Vec::new();
-    let mut push_root = |raw: &str| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let owned = trimmed.to_string();
-        if !source_roots.contains(&owned) {
-            source_roots.push(owned);
-        }
-        let p = Path::new(trimmed);
-        if p.exists() {
-            if let Ok(canon) = fs::canonicalize(p) {
-                let cstr = canon.to_string_lossy().into_owned();
-                if !cstr.is_empty() && !source_roots.contains(&cstr) {
-                    source_roots.push(cstr);
-                }
-            }
-        }
-    };
-    push_root(s(&prior_meta["worktree"], "path"));
-    push_root(s(&prior_meta, "workdir"));
-    push_root(s(&prior_meta["worktree"], "source"));
-    push_root(s(&prior_meta, "top"));
-
-    Ok(ResolvedMap {
+    Ok(ReusedMapResolution::Ready(ResolvedMap {
         source: run_id,
         kind: "run",
         base_commit,
         text,
         source_roots,
-    })
+    }))
 }
 
 pub fn start(mut o: Options) -> Res<PathBuf> {
@@ -2361,17 +2381,55 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
             None,
         )?;
     }
+    if o.map.is_none() && !o.read_only && !o.no_scout {
+        if let Some(top) = repo.as_deref() {
+            let mut cand_runs = runs::all_runs();
+            let top_runs_dir = top.join(".local/run/delegate");
+            if top_runs_dir.is_dir() && top_runs_dir != runs_root() {
+                let mut seen: std::collections::HashSet<PathBuf> = cand_runs
+                    .iter()
+                    .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                    .collect();
+                for r in runs::all_runs_in(&top_runs_dir) {
+                    let canon = fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
+                    if seen.insert(canon) {
+                        cand_runs.push(r);
+                    }
+                }
+            }
+            let candidates =
+                crate::scout_first::discover_reusable_maps(&prompt, top, &cand_runs);
+            for line in crate::scout_first::format_reusable_map_hints(&candidates) {
+                eprintln!("delegate: {line}");
+            }
+        }
+    }
     let mut scout_echo: Option<String> = None;
     if let Some(map_arg) = o.map.as_deref() {
-        let resolved = resolve_reused_map(map_arg, &workdir, repo.as_deref())?;
-        extra["reusedMap"] = json!({
-            "source": resolved.source,
-            "sourceKind": resolved.kind,
-            "baseCommit": resolved.base_commit,
-            "text": resolved.text,
-            "sourceRoots": resolved.source_roots,
-        });
-        scout_echo = Some(format!("探路：复用地图（{}）", resolved.source));
+        match resolve_reused_map(map_arg, &workdir, repo.as_deref())? {
+            ReusedMapResolution::Ready(resolved) => {
+                extra["reusedMap"] = json!({
+                    "source": resolved.source,
+                    "sourceKind": resolved.kind,
+                    "baseCommit": resolved.base_commit,
+                    "text": resolved.text,
+                    "sourceRoots": resolved.source_roots,
+                });
+                scout_echo = Some(format!("探路：复用地图（{}）", resolved.source));
+            }
+            ReusedMapResolution::Pending(pending) => {
+                extra["reusedMapPending"] = json!({
+                    "source": pending.source,
+                    "sourceKind": "run",
+                    "runDir": pending.run_dir,
+                    "sourceRoots": pending.source_roots,
+                });
+                extra["scoutRun"] = json!(&pending.source);
+                extra["scoutRunDir"] = json!(&pending.run_dir);
+                extra["rawBrief"] = json!(&prompt);
+                scout_echo = Some(format!("探路：共享等待地图（{}）", pending.source));
+            }
+        }
     } else if !o.read_only && o.worktree {
         if o.no_scout {
             scout_echo = Some("探路：跳过（--no-scout）".to_string());
@@ -3796,13 +3854,15 @@ pub fn launch(
     };
 
     let scout_first = b(&extra, "scoutFirst");
+    let shared_map_pending = extra["reusedMapPending"].is_object();
+    let wait_for_scout = scout_first || shared_map_pending;
     // Critical section: ONLY capacity/admission checks + run directory & slot registration
     // under the single short-lived `<state>/.state.lock` (<5ms, zero git/subprocess/sleep).
     let (run, slot_file, deferred, reason, queued_ns, model_cap, started_at, started_epoch, started_ns, queued_at, q_ahead, area_experiment, cmd_out_experiment) = {
         let _state_lock = crate::locks::acquire_state(&slots).map_err(|e| e.to_string())?;
 
         let active_runs = active_machine(&slots);
-        if !scout_first {
+        if !wait_for_scout {
             capacity(&active_runs, &extra["configCapacity"], &repo)?;
         }
         if o.tier_picked && !o.agent_pinned {
@@ -3821,7 +3881,7 @@ pub fn launch(
             "parent": extra["parent"]["run"],
             "queuedNs": now_ns() as u64
         });
-        let reason = if scout_first {
+        let reason = if wait_for_scout {
             None
         } else {
             crate::queue::reason(&admission, &active_runs)?
@@ -3926,10 +3986,17 @@ pub fn launch(
             if !mb.is_empty() {
                 provisional["mapBaseCommit"] = json!(mb);
             }
+        } else if shared_map_pending {
+            let ms = s(&extra["reusedMapPending"], "source");
+            if !ms.is_empty() {
+                provisional["mapSource"] = json!(ms);
+            }
         }
-        let (queued_at, q_ahead, queued_ns) = if scout_first {
+        let (queued_at, q_ahead, queued_ns) = if wait_for_scout {
             touch(run.join(".scouting"));
-            provisional["scoutFirst"] = json!(true);
+            if scout_first {
+                provisional["scoutFirst"] = json!(true);
+            }
             provisional["scoutRun"] = extra["scoutRun"].clone();
             write_json(run.join("meta.json"), &provisional)?;
             (String::new(), 0usize, admission["queuedNs"].clone())
@@ -4044,7 +4111,7 @@ pub fn launch(
         scout_reply_map_end = Some(map_end);
         Some(composed)
     } else {
-        if scout_first {
+        if wait_for_scout {
             let raw = s(extra, "rawBrief");
             let raw = if raw.is_empty() { prompt } else { raw };
             let _ = write(run.join("raw-brief.md"), raw);
@@ -4323,7 +4390,7 @@ pub fn launch(
     // newly tracked subdirectories in a reused pool slot.
     let reused_existing_tree = tree.is_object() && !s(&tree, "path").is_empty();
     let mut workdir_fallback: Option<String> = None;
-    if !deferred && !scout_first {
+    if !deferred && !wait_for_scout {
         workdir_fallback = allocate_tree(&mut tree, &mut wd, workdir, &run, mode, &o.share);
     } else if tree.is_object() && s(&tree, "path").is_empty() {
         let (_, fb) = resolve_worktree_subdir(&tree, workdir, &o.share);
@@ -4474,7 +4541,7 @@ pub fn launch(
                     meta["netBaseTree"] = parent["netBaseTree"].clone();
                 }
             }
-        } else if !scout_first {
+        } else if !wait_for_scout {
             if let Some(head) = read_git_head(&source) {
                 meta["netBase"] = json!(head);
             }
@@ -4611,12 +4678,34 @@ pub fn launch(
         meta["cmdOut"] = exp.clone();
     }
     let effective_prompt_split = effective_prompt.trim_end_matches('\n').len();
-    if scout_first {
+    if wait_for_scout {
         meta["phase"] = json!("scouting");
-        meta["scoutFirst"] = json!(true);
+        if scout_first {
+            meta["scoutFirst"] = json!(true);
+        }
         meta["scoutRun"] = extra["scoutRun"].clone();
         meta["scoutRunDir"] = extra["scoutRunDir"].clone();
         meta["scoutPromptSplit"] = json!(effective_prompt_split);
+    }
+    if shared_map_pending {
+        let rm = &extra["reusedMapPending"];
+        let map_source = s(rm, "source");
+        let map_kind = s(rm, "sourceKind");
+        if !map_source.is_empty() {
+            meta["mapSource"] = json!(map_source);
+        }
+        let mut scout_doc = json!({
+            "run": map_source,
+            "status": "waiting",
+            "reused": true,
+            "mapSource": map_source,
+            "mapSourceKind": if map_kind.is_empty() { "run" } else { map_kind },
+        });
+        let source_roots = strings(&rm["sourceRoots"]);
+        if !source_roots.is_empty() {
+            scout_doc["sourceRoots"] = json!(source_roots);
+        }
+        meta["scout"] = scout_doc;
     }
     if b(extra, "scoutForWrite") {
         meta["scoutForWrite"] = json!(true);
@@ -4721,7 +4810,7 @@ pub fn launch(
                 crate::events::started_payload(&meta, false),
             );
         }
-        let initial_state = if scout_first {
+        let initial_state = if wait_for_scout {
             "scouting"
         } else if deferred {
             "waiting"
@@ -4750,7 +4839,7 @@ pub fn launch(
         );
     }
     crate::work::check_stale_and_expired();
-    if !deferred && !scout_first {
+    if !deferred && !wait_for_scout {
         crate::eta::record_pred_started(&run, &meta);
     }
     let explicit_startup_timeout = if cfg!(debug_assertions) {
@@ -5167,7 +5256,11 @@ mod purpose_tests {
 
         let valid_file = dir.join("map.md");
         fs::write(&valid_file, "改 `src/a.rs`\n").unwrap();
-        let resolved = resolve_reused_map(&valid_file.to_string_lossy(), &dir, None).unwrap();
+        let ReusedMapResolution::Ready(resolved) =
+            resolve_reused_map(&valid_file.to_string_lossy(), &dir, None).unwrap()
+        else {
+            panic!("expected Ready map for local file");
+        };
         assert_eq!(resolved.kind, "file");
         assert!(resolved.text.contains("src/a.rs"));
         assert!(resolved.source_roots.is_empty());
@@ -5192,8 +5285,11 @@ mod purpose_tests {
         write(scout_run_dir.join("result.md"), "看 [a.rs](file:///tmp/a.rs)\n").unwrap();
         write(scout_run_dir.join("exit_code"), "0\n").unwrap();
         write_json(scout_run_dir.join("summary.json"), &json!({"state": "answered"})).unwrap();
-        let resolved_run =
-            resolve_reused_map(&scout_run_dir.to_string_lossy(), &dir, None).unwrap();
+        let ReusedMapResolution::Ready(resolved_run) =
+            resolve_reused_map(&scout_run_dir.to_string_lossy(), &dir, None).unwrap()
+        else {
+            panic!("expected Ready map for finished run");
+        };
         assert_eq!(resolved_run.kind, "run");
         assert!(resolved_run
             .source_roots
@@ -5203,6 +5299,115 @@ mod purpose_tests {
             .contains(&scout_wd.to_string_lossy().into_owned()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_reused_map_accepts_active_same_repo_scout_and_rejects_write_or_other_repo() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-resolve-map-active-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let repo = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        git(&repo_b, &["init", "-q"]).unwrap();
+        let rk_a = repo_key(&repo);
+        let rk_b = repo_key(&repo_b);
+        let alive_pid = format!("{}\n", std::process::id());
+
+        // 1. Active running read-only scout in same repo -> Pending
+        let running_scout = base.join("20261130-120000-探路-a");
+        fs::create_dir_all(&running_scout).unwrap();
+        write_json(
+            running_scout.join("meta.json"),
+            &json!({
+                "run": "20261130-120000-探路-a",
+                "mode": "read-only",
+                "tier": "scout",
+                "scoutForWrite": true,
+                "repoKey": rk_a,
+                "top": repo,
+                "workdir": repo,
+            }),
+        )
+        .unwrap();
+        write(running_scout.join("supervisor.pid"), &alive_pid).unwrap();
+        match resolve_reused_map(&running_scout.to_string_lossy(), &repo, Some(&repo)).unwrap() {
+            ReusedMapResolution::Pending(p) => {
+                assert_eq!(p.source, "20261130-120000-探路-a");
+                assert_eq!(p.run_dir, running_scout);
+            }
+            ReusedMapResolution::Ready(_) => panic!("expected Pending for running scout"),
+        }
+
+        // 2. Active queued (`waiting`) read-only review in same repo -> Pending
+        let queued_review = base.join("20261130-120100-review-q");
+        fs::create_dir_all(&queued_review).unwrap();
+        write_json(
+            queued_review.join("meta.json"),
+            &json!({
+                "run": "20261130-120100-review-q",
+                "mode": "read-only",
+                "tier": "review",
+                "repoKey": rk_a,
+                "top": repo,
+                "workdir": repo,
+            }),
+        )
+        .unwrap();
+        write(queued_review.join("supervisor.pid"), &alive_pid).unwrap();
+        touch(queued_review.join(".waiting"));
+        assert_eq!(runs::state(&queued_review), "waiting");
+        match resolve_reused_map(&queued_review.to_string_lossy(), &repo, Some(&repo)).unwrap() {
+            ReusedMapResolution::Pending(p) => assert_eq!(p.source, "20261130-120100-review-q"),
+            ReusedMapResolution::Ready(_) => panic!("expected Pending for queued review"),
+        }
+
+        // 3. Active write run -> fail-closed Err
+        let active_write = base.join("20261130-120200-write-busy");
+        fs::create_dir_all(&active_write).unwrap();
+        write_json(
+            active_write.join("meta.json"),
+            &json!({
+                "run": "20261130-120200-write-busy",
+                "mode": "write",
+                "tier": "write",
+                "repoKey": rk_a,
+                "top": repo,
+                "workdir": repo,
+            }),
+        )
+        .unwrap();
+        write(active_write.join("supervisor.pid"), &alive_pid).unwrap();
+        let write_err =
+            resolve_reused_map(&active_write.to_string_lossy(), &repo, Some(&repo)).unwrap_err();
+        assert!(write_err.contains("不是只读 scout/review"), "{write_err}");
+
+        // 4. Active scout in DIFFERENT repo -> fail-closed Err
+        let other_repo_scout = base.join("20261130-120300-scout-other");
+        fs::create_dir_all(&other_repo_scout).unwrap();
+        write_json(
+            other_repo_scout.join("meta.json"),
+            &json!({
+                "run": "20261130-120300-scout-other",
+                "mode": "read-only",
+                "tier": "scout",
+                "repoKey": rk_b,
+                "top": repo_b,
+                "workdir": repo_b,
+            }),
+        )
+        .unwrap();
+        write(other_repo_scout.join("supervisor.pid"), &alive_pid).unwrap();
+        let repo_err =
+            resolve_reused_map(&other_repo_scout.to_string_lossy(), &repo, Some(&repo))
+                .unwrap_err();
+        assert!(repo_err.contains("其他仓库"), "{repo_err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

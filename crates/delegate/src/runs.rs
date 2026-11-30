@@ -920,7 +920,7 @@ pub fn next_step(
             "the colleague asks for a decision; answer with {script} reply {name} '<decision>' (not rework)"
         ));
     }
-    if b(sum, "policyRefused") {
+    if b(sum, "policyRefused") || b(sum, "policyRefusal") {
         if s(meta, "mode") == "write" && !run.join(".applied").exists() {
             return Some(format!(
                 "结论被模型服务拒绝；先核对 review.md 与 {script} files {name}，再决定 {script} apply {name} 或 {script} reply {name} '重写结论'"
@@ -989,6 +989,14 @@ pub fn next_step(
                 "files",
             )
         };
+        if s(meta, "mode") == "read-only"
+            && matches!(s(meta, "tier"), "scout" | "review")
+            && !s(meta, "top").is_empty()
+        {
+            return Some(format!(
+                "复用地图：delegate start --tier write --map {name} ..."
+            ));
+        }
         if s(meta, "mode") != "write" || changed_files == 0 {
             return None;
         }
@@ -1386,6 +1394,9 @@ fn status_with_opts_and_work(
     if meta["mapDriftedFiles"].is_array() {
         out["mapDriftedFiles"] = meta["mapDriftedFiles"].clone();
         out["mapDriftedCount"] = json!(meta["mapDriftedFiles"].as_array().map(Vec::len).unwrap_or(0));
+    }
+    if meta["scout"].is_object() {
+        out["scout"] = meta["scout"].clone();
     }
     if sum.is_object() {
         for key in [
@@ -2967,5 +2978,59 @@ mod agy_conversation_tests {
             strip_trailing_ellipsis("探路-design-infer-major…"),
             "探路-design-infer-major"
         );
+    }
+
+    #[test]
+    fn next_step_emits_reuse_map_hint_only_for_delivered_git_read_only_scout_or_review() {
+        let dummy = Path::new("/tmp/nonexistent-next-step-run");
+        let scout_git = json!({
+            "run": "20261130-100000-scout-map",
+            "mode": "read-only",
+            "tier": "scout",
+            "top": "/tmp/demo-repo",
+        });
+        assert_eq!(
+            next_step(dummy, &scout_git, "answered", &json!({}), false).as_deref(),
+            Some("复用地图：delegate start --tier write --map 20261130-100000-scout-map ...")
+        );
+
+        let review_git = json!({
+            "run": "20261130-100100-rev-map",
+            "mode": "read-only",
+            "tier": "review",
+            "top": "/tmp/demo-repo",
+        });
+        assert_eq!(
+            next_step(dummy, &review_git, "delivered", &json!({}), false).as_deref(),
+            Some("复用地图：delegate start --tier write --map 20261130-100100-rev-map ...")
+        );
+
+        // Non-git directory (`top: null`) -> no --map hint.
+        let scout_nongit = json!({
+            "run": "20261130-100200-scout-nongit",
+            "mode": "read-only",
+            "tier": "scout",
+            "top": Value::Null,
+        });
+        assert_eq!(next_step(dummy, &scout_nongit, "answered", &json!({}), false), None);
+
+        // Failed / rejected / question / policyRefused -> never shows --map hint.
+        for bad_state in ["failed", "rejected", "stopped", "timeout"] {
+            let step = next_step(dummy, &scout_git, bad_state, &json!({}), false);
+            assert!(
+                !step.as_deref().unwrap_or("").contains("复用地图："),
+                "state={bad_state} should not show reuse-map hint: {step:?}"
+            );
+        }
+        let q_step = next_step(dummy, &scout_git, "answered", &json!({"question": true}), false);
+        assert!(!q_step.as_deref().unwrap_or("").contains("复用地图："));
+        let pol_step = next_step(
+            dummy,
+            &scout_git,
+            "answered",
+            &json!({"policyRefused": true}),
+            false,
+        );
+        assert!(!pol_step.as_deref().unwrap_or("").contains("复用地图："));
     }
 }
