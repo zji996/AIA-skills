@@ -113,7 +113,7 @@ fn snapshot_wide_screen_renders_rounded_borders_bars_relative_time_and_lane_mete
     assert!(screen.contains("在跑 1"), "{screen}");
     assert!(screen.contains("排队 1"), "{screen}");
 
-    // Unregistered group auto-expanded with chronological rounds & badges
+    // Unregistered group auto-expanded: active/pending runs on top, converged merged run folded
     assert!(screen.contains("▾ 未登记 5 条"), "{screen}");
     assert!(screen.contains('▎'), "{screen}");
     assert!(screen.contains("第1轮·初稿") && screen.contains("第2轮·reply"), "{screen}");
@@ -121,7 +121,11 @@ fn snapshot_wide_screen_renders_rounded_borders_bars_relative_time_and_lane_mete
     assert!(screen.contains("验✓"), "{screen}");
     assert!(screen.contains("保!"), "{screen}");
     assert!(screen.contains("验✗"), "{screen}");
-    assert!(screen.contains("已合") && screen.contains("未合"), "{screen}");
+    assert!(screen.contains("未合"), "{screen}");
+    assert!(
+        screen.contains("▸ 历史已收敛 1 条（Space 展开）"),
+        "converged merged run should default-fold under 历史已收敛:\n{screen}"
+    );
 
     // Right detail pane renders Markdown cleanly (no raw **, `, ##, or file:///)
     assert!(screen.contains("结论摘要"), "{screen}");
@@ -2907,26 +2911,24 @@ fn remote_exec_cross_repo_and_reply_chain_at_80_and_120_cols() {
     assert!(ov80.contains("@gpu-1"), "remote host alias missing from 80-col overview:\n{ov80}");
     assert!(!ov80.contains("reply to "), "raw reply prefix leaked in 80-col overview:\n{ov80}");
 
-    // Work tab ('1', 120 cols): unregistered fold auto-expands with reply chain flattened into 3 chronological sub-rows
-    // plus the remote run; initial selection lands on round 1 and shows full 3-round details in right pane.
+    // Work tab ('1', 120 cols): unregistered fold auto-expands with active running remote run
+    // prioritized above pending reply-chain sub-rows; initial selection lands on the running run.
     app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
-    let work120 = render_to_string(&mut app, 120, 36);
-    assert_lines_fit_width(&work120, 120);
-    assert!(work120.contains("模型蒸馏架构"), "reply chain missing in 120-col work:\n{work120}");
-    assert!(work120.contains("第1轮") && work120.contains("第3轮"), "reply rounds missing in 120-col work:\n{work120}");
-    assert!(!work120.contains("reply to "), "raw reply prefix leaked in work:\n{work120}");
-    assert!(work120.contains("底盘蒸馏 M4"), "remote run missing in 120-col work:\n{work120}");
-    assert!(work120.contains("@gpu-1"), "remote host alias missing in 120-col work:\n{work120}");
-    assert!(work120.contains("会话轮次与各轮原文 (共 3 轮)"), "expanded reply rounds missing in detail:\n{work120}");
-    assert!(work120.contains("round-2-result.md"), "intra-run rework result path missing in detail:\n{work120}");
-    assert!(work120.contains("42 行") && work120.contains("1200 字"), "round stats missing in detail:\n{work120}");
-
-    // Move down past rounds 2 & 3 to the remote run -> detail pane shows remote command & output tail
-    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // round 2
-    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // round 3
-    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // remote run
     let remote_detail_120 = render_to_string(&mut app, 120, 36);
     assert_lines_fit_width(&remote_detail_120, 120);
+    let pos_running = remote_detail_120
+        .find("底盘蒸馏 M4")
+        .expect("remote run missing in 120-col work");
+    let pos_pending = remote_detail_120
+        .find("模型蒸馏架构")
+        .expect("reply chain missing in 120-col work");
+    assert!(
+        pos_running < pos_pending,
+        "running unregistered run must appear above pending runs:\n{remote_detail_120}"
+    );
+    assert!(remote_detail_120.contains("第1轮") && remote_detail_120.contains("第3轮"), "reply rounds missing in 120-col work:\n{remote_detail_120}");
+    assert!(!remote_detail_120.contains("reply to "), "raw reply prefix leaked in work:\n{remote_detail_120}");
+    assert!(remote_detail_120.contains("@gpu-1"), "remote host alias missing in 120-col work:\n{remote_detail_120}");
     assert!(remote_detail_120.contains("远端执行: @gpu-1"), "remote detail header missing:\n{remote_detail_120}");
     assert!(
         remote_detail_120.contains("scripts/") && remote_detail_120.contains("train.py"),
@@ -2935,10 +2937,18 @@ fn remote_exec_cross_repo_and_reply_chain_at_80_and_120_cols() {
     assert!(remote_detail_120.contains("远端输出尾部 (最近 2 行)"), "remote tail header missing:\n{remote_detail_120}");
     assert!(remote_detail_120.contains("epoch 11 loss=0.118"), "remote tail content missing:\n{remote_detail_120}");
 
-    // Work tab at 80 cols (narrow mode: left list shows @gpu-1, open full detail on right/narrow)
+    // Work tab at 80 cols (narrow mode: left list shows @gpu-1)
     let remote_narrow_80 = render_to_string(&mut app, 80, 36);
     assert_lines_fit_width(&remote_narrow_80, 80);
     assert!(remote_narrow_80.contains("@gpu-1"), "remote host missing at 80 cols:\n{remote_narrow_80}");
+
+    // Move down to the pending reply chain -> right detail pane shows full 3-round details
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // round 1
+    let work120 = render_to_string(&mut app, 120, 36);
+    assert_lines_fit_width(&work120, 120);
+    assert!(work120.contains("会话轮次与各轮原文 (共 3 轮)"), "expanded reply rounds missing in detail:\n{work120}");
+    assert!(work120.contains("round-2-result.md"), "intra-run rework result path missing in detail:\n{work120}");
+    assert!(work120.contains("42 行") && work120.contains("1200 字"), "round stats missing in detail:\n{work120}");
 }
 
 #[test]
@@ -4354,5 +4364,352 @@ fn colab_multi_session_stop_modal_targets_alerting_session_and_top_bar_fits_medi
     assert!(
         top140.contains("Colab ⚡ L4 · 1.8 CU/h · 剩 2498.1 CU") && top140.contains("step 12400"),
         "140-col top bar must preserve balance and step while truncating long runName:\n{top140}"
+    );
+}
+
+#[test]
+fn colab_idle_capsule_fits_110_115_120_and_160_cols_with_account_and_merged_today() {
+    use delegate_tui::colab::ColabState;
+
+    let snap_raw = r#"{
+        "schemaVersion": 1,
+        "generatedEpoch": 1796052900,
+        "pulse": {
+            "ownerOpen": 0,
+            "controllerPending": 0,
+            "runningRuns": 3,
+            "queuedRuns": 0,
+            "mergedToday": 41,
+            "p0Alert": false,
+            "quotaAlert": false,
+            "pendingHasUrgent": false
+        },
+        "repos": [{
+            "path": "/home/dev/demo-api",
+            "runs": [
+                {"run": "20261130-150000-r1", "name": "run-1", "state": "running", "mode": "write", "ageSeconds": 60}
+            ]
+        }],
+        "work": [],
+        "agyAccounts": {
+            "active": "dan@example.com",
+            "accounts": [{
+                "id": "dan@example.com",
+                "active": true,
+                "quota": {
+                    "ok": true,
+                    "fetchedAt": "2026-11-30T15:30:00Z",
+                    "entries": [
+                        {"pool": "Gemini Pro", "window": "weekly", "remainingPct": 73.0}
+                    ]
+                }
+            }]
+        },
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": [],
+        "candidates": []
+    }"#;
+    let snap = delegate_tui::data::parse_snapshot_json(
+        snap_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/demo-api")),
+    )
+    .expect("snapshot parses");
+    let mut app = App::new(
+        snap,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/demo-api"),
+        5,
+    );
+    app.colab = Some(ColabState {
+        cli_available: true,
+        balance_x100: Some(249976),
+        rate_per_hr_x100: 0,
+        active_assignments: 0,
+        updated_at_epoch: Some(current_utc_epoch()),
+        ..ColabState::default()
+    });
+
+    // 160 cols: full idle capsule + 今日合入 41 both visible
+    let s160 = render_to_string(&mut app, 160, 28);
+    assert_lines_fit_width(&s160, 160);
+    let top160 = s160.lines().next().unwrap_or("");
+    assert!(
+        top160.contains("Colab 2499.8 CU · 空闲") && top160.contains("今日合入 41"),
+        "160-col top bar must keep full Colab idle capsule and merged count:\n{top160}"
+    );
+
+    // 120 cols: compact Colab 2.5k capsule visible (prioritized above 今日合入)
+    let s120 = render_to_string(&mut app, 120, 28);
+    assert_lines_fit_width(&s120, 120);
+    let top120 = s120.lines().next().unwrap_or("");
+    assert!(
+        top120.contains("Colab 2.5k") && top120.contains("周73%"),
+        "120-col top bar must show compact Colab 2.5k alongside account summary:\n{top120}"
+    );
+
+    // 115 cols: compact Colab 2.5k + account summary both visible
+    let s115 = render_to_string(&mut app, 115, 28);
+    assert_lines_fit_width(&s115, 115);
+    let top115 = s115.lines().next().unwrap_or("");
+    assert!(
+        top115.contains("Colab 2.5k") && top115.contains("周73%"),
+        "115-col top bar must show compact Colab 2.5k and account summary:\n{top115}"
+    );
+
+    // 110 cols: Colab capsule still guaranteed visible without overflow (compact or full)
+    let s110 = render_to_string(&mut app, 110, 28);
+    assert_lines_fit_width(&s110, 110);
+    let top110 = s110.lines().next().unwrap_or("");
+    assert!(
+        top110.contains("Colab 2.5k") || top110.contains("Colab 2499.8 CU"),
+        "110-col top bar must retain Colab capsule:\n{top110}"
+    );
+
+    // 80 cols: ultra-compact fits without overflow (full or compact, and degrades under filter)
+    let s80 = render_to_string(&mut app, 80, 28);
+    assert_lines_fit_width(&s80, 80);
+    let top80 = s80.lines().next().unwrap_or("");
+    assert!(
+        top80.contains("Colab 2.5k") || top80.contains("Colab 2499.8 CU"),
+        "80-col ultra-compact top bar should fit Colab capsule:\n{top80}"
+    );
+    app.filter = "abcdefgh".to_string();
+    let s80_filtered = render_to_string(&mut app, 80, 28);
+    assert_lines_fit_width(&s80_filtered, 80);
+    let top80_f = s80_filtered.lines().next().unwrap_or("");
+    assert!(
+        top80_f.contains("Colab 2.5k") && top80_f.contains("滤:abcdefgh"),
+        "80-col filtered ultra-compact top bar should degrade to compact Colab 2.5k:\n{top80_f}"
+    );
+}
+
+#[test]
+fn unregistered_runs_prioritize_active_and_fold_converged_history_with_space_and_jump() {
+    use delegate_tui::app::{WorkFoldKind, WorkRow};
+
+    let mut runs_json = Vec::new();
+    // 12 early-morning converged runs (applied / adopted scout / collected / superseded parent)
+    for i in 0..8 {
+        runs_json.push(format!(
+            r#"{{"run":"20261130-080{i}00-hist-merged-{i}","name":"早上已合任务{i}","state":"delivered","mode":"write","applied":true,"startedAt":"2026-11-30T08:0{i}:00Z","elapsedSeconds":120}}"#
+        ));
+    }
+    runs_json.push(
+        r#"{"run":"20261130-090000-hist-scout","name":"早上探路已采图","state":"answered","mode":"read-only","scoutAdoptedBy":"20261130-091000-writer","startedAt":"2026-11-30T09:00:00Z","elapsedSeconds":60}"#.to_string(),
+    );
+    runs_json.push(
+        r#"{"run":"20261130-092000-hist-read","name":"早上只读已收取","state":"answered","mode":"read-only","resultReadAt":"2026-11-30T09:25:00Z","startedAt":"2026-11-30T09:20:00Z","elapsedSeconds":40}"#.to_string(),
+    );
+    runs_json.push(
+        r#"{"run":"20261130-093000-hist-cleaned","name":"早上已清理任务","state":"cleaned","mode":"write","cleaned":true,"startedAt":"2026-11-30T09:30:00Z"}"#.to_string(),
+    );
+    runs_json.push(
+        r#"{"run":"20261130-121915-line-b-b0-reproject","name":"line-b-b0-reproject","state":"delivered","mode":"write","applied":false,"repliedAt":"2026-11-30T12:48:56Z","repliedBy":"20261130-124856-0bac","finishedAt":"2026-11-30T12:19:00Z","startedAt":"2026-11-30T12:00:00Z","changes":{"files":2,"added":20,"deleted":4}}"#.to_string(),
+    );
+    // 1 pending run + 2 later running runs
+    runs_json.push(
+        r#"{"run":"20261130-140000-pending-fix","name":"待合入修复","state":"delivered","mode":"write","applied":false,"startedAt":"2026-11-30T14:00:00Z","finishedAt":"2026-11-30T14:20:00Z","changes":{"files":1,"added":10,"deleted":2}}"#.to_string(),
+    );
+    runs_json.push(
+        r#"{"run":"20261130-150000-running-a","name":"正在跑任务A","state":"running","mode":"write","startedAt":"2026-11-30T15:00:00Z","ageSeconds":300,"elapsedSeconds":300}"#.to_string(),
+    );
+    runs_json.push(
+        r#"{"run":"20261130-151000-running-b","name":"正在跑任务B","state":"running","mode":"write","startedAt":"2026-11-30T15:10:00Z","ageSeconds":120,"elapsedSeconds":120}"#.to_string(),
+    );
+
+    let snap_raw = format!(
+        r#"{{"schemaVersion":1,"generatedEpoch":1796052900,"repos":[{{"path":"/home/dev/app","runs":[{}]}}],"work":[],"events":[],"lane":{{}},"dagQueue":[],"merges":[],"candidates":[]}}"#,
+        runs_json.join(",")
+    );
+    let snap = delegate_tui::data::parse_snapshot_json(
+        &snap_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/app")),
+    )
+    .expect("snapshot parses");
+    let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/app"), 5);
+
+    // Default first screen (120x24): running runs at very top, pending below them, all 12 converged
+    // historical runs collapsed under `▸ 历史已收敛 12 条（Space 展开）` (not crowding first screen).
+    let screen = render_to_string(&mut app, 120, 24);
+    assert_lines_fit_width(&screen, 120);
+    let pos_run_a = screen.find("正在跑任务A").expect("running-a must be visible on first screen");
+    let pos_run_b = screen.find("正在跑任务B").expect("running-b must be visible on first screen");
+    let pos_pend = screen.find("待合入修复").expect("pending run must be visible on first screen");
+    let pos_hist = screen
+        .find("▸ 历史已收敛 12 条（Space 展开）")
+        .expect("history fold must be visible and collapsed by default");
+    assert!(
+        pos_run_a < pos_pend && pos_run_b < pos_pend && pos_pend < pos_hist,
+        "running runs must be above pending and history fold:\n{screen}"
+    );
+    assert!(
+        !screen.contains("早上已合任务0") && !screen.contains("line-b-b0-reproject"),
+        "converged history runs must stay folded by default:\n{screen}"
+    );
+    // Superseded parent must not inflate 待主控 count (only `待合入修复` counts = 1).
+    assert!(
+        screen.contains("待主控 1"),
+        "superseded parent must not count in 待主控:\n{screen}"
+    );
+
+    // Select `历史已收敛 12 条` and press Space -> expands and drops contradictory `Space 展开`.
+    let hist_idx = app
+        .work_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                WorkRow::FoldToggle {
+                    kind: WorkFoldKind::UnregisteredHistory,
+                    count: 12,
+                    expanded: false,
+                }
+            )
+        })
+        .expect("UnregisteredHistory fold row");
+    app.selected_work_row = Some(hist_idx);
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    let expanded_screen = render_to_string(&mut app, 120, 32);
+    assert!(
+        expanded_screen.contains("▾ 历史已收敛 12 条")
+            && !expanded_screen.contains("▾ 历史已收敛 12 条（Space 展开）"),
+        "expanded history fold must not keep Space 展开:\n{expanded_screen}"
+    );
+    assert!(
+        expanded_screen.contains("早上已合任务0"),
+        "expanding history fold should reveal converged runs:\n{expanded_screen}"
+    );
+
+    // Collapse back, then `jump_to_run_by_id` to superseded historical run -> auto-expands history
+    // and renders `已续作` / `续作` (not `待合入` / `未合`).
+    app.work_unregistered_history_expanded = false;
+    app.rebuild_work_rows(None);
+    assert!(app.jump_to_run_by_id("20261130-121915-line-b-b0-reproject"));
+    assert!(app.work_unregistered_history_expanded);
+    let jumped = render_to_string(&mut app, 130, 32);
+    assert!(
+        jumped.contains("line-b-b0-reproject") && jumped.contains("写·已续作") && jumped.contains("续作"),
+        "superseded parent should render as 已续作/续作 after jumping:\n{jumped}"
+    );
+}
+
+#[test]
+fn deferred_and_candidates_fold_labels_drop_expand_hint_when_expanded() {
+    use delegate_tui::app::{WorkFoldKind, WorkRow};
+
+    let snap_raw = r#"{
+        "schemaVersion": 1,
+        "generatedEpoch": 1796052900,
+        "eta": {
+            "work": {
+                "earliestDeferredClock": "17:42"
+            }
+        },
+        "repos": [],
+        "work": [
+            {
+                "id": "W042",
+                "title": "暂缓任务A",
+                "repo": "/home/dev/app",
+                "repoLabel": "app",
+                "state": "deferred",
+                "deferReason": "等窗口",
+                "deferUntil": "2026-11-30T17:42:00Z",
+                "focus": "暂缓至 17:42",
+                "next": "work show W042",
+                "createdAt": "2026-11-30T08:00:00Z",
+                "updatedAt": "2026-11-30T08:00:00Z",
+                "stateSince": "2026-11-30T08:00:00Z"
+            }
+        ],
+        "candidates": [
+            {
+                "id": "C001",
+                "title": "候选重构项",
+                "repo": "/home/dev/app",
+                "repoLabel": "app",
+                "sourceRun": "20261130-080000-scout",
+                "summary": "候选说明"
+            }
+        ],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": []
+    }"#;
+    let snap = delegate_tui::data::parse_snapshot_json(
+        snap_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/app")),
+    )
+    .expect("snapshot parses");
+    let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/app"), 5);
+
+    // 1. Collapsed `暂缓 1 条`: left shows `▸ 暂缓 1 条（最早 17:42 · Space 展开）`
+    let def_idx = app
+        .work_rows
+        .iter()
+        .position(|r| matches!(r, WorkRow::FoldToggle { kind: WorkFoldKind::Deferred, .. }))
+        .expect("Deferred fold row");
+    app.selected_work_row = Some(def_idx);
+    let collapsed = render_to_string(&mut app, 120, 24);
+    assert!(
+        collapsed.contains("▸ 暂缓 1 条（最早 17:42 · Space 展开）"),
+        "collapsed deferred fold should show Space 展开:\n{collapsed}"
+    );
+
+    // 2. Press Space to expand -> left shows `▾ 暂缓 1 条（最早 17:42）`, right shows `Space 折叠`
+    //    (or `折叠` when left pane < 70 cols), and the selected line must NOT contain `Space 展开`.
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    let expanded_wide = render_to_string(&mut app, 150, 24);
+    let def_line_wide = expanded_wide
+        .lines()
+        .find(|l| l.contains("▾ 暂缓 1 条"))
+        .expect("expanded deferred line missing");
+    assert!(
+        def_line_wide.contains("▾ 暂缓 1 条（最早 17:42）")
+            && def_line_wide.contains("Space 折叠")
+            && !def_line_wide.contains("Space 展开"),
+        "expanded deferred fold line must not contradict right-side Space 折叠:\n{def_line_wide}"
+    );
+    let expanded_120 = render_to_string(&mut app, 120, 24);
+    let def_line_120 = expanded_120
+        .lines()
+        .find(|l| l.contains("▾ 暂缓 1 条"))
+        .expect("expanded deferred 120-col line missing");
+    assert!(
+        def_line_120.contains("▾ 暂缓 1 条（最早 17:42）")
+            && def_line_120.contains("折叠")
+            && !def_line_120.contains("Space 展开"),
+        "120-col expanded deferred fold line must not contain Space 展开:\n{def_line_120}"
+    );
+
+    // 3. Same check for `侦察候选 1 条`
+    let cand_idx = app
+        .work_rows
+        .iter()
+        .position(|r| matches!(r, WorkRow::FoldToggle { kind: WorkFoldKind::Candidates, .. }))
+        .expect("Candidates fold row");
+    app.selected_work_row = Some(cand_idx);
+    let cand_collapsed = render_to_string(&mut app, 150, 24);
+    assert!(
+        cand_collapsed.contains("▸ 侦察候选 1 条（Space 展开 · p 挑草稿）"),
+        "collapsed candidates fold should show Space 展开:\n{cand_collapsed}"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    let cand_expanded = render_to_string(&mut app, 150, 24);
+    let cand_line = cand_expanded
+        .lines()
+        .find(|l| l.contains("▾ 侦察候选 1 条"))
+        .expect("expanded candidates line missing");
+    assert!(
+        cand_line.contains("▾ 侦察候选 1 条（p 挑草稿）")
+            && cand_line.contains("Space 折叠")
+            && !cand_line.contains("Space 展开"),
+        "expanded candidates fold line must not contradict right-side Space 折叠:\n{cand_line}"
     );
 }

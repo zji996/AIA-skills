@@ -1253,10 +1253,12 @@ fn status_with_opts_and_work(
         out["modelName"] = meta["modelName"].clone();
     }
     if is_applied_marker(run) {
+        let applied_doc = json(run.join(".applied"));
         out["applied"] = json!(true);
-        out["appliedBy"] = json!(json(run.join(".applied"))["appliedBy"]
-            .as_str()
-            .unwrap_or("delegate"));
+        out["appliedBy"] = json!(applied_doc["appliedBy"].as_str().unwrap_or("delegate"));
+        if !s(&applied_doc, "supersededBy").trim().is_empty() {
+            out["supersededBy"] = applied_doc["supersededBy"].clone();
+        }
     }
     if !s(&meta, "parent").is_empty() {
         out["parent"] = meta["parent"].clone();
@@ -1311,6 +1313,12 @@ fn status_with_opts_and_work(
     }
     if !s(&meta, "repliedBy").is_empty() {
         out["repliedBy"] = meta["repliedBy"].clone();
+    }
+    if !s(&meta, "continuedBy").is_empty() {
+        out["continuedBy"] = meta["continuedBy"].clone();
+    }
+    if !s(&meta, "supersededBy").is_empty() && s(&out, "supersededBy").is_empty() {
+        out["supersededBy"] = meta["supersededBy"].clone();
     }
     if !s(&meta, "scoutAdoptedBy").is_empty() {
         out["scoutAdoptedBy"] = meta["scoutAdoptedBy"].clone();
@@ -2024,6 +2032,18 @@ pub fn index_meta(run: &Path) -> Value {
     let st = state(run);
     let sum = json(run.join("summary.json"));
     let cont = continues_conversation_from(run, &meta, &st, &sum);
+    let superseded_by = {
+        let m = s(&meta, "supersededBy").trim();
+        if !m.is_empty() {
+            m.to_string()
+        } else if run.join(".applied").exists() {
+            s(&json(run.join(".applied")), "supersededBy")
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        }
+    };
     json!({
         "parent": s(&meta, "parent"),
         "caller": s(&meta, "caller"),
@@ -2034,6 +2054,8 @@ pub fn index_meta(run: &Path) -> Value {
         "appliedAt": s(&meta, "appliedAt"),
         "repliedAt": s(&meta, "repliedAt"),
         "repliedBy": s(&meta, "repliedBy"),
+        "continuedBy": s(&meta, "continuedBy"),
+        "supersededBy": superseded_by,
         "scoutAdoptedBy": s(&meta, "scoutAdoptedBy"),
         "workClosedAt": s(&meta, "workClosedAt"),
         "hasSyncBase": run.join(".sync-base").exists(),
@@ -2215,7 +2237,15 @@ pub fn superseded_by_reply(
     for run in all {
         let meta = json(run.join("meta.json"));
         let id = crate::notes::run_id(run, &meta);
-        if !s(&meta, "repliedAt").is_empty() && !live_children.contains_key(&id) {
+        let has_superseded_by = !s(&meta, "supersededBy").trim().is_empty()
+            || (run.join(".applied").exists()
+                && !s(&json(run.join(".applied")), "supersededBy")
+                    .trim()
+                    .is_empty());
+        let has_continuation = !s(&meta, "repliedAt").trim().is_empty()
+            || !s(&meta, "repliedBy").trim().is_empty()
+            || !s(&meta, "continuedBy").trim().is_empty();
+        if has_superseded_by || (has_continuation && !live_children.contains_key(&id)) {
             superseded.insert(id);
         }
     }
@@ -2265,7 +2295,14 @@ pub fn superseded_by_reply_cached(
                     .into_owned()
             }
         };
-        if !s(idx_meta, "repliedAt").is_empty() && !live_children.contains_key(id.as_str()) {
+        let has_superseded_by = !s(idx_meta, "supersededBy").trim().is_empty()
+            || !s(status, "supersededBy").trim().is_empty();
+        let has_continuation = !s(idx_meta, "repliedAt").trim().is_empty()
+            || !s(idx_meta, "repliedBy").trim().is_empty()
+            || !s(idx_meta, "continuedBy").trim().is_empty()
+            || !s(status, "repliedBy").trim().is_empty()
+            || !s(status, "continuedBy").trim().is_empty();
+        if has_superseded_by || (has_continuation && !live_children.contains_key(id.as_str())) {
             superseded.insert(id);
         }
     }
@@ -3032,5 +3069,66 @@ mod agy_conversation_tests {
             false,
         );
         assert!(!pol_step.as_deref().unwrap_or("").contains("复用地图："));
+    }
+
+    #[test]
+    fn superseded_by_reply_recognizes_replied_continued_and_superseded_by_after_child_archived() {
+        let tmp = std::env::temp_dir().join(format!(
+            "delegate-superseded-by-reply-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mk = |name: &str, meta: Value, applied: Option<Value>| -> PathBuf {
+            let d = tmp.join(name);
+            fs::create_dir_all(&d).unwrap();
+            write_json(d.join("meta.json"), &meta).unwrap();
+            write_json(d.join("summary.json"), &json!({"state": "delivered"})).unwrap();
+            if let Some(a) = applied {
+                write_json(d.join(".applied"), &a).unwrap();
+            }
+            d
+        };
+
+        let p_replied = mk(
+            "20261130-121915-line-b-b0-reproject",
+            json!({"run": "20261130-121915-line-b-b0-reproject", "mode": "write", "repliedBy": "20261130-124856-0bac"}),
+            None,
+        );
+        let p_continued = mk(
+            "20261130-110000-continued",
+            json!({"run": "20261130-110000-continued", "mode": "write", "continuedBy": "20261130-113000-child"}),
+            None,
+        );
+        let p_superseded = mk(
+            "20261130-100000-superseded",
+            json!({"run": "20261130-100000-superseded", "mode": "write"}),
+            Some(json!({"at": "2026-11-30T10:30:00Z", "supersededBy": "20261130-102500-tail"})),
+        );
+        let p_plain = mk(
+            "20261130-140000-plain",
+            json!({"run": "20261130-140000-plain", "mode": "write"}),
+            None,
+        );
+
+        let all = vec![
+            p_replied.clone(),
+            p_continued.clone(),
+            p_superseded.clone(),
+            p_plain.clone(),
+        ];
+        let sup = superseded_by_reply(&all, &[]);
+        assert!(sup.contains("20261130-121915-line-b-b0-reproject"));
+        assert!(sup.contains("20261130-110000-continued"));
+        assert!(sup.contains("20261130-100000-superseded"));
+        assert!(!sup.contains("20261130-140000-plain"));
+
+        let cached_entries: Vec<(PathBuf, Value, Value)> = all
+            .iter()
+            .map(|d| (d.clone(), status_with_opts(d, false), index_meta(d)))
+            .collect();
+        let sup_cached = superseded_by_reply_cached(&cached_entries, &[]);
+        assert_eq!(sup_cached, sup);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

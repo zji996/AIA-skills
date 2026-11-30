@@ -1308,10 +1308,8 @@ pub fn detect_applied_outcome(run: &Path, meta: &Value) -> DetectAppliedOutcome 
         let applied_doc = json(run.join(".applied"));
         let mut applied_batch = vec![(run.to_path_buf(), updated.clone(), applied_doc)];
 
-        // Propagate `.applied` to inactive unapplied ancestors sharing the same worktree
-        // (matching `mark_applied` and `apply`) so superseded reply-chain rounds do not
-        // block worktree reclamation.
-        let wt_path = s(&updated["worktree"], "path").to_string();
+        // Propagate `.applied` to inactive unapplied ancestors along the `parent` chain
+        // (matching `mark_applied` and `apply`) so superseded reply-chain rounds converge cleanly.
         let tail_id = crate::events::run_id_for(run, &updated);
         let mut cur = run.to_path_buf();
         let mut cur_meta = updated.clone();
@@ -1332,12 +1330,6 @@ pub fn detect_applied_outcome(run: &Path, meta: &Value) -> DetectAppliedOutcome 
                 break;
             }
             let pmeta = json(pdir.join("meta.json"));
-            let pwt_path = s(&pmeta["worktree"], "path");
-            let parent_has_no_wt = pwt_path.is_empty()
-                && (b(&pmeta, "scoutQuestion") || !pdir.join("changes.json").is_file());
-            if !wt_path.is_empty() && pwt_path != wt_path && !parent_has_no_wt {
-                break;
-            }
             let prec = json(pdir.join("changes.json"));
             let pdoc = json!({
                 "at": at,
@@ -1353,6 +1345,9 @@ pub fn detect_applied_outcome(run: &Path, meta: &Value) -> DetectAppliedOutcome 
                     m["appliedAt"] = json!(at);
                     if !head.is_empty() {
                         m["appliedHead"] = json!(head);
+                    }
+                    if !tail_id.is_empty() {
+                        m["supersededBy"] = json!(&tail_id);
                     }
                     let _ = write_json(pdir.join("meta.json"), &m);
                     m
@@ -1495,13 +1490,13 @@ pub fn mark_applied(
         ));
     }
 
-    // Collect this run and any unapplied ancestors sharing the same worktree.
-    let wt_path = s(&meta["worktree"], "path").to_string();
+    // Collect this run and any unapplied inactive ancestors along the `parent` chain.
+    let tail_id = crate::events::run_id_for(run, &meta);
     let mut chain: Vec<PathBuf> = vec![run.to_path_buf()];
     let mut cur = run.to_path_buf();
     let mut cur_meta = meta.clone();
     let mut seen = BTreeSet::new();
-    seen.insert(crate::events::run_id_for(run, &meta));
+    seen.insert(tail_id.clone());
     while !s(&cur_meta, "parent").is_empty() {
         let parent_id = s(&cur_meta, "parent").to_string();
         if !seen.insert(parent_id.clone()) {
@@ -1510,29 +1505,29 @@ pub fn mark_applied(
         let Some(pdir) = cur.parent().map(|d| d.join(&parent_id)) else {
             break;
         };
-        if !pdir.join("meta.json").is_file() || pdir.join(".applied").exists() {
+        if !pdir.join("meta.json").is_file() {
             break;
         }
         let pmeta = json(pdir.join("meta.json"));
-        let pwt_path = s(&pmeta["worktree"], "path");
-        let parent_has_no_wt = pwt_path.is_empty()
-            && (b(&pmeta, "scoutQuestion") || !pdir.join("changes.json").is_file());
-        if !wt_path.is_empty() && pwt_path != wt_path && !parent_has_no_wt {
-            break;
+        if !pdir.join(".applied").exists()
+            && !crate::runs::active(&crate::runs::state(&pdir))
+            && !crate::runs::agent_alive(&pdir)
+        {
+            chain.push(pdir.clone());
         }
-        chain.push(pdir.clone());
         cur = pdir;
         cur_meta = pmeta;
     }
 
     let at = iso();
     let mut marked_runs = Vec::new();
-    for rdir in chain {
+    for (idx, rdir) in chain.into_iter().enumerate() {
+        let is_ancestor = idx > 0;
         let _ = crate::premerge::cancel_for_run(&rdir, &source);
         let _ = fs::remove_file(crate::premerge::premerge_path(&rdir));
         let _ = fs::remove_file(rdir.join(".generate-pending"));
         let rec = json(rdir.join("changes.json"));
-        let applied_doc = json!({
+        let mut applied_doc = json!({
             "at": at,
             "head": commit_sha,
             "commit": commit_sha,
@@ -1540,11 +1535,17 @@ pub fn mark_applied(
             "large": rec["afterLarge"],
             "appliedBy": "manual",
         });
+        if is_ancestor && !tail_id.is_empty() {
+            applied_doc["supersededBy"] = json!(&tail_id);
+        }
         write_json(rdir.join(".applied"), &applied_doc)?;
         let updated_meta = if rdir.join("meta.json").is_file() && !crate::archive::is_record(&rdir) {
             let mut m = json(rdir.join("meta.json"));
             m["appliedAt"] = json!(at);
             m["appliedHead"] = json!(commit_sha);
+            if is_ancestor && !tail_id.is_empty() {
+                m["supersededBy"] = json!(&tail_id);
+            }
             let _ = write_json(rdir.join("meta.json"), &m);
             m
         } else {

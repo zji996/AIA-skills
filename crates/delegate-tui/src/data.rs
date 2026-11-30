@@ -1415,10 +1415,12 @@ fn parse_run_item(
         .get("workClosedAt")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
-    let replied = v
-        .get("repliedAt")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
+    let superseded_by = superseded_by_continuation(v, by_id);
+    let superseded = superseded_by.is_some();
+    let replied = superseded
+        || v.get("repliedAt")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
         || scout_adopted_by.is_some()
         || work_closed;
     let question = v.get("question").and_then(Value::as_bool).unwrap_or(false) && !replied;
@@ -1465,7 +1467,7 @@ fn parse_run_item(
             cleaned,
             question,
             result_read_at.is_some(),
-            false,
+            superseded,
             zero_change,
             queue_obj.is_some() || measure_waiting_ahead.is_some(),
         )
@@ -1701,7 +1703,49 @@ fn parse_run_item(
         claim_label,
         defer_label,
         scout_adopted_by,
+        superseded_by,
     }
+}
+
+/// Mirror `crates/delegate/src/hook_check.rs::is_run_superseded_ref`:
+/// returns the continuation run ID when `v` records `supersededBy` or `repliedBy` / `continuedBy`
+/// pointing to a child that is absent from `by_id` (merged/cleaned/archived) or present in a
+/// non-aborted / applied / cleaned state.
+fn superseded_by_continuation(v: &Value, by_id: &HashMap<String, &Value>) -> Option<String> {
+    if let Some(sb) = v
+        .get("supersededBy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(sb.to_string());
+    }
+    for key in ["repliedBy", "continuedBy"] {
+        let Some(child_id) = v
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let child_converges = by_id.get(child_id).is_none_or(|child| {
+            child.get("applied").and_then(Value::as_bool).unwrap_or(false)
+                || child
+                    .get("appliedAt")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                || child.get("cleaned").and_then(Value::as_bool).unwrap_or(false)
+                || !matches!(
+                    child.get("state").and_then(Value::as_str).unwrap_or(""),
+                    "stopped" | "crashed" | "malformed" | "launch_failed"
+                )
+        });
+        if child_converges {
+            return Some(child_id.to_string());
+        }
+    }
+    None
 }
 
 fn parse_agy_account_switch(val: Option<&Value>) -> Option<AgyAccountSwitchInfo> {
@@ -5185,5 +5229,75 @@ mod snapshot_tests {
         let w = &snap.work[0];
         assert_eq!(w.state_badge(), "处理中");
         assert_eq!(snap.work_live_status(w), "主控处理中：跑真实评测（已 20 分钟）");
+    }
+
+    #[test]
+    fn superseded_parent_after_child_archived_is_collected_with_zero_alerts() {
+        let raw = r#"{
+            "schemaVersion": 1,
+            "seq": 1,
+            "generatedEpoch": 1796052900,
+            "repos": [{
+                "path": "/tmp/demo",
+                "runs": [
+                    {
+                        "run": "20261130-121915-line-b-b0-reproject",
+                        "name": "line-b-b0-reproject",
+                        "state": "delivered",
+                        "mode": "write",
+                        "applied": false,
+                        "finishedAt": "2026-11-30T12:19:00Z",
+                        "repliedAt": "2026-11-30T12:48:56Z",
+                        "repliedBy": "20261130-124856-0bac",
+                        "changes": {"files": 2, "added": 40, "deleted": 10},
+                        "pendingChanges": {"files": 2, "added": 40, "deleted": 10}
+                    },
+                    {
+                        "run": "20261130-110000-continued",
+                        "name": "continued-parent",
+                        "state": "delivered",
+                        "mode": "write",
+                        "applied": false,
+                        "finishedAt": "2026-11-30T11:00:00Z",
+                        "continuedBy": "20261130-113000-child"
+                    },
+                    {
+                        "run": "20261130-100000-superseded",
+                        "name": "superseded-parent",
+                        "state": "delivered",
+                        "mode": "write",
+                        "applied": false,
+                        "finishedAt": "2026-11-30T10:00:00Z",
+                        "supersededBy": "20261130-104000-tail"
+                    }
+                ]
+            }],
+            "work": [],
+            "events": [],
+            "lane": {},
+            "dagQueue": [],
+            "merges": [],
+            "candidates": []
+        }"#;
+        let snap = parse_snapshot_json(raw, None, None).expect("snapshot parses");
+        let runs = &snap.repos[0].runs;
+        assert_eq!(runs.len(), 3);
+        for r in runs {
+            assert_eq!(
+                r.group,
+                GroupKind::Collected,
+                "superseded run {} must classify as Collected",
+                r.run
+            );
+            assert_eq!(r.state_badge(), "已续作");
+            assert!(r.superseded_by.is_some());
+        }
+        let pulse = snap.effective_pulse();
+        assert_eq!(pulse.controller_pending, 0);
+        let alerts = snap.effective_alerts();
+        assert!(
+            alerts.is_empty(),
+            "superseded parent runs must not trigger fallback alerts: {alerts:?}"
+        );
     }
 }

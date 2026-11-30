@@ -125,11 +125,49 @@ pub fn is_run_pending_actionable(
     !result_read
 }
 
+/// Returns `true` when `obj` has been superseded by a continuation run:
+/// - a live child exists in `parents` (`parent == rid`), OR
+/// - `supersededBy` is non-empty, OR
+/// - `repliedBy` or `continuedBy` points to a child that is either absent from `by_id`
+///   (merged/cleaned/archived or in another repo) or present in a non-aborted / terminal-converged
+///   state (i.e. active, queued, delivered, answered, applied, cleaned, etc. — not a live
+///   unapplied/uncleaned `stopped|crashed|malformed|launch_failed` attempt).
+pub(crate) fn is_run_superseded_ref(
+    obj: &Value,
+    rid: &str,
+    parents: &HashSet<&str>,
+    by_id: &HashMap<String, &Value>,
+) -> bool {
+    if !rid.is_empty() && parents.contains(rid) {
+        return true;
+    }
+    if !s(obj, "supersededBy").trim().is_empty() {
+        return true;
+    }
+    for key in ["repliedBy", "continuedBy"] {
+        let child_id = s(obj, key).trim();
+        if !child_id.is_empty()
+            && by_id.get(child_id).is_none_or(|child| {
+                b(child, "applied")
+                    || !s(child, "appliedAt").trim().is_empty()
+                    || b(child, "cleaned")
+                    || !matches!(
+                        s(child, "state"),
+                        "stopped" | "crashed" | "malformed" | "launch_failed"
+                    )
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Count and list actionable pending run IDs from a slice of run status JSON objects
 /// using the exact shared rule (used by both `hook pending` and shared fixture tests).
 pub fn classify_pending_runs(runs: &[Value]) -> Vec<String> {
     let mut by_id: HashMap<String, &Value> = HashMap::new();
-    let mut parents: HashSet<String> = HashSet::new();
+    let mut parents: HashSet<&str> = HashSet::new();
     for obj in runs {
         let rid = s(obj, "run");
         if !rid.is_empty() {
@@ -137,7 +175,7 @@ pub fn classify_pending_runs(runs: &[Value]) -> Vec<String> {
         }
         let parent = s(obj, "parent");
         if !parent.is_empty() {
-            parents.insert(parent.to_string());
+            parents.insert(parent);
         }
     }
     let mut out = Vec::new();
@@ -146,20 +184,13 @@ pub fn classify_pending_runs(runs: &[Value]) -> Vec<String> {
         if rid.is_empty() {
             continue;
         }
-        let replied_by = s(obj, "repliedBy").trim();
-        let superseded = parents.contains(rid)
-            || (!replied_by.is_empty()
-                && by_id.get(replied_by).is_none_or(|child| {
-                    !matches!(
-                        s(child, "state"),
-                        "stopped" | "crashed" | "malformed" | "launch_failed"
-                    )
-                }));
+        let superseded = is_run_superseded_ref(obj, rid, &parents, &by_id);
         let state = s(obj, "state");
         let mode = s(obj, "mode");
         let applied = b(obj, "applied") || !s(obj, "appliedAt").trim().is_empty();
         let cleaned = b(obj, "cleaned") || state == "cleaned";
-        let replied = !s(obj, "repliedAt").trim().is_empty()
+        let replied = superseded
+            || !s(obj, "repliedAt").trim().is_empty()
             || !s(obj, "scoutAdoptedBy").trim().is_empty()
             || b(obj, "scoutAdopted");
         if !s(obj, "scoutAdoptedBy").trim().is_empty() || b(obj, "scoutAdopted") {
@@ -694,6 +725,8 @@ fn overlay_index_meta(cand: &mut Value, idx_meta: &Value, rdir: Option<&Path>) {
         "appliedAt",
         "repliedAt",
         "repliedBy",
+        "continuedBy",
+        "supersededBy",
         "scoutAdoptedBy",
         "workClosedAt",
     ] {
@@ -854,6 +887,8 @@ fn read_run_snapshot(rdir: &Path, now: i64) -> Option<Value> {
         "appliedAt",
         "repliedAt",
         "repliedBy",
+        "continuedBy",
+        "supersededBy",
         "scoutAdoptedBy",
         "workClosedAt",
         "startedAt",
@@ -864,6 +899,12 @@ fn read_run_snapshot(rdir: &Path, now: i64) -> Option<Value> {
         let mval = s(&meta, mkey).trim();
         if !mval.is_empty() {
             obj[mkey] = json!(mval);
+        }
+    }
+    if s(&obj, "supersededBy").trim().is_empty() && rdir.join(".applied").is_file() {
+        let sb = s(&json(rdir.join(".applied")), "supersededBy").trim().to_string();
+        if !sb.is_empty() {
+            obj["supersededBy"] = json!(sb);
         }
     }
     if let Some(ep) = meta["startedEpoch"].as_f64() {
@@ -3651,16 +3692,17 @@ fn evaluate_core(
             let is_adopted_scout =
                 !s(&obj, "scoutAdoptedBy").trim().is_empty() || b(&obj, "scoutAdopted");
             let is_work_closed = !s(&obj, "workClosedAt").trim().is_empty();
-            let replied_by = s(&obj, "repliedBy").trim();
-            let is_replied_by_other = !replied_by.is_empty()
-                && all_runs_by_id.get(replied_by).is_none_or(|child| {
-                    !matches!(
-                        s(child, "state"),
-                        "stopped" | "crashed" | "malformed" | "launch_failed"
-                    )
-                });
+            let all_runs_refs: HashMap<String, &Value> = all_runs_by_id
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let empty_parents: HashSet<&str> = HashSet::new();
+            let is_replied_by_other =
+                is_run_superseded_ref(&obj, "", &empty_parents, &all_runs_refs);
             let is_replied = !s(&obj, "repliedAt").trim().is_empty()
-                || !replied_by.is_empty()
+                || !s(&obj, "repliedBy").trim().is_empty()
+                || !s(&obj, "continuedBy").trim().is_empty()
+                || !s(&obj, "supersededBy").trim().is_empty()
                 || is_adopted_scout
                 || is_work_closed;
             let is_question = b(&obj, "question") && !is_replied;

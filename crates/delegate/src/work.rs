@@ -2181,7 +2181,10 @@ fn find_archived_record(run_ref: &str) -> Option<PathBuf> {
 }
 
 fn is_meta_replied(meta: &Value) -> bool {
-    !s(meta, "repliedAt").trim().is_empty() || !s(meta, "repliedBy").trim().is_empty()
+    !s(meta, "repliedAt").trim().is_empty()
+        || !s(meta, "repliedBy").trim().is_empty()
+        || !s(meta, "continuedBy").trim().is_empty()
+        || !s(meta, "supersededBy").trim().is_empty()
 }
 
 fn is_applied_marker_superseded(dir: &Path) -> bool {
@@ -3883,8 +3886,11 @@ fn reconcile_all_locked_full_at(
                         sibling_scout_writer.as_deref(),
                     );
                     let replied_by = {
-                        let rb = s(&meta, "repliedBy").trim();
-                        if !rb.is_empty() {
+                        let rb = ["repliedBy", "continuedBy", "supersededBy"]
+                            .into_iter()
+                            .map(|k| s(&meta, k).trim())
+                            .find(|v| !v.is_empty());
+                        if let Some(rb) = rb {
                             Some(rb.to_string())
                         } else {
                             sibling_child
@@ -7838,7 +7844,23 @@ fn ephemeral_run_rows_with_info(
             let has_conflict_markers = !conflict_markers.is_empty();
             let is_applied = !has_conflict_markers
                 && (r.join(".applied").exists() || r.join(".applied-cleaned").exists());
-            let is_replied = !s(meta, "repliedAt").trim().is_empty() || parents.contains(rid);
+            let is_superseded = !s(meta, "supersededBy").trim().is_empty()
+                || ["repliedBy", "continuedBy"].into_iter().any(|key| {
+                    let cid = s(meta, key).trim();
+                    !cid.is_empty()
+                        && by_id.get(cid).is_none_or(|&cidx| {
+                            let (cdir, _, cmeta) = &metas[cidx];
+                            cdir.join(".applied").exists()
+                                || !s(cmeta, "appliedAt").trim().is_empty()
+                                || !matches!(
+                                    runs::state(cdir).as_str(),
+                                    "stopped" | "crashed" | "malformed" | "launch_failed"
+                                )
+                        })
+                });
+            let is_replied = is_superseded
+                || !s(meta, "repliedAt").trim().is_empty()
+                || parents.contains(rid);
             let is_adopted_scout = is_adopted_scout_run(
                 rid,
                 r,
@@ -7882,7 +7904,7 @@ fn ephemeral_run_rows_with_info(
                         "解冲突后 work close {cmd_ref} --evidence \"…\"，或撤销后 reply {cmd_ref} --sync=agent \"…\""
                     ),
                 )
-            } else if is_applied || is_adopted_scout {
+            } else if is_applied || is_adopted_scout || is_superseded {
                 continue;
             } else if is_question {
                 (

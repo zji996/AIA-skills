@@ -702,6 +702,10 @@ pub fn human_line_with_repo(
         parts.push("已合入·有冲突待解决".into());
     } else if !s(status, "repliedBy").trim().is_empty() {
         parts.push(format!("已续作 → {}", s(status, "repliedBy").trim()));
+    } else if !s(status, "continuedBy").trim().is_empty() {
+        parts.push(format!("已续作 → {}", s(status, "continuedBy").trim()));
+    } else if !s(status, "supersededBy").trim().is_empty() {
+        parts.push(format!("已续作 → {}", s(status, "supersededBy").trim()));
     } else if !s(status, "repliedAt").trim().is_empty() {
         parts.push("已续作".into());
     } else if b(status, "applied") {

@@ -90,8 +90,25 @@ pub enum WorkFoldKind {
     Done,
     Dropped,
     Unregistered,
+    UnregisteredHistory,
     DagQueue,
     Merges,
+}
+
+fn is_unregistered_active_run(r: &RunItem) -> bool {
+    matches!(
+        r.group,
+        GroupKind::Running | GroupKind::Queued | GroupKind::Pending
+    )
+}
+
+fn unregistered_active_rank(g: GroupKind) -> u8 {
+    match g {
+        GroupKind::Running => 0,
+        GroupKind::Queued => 1,
+        GroupKind::Pending => 2,
+        _ => 3,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,6 +304,7 @@ pub struct App {
     pub work_filter_mode: WorkFilterMode,
     pub work_item_expanded: HashMap<String, bool>,
     pub work_unregistered_expanded: Option<bool>,
+    pub work_unregistered_history_expanded: bool,
     pub work_deferred_expanded: bool,
     pub work_candidates_expanded: bool,
     pub work_done_expanded: bool,
@@ -367,6 +385,7 @@ impl App {
             work_filter_mode: WorkFilterMode::All,
             work_item_expanded: HashMap::new(),
             work_unregistered_expanded: None,
+            work_unregistered_history_expanded: false,
             work_deferred_expanded: false,
             work_candidates_expanded: false,
             work_done_expanded: false,
@@ -657,6 +676,7 @@ impl App {
                 WorkFoldKind::Done => "__fold_done__".to_string(),
                 WorkFoldKind::Dropped => "__fold_dropped__".to_string(),
                 WorkFoldKind::Unregistered => "__fold_unregistered__".to_string(),
+                WorkFoldKind::UnregisteredHistory => "__fold_unregistered_history__".to_string(),
                 WorkFoldKind::DagQueue => "__fold_dag_queue__".to_string(),
                 WorkFoldKind::Merges => "__fold_merges__".to_string(),
             }),
@@ -1160,7 +1180,9 @@ impl App {
 
         let has_any_work_rows = !rows.is_empty();
 
-        // 7. Unregistered runs (未登记) section at bottom of Work list
+        // 7. Unregistered runs (未登记) section at bottom of Work list:
+        //    active/actionable runs (Running -> Queued -> Pending) appear first and default-expand;
+        //    converged history (MergedUncleaned / Collected / Stopped) folds under `历史已收敛 N 条`.
         if matches!(mode, WorkFilterMode::All | WorkFilterMode::RunningOnly) {
             let unreg_runs: Vec<(usize, usize)> = self
                 .snapshot
@@ -1177,7 +1199,26 @@ impl App {
                 })
                 .collect();
             if !unreg_runs.is_empty() {
-                let has_active_unreg = unreg_runs.iter().any(|&(ri, rj)| {
+                let mut active_unreg: Vec<(usize, usize)> = Vec::new();
+                let mut history_unreg: Vec<(usize, usize)> = Vec::new();
+                for (ri, rj) in unreg_runs {
+                    let r = &self.snapshot.repos[ri].runs[rj];
+                    if is_unregistered_active_run(r) {
+                        active_unreg.push((ri, rj));
+                    } else {
+                        history_unreg.push((ri, rj));
+                    }
+                }
+                active_unreg.sort_by(|&(ra, ia), &(rb, ib)| {
+                    let a = &self.snapshot.repos[ra].runs[ia];
+                    let b = &self.snapshot.repos[rb].runs[ib];
+                    unregistered_active_rank(a.group)
+                        .cmp(&unregistered_active_rank(b.group))
+                        .then_with(|| a.sort_start_key().cmp(&b.sort_start_key()))
+                        .then_with(|| a.run.cmp(&b.run))
+                });
+                let total_unreg = active_unreg.len() + history_unreg.len();
+                let has_active_unreg = active_unreg.iter().any(|&(ri, rj)| {
                     matches!(
                         self.snapshot.repos[ri].runs[rj].group,
                         GroupKind::Running | GroupKind::Queued
@@ -1192,11 +1233,24 @@ impl App {
                 };
                 rows.push(WorkRow::FoldToggle {
                     kind: WorkFoldKind::Unregistered,
-                    count: unreg_runs.len(),
+                    count: total_unreg,
                     expanded,
                 });
                 if expanded {
-                    self.push_run_sub_rows(None, &unreg_runs, 0, &[], &mut rows);
+                    if !active_unreg.is_empty() {
+                        self.push_run_sub_rows(None, &active_unreg, 0, &[], &mut rows);
+                    }
+                    if !history_unreg.is_empty() {
+                        let hist_expanded = filtering || self.work_unregistered_history_expanded;
+                        rows.push(WorkRow::FoldToggle {
+                            kind: WorkFoldKind::UnregisteredHistory,
+                            count: history_unreg.len(),
+                            expanded: hist_expanded,
+                        });
+                        if hist_expanded {
+                            self.push_run_sub_rows(None, &history_unreg, 0, &[], &mut rows);
+                        }
+                    }
                 }
             }
         }
@@ -1386,6 +1440,10 @@ impl App {
                 self.work_unregistered_expanded = Some(!expanded);
                 "__fold_unregistered__".to_string()
             }
+            WorkFoldKind::UnregisteredHistory => {
+                self.work_unregistered_history_expanded = !expanded;
+                "__fold_unregistered_history__".to_string()
+            }
             WorkFoldKind::DagQueue => {
                 self.work_dag_queue_expanded = Some(!expanded);
                 "__fold_dag_queue__".to_string()
@@ -1470,6 +1528,9 @@ impl App {
             self.work_item_expanded.insert(wid, true);
         } else {
             self.work_unregistered_expanded = Some(true);
+            if !is_unregistered_active_run(run_ref) {
+                self.work_unregistered_history_expanded = true;
+            }
         }
 
         let lookup_id = if run_id.is_empty() {
@@ -2808,8 +2869,23 @@ impl App {
                         self.rebuild_work_rows(Some(wid));
                         self.dirty = true;
                         AppAction::Redraw
-                    } else if self.selected_run().is_some() {
-                        // On an unregistered RunSub: jump back to the「未登记」fold toggle
+                    } else if let Some(run_ref) = self.selected_run() {
+                        // On an unregistered RunSub: jump back to its owning fold toggle
+                        let target = if is_unregistered_active_run(run_ref) {
+                            "__fold_unregistered__"
+                        } else {
+                            "__fold_unregistered_history__"
+                        };
+                        self.rebuild_work_rows(Some(target.to_string()));
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else if matches!(
+                        self.selected_work_row.and_then(|i| self.work_rows.get(i)),
+                        Some(WorkRow::FoldToggle {
+                            kind: WorkFoldKind::UnregisteredHistory,
+                            ..
+                        })
+                    ) {
                         self.rebuild_work_rows(Some("__fold_unregistered__".to_string()));
                         self.dirty = true;
                         AppAction::Redraw

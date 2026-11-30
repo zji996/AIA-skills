@@ -461,7 +461,11 @@ pub fn split_pending_runs_refs(
     let mut out = PendingRunSplit::default();
     for &st in all_runs {
         let rid = s(st, "run");
-        if rid.is_empty() || superseded_ids.contains(rid) {
+        if rid.is_empty() {
+            continue;
+        }
+        let superseded = hook_check::is_run_superseded_ref(st, rid, &superseded_ids, &by_id);
+        if superseded {
             continue;
         }
         if is_run_active_running_state(st) || is_run_queued_state(st) {
@@ -483,7 +487,11 @@ pub fn split_pending_runs_refs(
         let mode = s(st, "mode");
         let applied = b(st, "applied") || !s(st, "appliedAt").trim().is_empty();
         let cleaned = b(st, "cleaned") || state == "cleaned";
-        let replied = !s(st, "repliedAt").trim().is_empty();
+        let replied = superseded
+            || !s(st, "repliedAt").trim().is_empty()
+            || !s(st, "repliedBy").trim().is_empty()
+            || !s(st, "continuedBy").trim().is_empty()
+            || !s(st, "supersededBy").trim().is_empty();
         let question = b(st, "question") && !replied;
         let result_read = !s(st, "resultReadAt").trim().is_empty();
         let zero_change = hook_check::is_zero_change_delivery_ref(st, &by_id);
@@ -494,7 +502,7 @@ pub fn split_pending_runs_refs(
             cleaned,
             question,
             result_read,
-            false,
+            superseded,
             zero_change,
         ) {
             continue;
@@ -674,8 +682,13 @@ pub fn compute_pulse_and_alerts(
     }
 
     // 2. Classify runs across all repos using shared `split_pending_runs_refs` + running/queued helpers.
+    let mut by_id: HashMap<String, &Value> = HashMap::with_capacity(all_runs.len());
     let mut superseded_ids: HashSet<&str> = HashSet::new();
     for &st in all_runs {
+        let rid = s(st, "run");
+        if !rid.is_empty() {
+            by_id.insert(rid.to_string(), st);
+        }
         let parent = s(st, "parent");
         if !parent.is_empty() {
             superseded_ids.insert(parent);
@@ -709,7 +722,7 @@ pub fn compute_pulse_and_alerts(
 
     for &st in all_runs {
         let rid = s(st, "run");
-        if rid.is_empty() || superseded_ids.contains(rid) {
+        if rid.is_empty() || hook_check::is_run_superseded_ref(st, rid, &superseded_ids, &by_id) {
             continue;
         }
         if is_run_active_running_state(st) {
@@ -1450,5 +1463,89 @@ mod tests {
         assert!(split_exp.active_pending.contains(&"20261129-112530-742a".to_string()));
         assert!(split_exp.active_pending.contains(&"20261129-120643-6365".to_string()));
         assert!(!split_exp.active_pending.contains(&"20261129-062918-探路-step3".to_string()));
+    }
+
+    #[test]
+    fn superseded_parent_with_archived_child_never_counts_pending_or_stalled_alert() {
+        let now_ep = parse_iso_or_date_ep("2026-11-30T15:35:00Z").unwrap();
+        // Parent write run whose reply child `20261130-124856-0bac` has already been merged &
+        // archived (so the child is no longer in `all_runs`), leaving only `repliedBy` on parent.
+        let r_replied = json!({
+            "run": "20261130-121915-line-b-b0-reproject",
+            "name": "line-b-b0-reproject",
+            "state": "delivered",
+            "mode": "write",
+            "applied": false,
+            "finishedAt": "2026-11-30T12:19:00Z",
+            "repliedAt": "2026-11-30T12:48:56Z",
+            "repliedBy": "20261130-124856-0bac",
+            "changes": {"files": 2, "added": 40, "deleted": 10},
+        });
+        let r_continued = json!({
+            "run": "20261130-110000-continued-parent",
+            "name": "continued-parent",
+            "state": "delivered",
+            "mode": "write",
+            "applied": false,
+            "finishedAt": "2026-11-30T11:10:00Z",
+            "continuedBy": "20261130-113000-child-archived",
+            "changes": {"files": 1, "added": 12, "deleted": 2},
+        });
+        let r_superseded = json!({
+            "run": "20261130-100000-superseded-parent",
+            "name": "superseded-parent",
+            "state": "delivered",
+            "mode": "write",
+            "applied": false,
+            "finishedAt": "2026-11-30T10:10:00Z",
+            "supersededBy": "20261130-104000-child-applied",
+            "changes": {"files": 1, "added": 8, "deleted": 1},
+        });
+        // Control: genuinely unmerged delivered write run with no continuation MUST still alert.
+        let r_live_unmerged = json!({
+            "run": "20261130-140000-genuine-pending",
+            "name": "genuine-pending",
+            "state": "delivered",
+            "mode": "write",
+            "applied": false,
+            "finishedAt": "2026-11-30T14:00:00Z",
+            "changes": {"files": 1, "added": 5, "deleted": 0},
+        });
+
+        let all = vec![&r_replied, &r_continued, &r_superseded, &r_live_unmerged];
+        let split = split_pending_runs_refs(&all, &[], now_ep);
+        assert_eq!(
+            split.active_pending,
+            vec!["20261130-140000-genuine-pending".to_string()],
+            "superseded parents must never enter active_pending: {split:?}"
+        );
+        assert!(split.stale_pending.is_empty());
+
+        let (pulse, alerts) = compute_pulse_and_alerts(&all, &[], &Value::Null, 0, now_ep);
+        assert_eq!(pulse.controller_pending, 1);
+        assert!(
+            alerts.iter().all(|a| {
+                !matches!(
+                    a.target_id.as_deref(),
+                    Some("20261130-121915-line-b-b0-reproject")
+                        | Some("20261130-110000-continued-parent")
+                        | Some("20261130-100000-superseded-parent")
+                )
+            }),
+            "superseded parents must never trigger stalled/controller alerts: {alerts:?}"
+        );
+        assert!(
+            alerts
+                .iter()
+                .any(|a| a.target_id.as_deref() == Some("20261130-140000-genuine-pending")),
+            "control unmerged run should still fire stalled alert: {alerts:?}"
+        );
+
+        // `hook_check::classify_pending_runs` must match `pulse` identically.
+        let owned = vec![r_replied, r_continued, r_superseded, r_live_unmerged];
+        assert_eq!(
+            hook_check::classify_pending_runs(&owned),
+            vec!["20261130-140000-genuine-pending".to_string()]
+        );
     }
 }

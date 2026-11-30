@@ -574,6 +574,61 @@ fn fit_colab_running_capsule(colab: &ColabState, full: &str, max_w: usize) -> Op
     None
 }
 
+fn format_balance_compact(x100: i64) -> String {
+    if x100 >= 99_950 {
+        let tenths_k = (x100 + 5_000) / 10_000;
+        format!("{}.{}k", tenths_k / 10, tenths_k % 10)
+    } else {
+        format_balance_1dp(x100)
+    }
+}
+
+/// Fit an idle Colab capsule into `max_w` display columns by progressively compacting
+/// `Colab 2499.8 CU · 空闲` -> `Colab 2.5k · 空闲` -> `Colab 2.5k`.
+fn fit_colab_idle_capsule(colab: &ColabState, full: &str, max_w: usize) -> Option<String> {
+    if display_width(full) <= max_w {
+        return Some(full.to_string());
+    }
+    let compact_bal = colab
+        .balance_x100
+        .map(format_balance_compact)
+        .unwrap_or_else(|| "--".to_string());
+    let idle_short = if colab.stale {
+        format!("Colab {compact_bal} · 空闲(旧)")
+    } else {
+        format!("Colab {compact_bal} · 空闲")
+    };
+    if display_width(&idle_short) <= max_w {
+        return Some(idle_short);
+    }
+    let minimal = if colab.stale {
+        format!("Colab {compact_bal}(旧)")
+    } else {
+        format!("Colab {compact_bal}")
+    };
+    if display_width(&minimal) <= max_w {
+        return Some(minimal);
+    }
+    if colab.stale {
+        let bare = format!("Colab {compact_bal}");
+        if display_width(&bare) <= max_w {
+            return Some(bare);
+        }
+    }
+    None
+}
+
+fn counts_prefix_width(items: &[(String, Style)], sep_w: usize) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    2 + items
+        .iter()
+        .map(|(t, _)| display_width(t))
+        .sum::<usize>()
+        + sep_w * items.len().saturating_sub(1)
+}
+
 fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     let pulse = app.snapshot.effective_pulse();
     let mut spans = build_top_bar_tabs(app, &pulse, area.width);
@@ -637,13 +692,19 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                     }
                 }
                 ColabCapsuleKind::Idle => {
-                    counts.push((text, style));
+                    let prefix_w = 2 + display_width(&counts[0].0);
+                    let rem = avail_budget.saturating_sub(prefix_w + sep_w);
+                    if let Some(ref colab) = app.colab {
+                        if let Some(fitted) = fit_colab_idle_capsule(colab, &text, rem) {
+                            counts.push((fitted, style));
+                        }
+                    }
                 }
             }
         }
     } else {
         // Ordered left-to-right by priority so rightmost items trim first under narrow widths:
-        // (Colab空转告警) -> 等你 -> 待主控 -> 在跑 -> (Colab运行中) -> 排队 -> 本波 -> ★账号周% -> 今日合入 -> (Colab空闲)
+        // (Colab空转告警) -> 等你 -> 待主控 -> 在跑 -> (Colab运行中) -> 排队 -> 本波 -> ★账号周% -> (Colab空闲) -> 今日合入
         counts.push((
             format!("等你 {}", pulse.owner_open),
             if pulse.owner_open > 0 {
@@ -685,12 +746,18 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                 muted()
             },
         ));
-        if let Some(ref clock) = app.snapshot.eta.wave.wave_p50_clock {
+        let after_queue_idx = counts.len();
+        let wave_idx = if let Some(ref clock) = app.snapshot.eta.wave.wave_p50_clock {
+            let idx = counts.len();
             counts.push((format!("本波 {clock}"), Style::default().fg(STATUS_QUEUED)));
-        }
+            Some(idx)
+        } else {
+            None
+        };
         if let Some(acct_item) = top_bar_active_account_summary(&app.snapshot.agy_accounts) {
             counts.push(acct_item);
         }
+        let before_merged_idx = counts.len();
         counts.push((
             format!("今日合入 {}", pulse.merged_today),
             if pulse.merged_today > 0 {
@@ -708,12 +775,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                     }
                 }
                 ColabCapsuleKind::Running => {
-                    let prefix_w: usize = 2
-                        + counts[..running_insert_idx]
-                            .iter()
-                            .map(|(t, _)| display_width(t))
-                            .sum::<usize>()
-                        + sep_w * running_insert_idx.saturating_sub(1);
+                    let prefix_w = counts_prefix_width(&counts[..running_insert_idx], sep_w);
                     let rem = avail_budget.saturating_sub(prefix_w + sep_w);
                     if let Some(ref colab) = app.colab {
                         if let Some(fitted) = fit_colab_running_capsule(colab, &text, rem) {
@@ -721,7 +783,49 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                         }
                     }
                 }
-                ColabCapsuleKind::Idle => counts.push((text, style)),
+                ColabCapsuleKind::Idle => {
+                    if let Some(ref colab) = app.colab {
+                        let rem_before_merged = avail_budget.saturating_sub(
+                            counts_prefix_width(&counts[..before_merged_idx], sep_w) + sep_w,
+                        );
+                        if let Some(fitted) =
+                            fit_colab_idle_capsule(colab, &text, rem_before_merged)
+                        {
+                            counts.insert(before_merged_idx, (fitted, style));
+                        } else {
+                            // If `本波` crowded out Colab at 110–120 cols, try placing Colab ahead
+                            // of `本波` (right after `★账号`) so both account & Colab survive.
+                            let mut placed = false;
+                            if let Some(w_idx) = wave_idx {
+                                let wave_item = counts.remove(w_idx);
+                                let new_before_merged = before_merged_idx - 1;
+                                let rem_no_wave = avail_budget.saturating_sub(
+                                    counts_prefix_width(&counts[..new_before_merged], sep_w)
+                                        + sep_w,
+                                );
+                                if let Some(fitted) =
+                                    fit_colab_idle_capsule(colab, &text, rem_no_wave)
+                                {
+                                    counts.insert(new_before_merged, (fitted, style));
+                                    counts.insert(new_before_merged + 1, wave_item);
+                                    placed = true;
+                                } else {
+                                    counts.insert(w_idx, wave_item);
+                                }
+                            }
+                            if !placed {
+                                let rem_after_queue = avail_budget.saturating_sub(
+                                    counts_prefix_width(&counts[..after_queue_idx], sep_w) + sep_w,
+                                );
+                                if let Some(fitted) =
+                                    fit_colab_idle_capsule(colab, &text, rem_after_queue)
+                                {
+                                    counts.insert(after_queue_idx, (fitted, style));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3317,11 +3421,19 @@ fn render_work_fold_row(
 ) -> Line<'static> {
     let arrow = if expanded { "▾" } else { "▸" };
     let label = match kind {
-        WorkFoldKind::Deferred => match earliest_deferred {
-            Some(cl) => format!("{arrow} 暂缓 {count} 条（最早 {cl} · Space 展开）"),
-            None => format!("{arrow} 暂缓 {count} 条（Space 展开）"),
+        WorkFoldKind::Deferred => match (expanded, earliest_deferred) {
+            (true, Some(cl)) => format!("{arrow} 暂缓 {count} 条（最早 {cl}）"),
+            (true, None) => format!("{arrow} 暂缓 {count} 条"),
+            (false, Some(cl)) => format!("{arrow} 暂缓 {count} 条（最早 {cl} · Space 展开）"),
+            (false, None) => format!("{arrow} 暂缓 {count} 条（Space 展开）"),
         },
-        WorkFoldKind::Candidates => format!("{arrow} 侦察候选 {count} 条（Space 展开 · p 挑草稿）"),
+        WorkFoldKind::Candidates => {
+            if expanded {
+                format!("{arrow} 侦察候选 {count} 条（p 挑草稿）")
+            } else {
+                format!("{arrow} 侦察候选 {count} 条（Space 展开 · p 挑草稿）")
+            }
+        }
         WorkFoldKind::Done => {
             if done_today > 0 {
                 format!("{arrow} 已完成 {count} 条（今日 {done_today} 条）")
@@ -3331,6 +3443,13 @@ fn render_work_fold_row(
         }
         WorkFoldKind::Dropped => format!("{arrow} 已否/已放弃 {count} 条"),
         WorkFoldKind::Unregistered => format!("{arrow} 未登记 {count} 条（未挂工作项的运行）"),
+        WorkFoldKind::UnregisteredHistory => {
+            if expanded {
+                format!("  {arrow} 历史已收敛 {count} 条")
+            } else {
+                format!("  {arrow} 历史已收敛 {count} 条（Space 展开）")
+            }
+        }
         WorkFoldKind::DagQueue => format!("{arrow} 续派队列 {count} 条"),
         WorkFoldKind::Merges => format!("{arrow} 合入批次 {count} 条"),
     };
@@ -3788,6 +3907,8 @@ fn render_work_run_sub_row(
             };
             let (m_txt, m_col) = if run.applied {
                 ("已合", Some(STATUS_RUNNING))
+            } else if run.superseded_by.is_some() {
+                ("续作", None)
             } else if run.mode == "write" || run.tier.as_deref() == Some("write") {
                 ("未合", Some(STATUS_PENDING))
             } else {

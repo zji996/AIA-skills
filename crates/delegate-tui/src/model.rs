@@ -833,6 +833,7 @@ pub struct RunItem {
     pub claim_label: Option<String>,
     pub defer_label: Option<String>,
     pub scout_adopted_by: Option<String>,
+    pub superseded_by: Option<String>,
 }
 
 impl RunItem {
@@ -1044,6 +1045,9 @@ impl RunItem {
         }
         if self.scout_adopted_by.is_some() {
             return Cow::Borrowed("已采图");
+        }
+        if self.superseded_by.is_some() && !self.applied {
+            return Cow::Borrowed("已续作");
         }
         if self.question && !self.applied {
             return Cow::Borrowed("等决定");

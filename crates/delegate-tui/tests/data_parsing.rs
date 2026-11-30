@@ -140,13 +140,14 @@ fn folds_stale_pending_and_merged_by_default_and_toggles_on_enter() {
     };
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/tmp/demo"), 5);
 
-    // Without registered work items, all 4 runs appear under auto-expanded「未登记」group.
+    // Without registered work items, active/pending runs appear immediately under「未登记」
+    // while converged merged runs fold by default under「历史已收敛」.
     let visible_runs: usize = app
         .work_rows
         .iter()
         .filter(|r| matches!(r, WorkRow::RunSub { .. }))
         .count();
-    assert_eq!(visible_runs, 4);
+    assert_eq!(visible_runs, 3);
     assert!(app.work_rows.iter().any(|r| matches!(
         r,
         WorkRow::FoldToggle {
@@ -155,9 +156,43 @@ fn folds_stale_pending_and_merged_by_default_and_toggles_on_enter() {
             expanded: true,
         }
     )));
+    assert!(app.work_rows.iter().any(|r| matches!(
+        r,
+        WorkRow::FoldToggle {
+            kind: WorkFoldKind::UnregisteredHistory,
+            count: 1,
+            expanded: false,
+        }
+    )));
 
-    // Move up to the Unregistered fold toggle and press Enter -> collapses to 0 visible RunSub rows.
-    assert!(app.move_work_selection(-1));
+    // Expand UnregisteredHistory fold with Enter -> all 4 runs become visible.
+    let hist_idx = app
+        .work_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                WorkRow::FoldToggle {
+                    kind: WorkFoldKind::UnregisteredHistory,
+                    ..
+                }
+            )
+        })
+        .expect("UnregisteredHistory fold present");
+    app.selected_work_row = Some(hist_idx);
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::Redraw
+    );
+    let visible_after_hist_expand: usize = app
+        .work_rows
+        .iter()
+        .filter(|r| matches!(r, WorkRow::RunSub { .. }))
+        .count();
+    assert_eq!(visible_after_hist_expand, 4);
+
+    // Move to the outer Unregistered fold toggle and press Enter -> collapses to 0 visible RunSub rows.
+    app.selected_work_row = Some(0);
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         AppAction::Redraw
@@ -169,7 +204,7 @@ fn folds_stale_pending_and_merged_by_default_and_toggles_on_enter() {
         .count();
     assert_eq!(visible_after_collapse, 0);
 
-    // Press Enter again -> expands back to 4.
+    // Press Enter again -> expands back to 4 (with history still expanded).
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         AppAction::Redraw
@@ -398,13 +433,14 @@ fn collected_readonly_and_cleaned_runs_fold_by_default_and_exclude_from_pending(
         PathBuf::from("/home/dev/demo-api"),
         5,
     );
-    // Unregistered runs are visible under the「未登记」group and toggle cleanly with Enter.
+    // Pending unregistered runs are visible immediately; collected/cleaned runs fold by default
+    // under `UnregisteredHistory` and toggle cleanly with Enter.
     let visible_runs = app
         .work_rows
         .iter()
         .filter(|r| matches!(r, WorkRow::RunSub { .. }))
         .count();
-    assert_eq!(visible_runs, 4);
+    assert_eq!(visible_runs, 2);
     assert!(app.work_rows.iter().any(|r| matches!(
         r,
         WorkRow::FoldToggle {
@@ -413,7 +449,37 @@ fn collected_readonly_and_cleaned_runs_fold_by_default_and_exclude_from_pending(
             expanded: true,
         }
     )));
-    assert!(app.move_work_selection(-1));
+    assert!(app.work_rows.iter().any(|r| matches!(
+        r,
+        WorkRow::FoldToggle {
+            kind: WorkFoldKind::UnregisteredHistory,
+            count: 2,
+            expanded: false,
+        }
+    )));
+    let hist_idx = app
+        .work_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                WorkRow::FoldToggle {
+                    kind: WorkFoldKind::UnregisteredHistory,
+                    ..
+                }
+            )
+        })
+        .expect("UnregisteredHistory fold present");
+    app.selected_work_row = Some(hist_idx);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let visible_expanded = app
+        .work_rows
+        .iter()
+        .filter(|r| matches!(r, WorkRow::RunSub { .. }))
+        .count();
+    assert_eq!(visible_expanded, 4);
+
+    app.selected_work_row = Some(0);
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let visible_after = app
         .work_rows

@@ -585,6 +585,8 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
                 "appliedAt",
                 "repliedAt",
                 "repliedBy",
+                "continuedBy",
+                "supersededBy",
                 "scoutAdoptedBy",
                 "workClosedAt",
             ] {
@@ -644,6 +646,8 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         .iter()
         .map(|(k, v)| (k.clone(), v))
         .collect();
+    let superseded_id_refs: std::collections::HashSet<&str> =
+        superseded_ids.iter().map(String::as_str).collect();
     let mut wave_etas: Vec<crate::eta::RunEta> = Vec::new();
     let mut repo_groups = Vec::with_capacity(raw_groups.len());
     for RawSnapshotGroup {
@@ -658,10 +662,15 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
             let st_str = s(&st, "state");
             let rid = s(&st, "run").to_string();
             let is_live = runs::active(st_str);
-            let is_superseded = superseded_ids.contains(&rid);
+            let is_superseded = crate::hook_check::is_run_superseded_ref(
+                &st,
+                &rid,
+                &superseded_id_refs,
+                &all_runs_by_id,
+            );
             let is_applied = b(&st, "applied") || !s(&st, "appliedAt").trim().is_empty();
             let is_cleaned = b(&st, "cleaned") || st_str == "cleaned";
-            let is_replied = !s(&st, "repliedAt").trim().is_empty();
+            let is_replied = is_superseded || !s(&st, "repliedAt").trim().is_empty();
             let is_adopted_scout =
                 !s(&st, "scoutAdoptedBy").trim().is_empty() || b(&st, "scoutAdopted");
             let is_work_closed = !s(&st, "workClosedAt").trim().is_empty();

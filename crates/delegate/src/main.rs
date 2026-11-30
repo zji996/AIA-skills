@@ -2837,7 +2837,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                 }
             }
             // Also propagate along inactive `parent` ancestors (including scoutQuestion parents
-            // that never created a worktree path).
+            // and cross-worktree continuations whose fresh worktree path differs from the parent).
             let mut cur_dir = run.clone();
             let mut cur_meta = run_meta.clone();
             let mut seen_anc = std::collections::BTreeSet::new();
@@ -2850,20 +2850,15 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                 let Some(pdir) = cur_dir.parent().map(|d| d.join(&parent_id)) else {
                     break;
                 };
-                if !pdir.join("meta.json").is_file() || pdir.join(".applied").exists() {
-                    break;
-                }
-                if runs::active(&runs::state(&pdir)) || runs::agent_alive(&pdir) {
+                if !pdir.join("meta.json").is_file() {
                     break;
                 }
                 let pmeta = json(pdir.join("meta.json"));
-                let pwt = s(&pmeta["worktree"], "path");
-                let parent_has_no_wt = pwt.is_empty()
-                    && (b(&pmeta, "scoutQuestion") || !pdir.join("changes.json").is_file());
-                if !path.is_empty() && pwt != path && !parent_has_no_wt {
-                    break;
-                }
-                if !propagate_targets.contains(&pdir) {
+                if !pdir.join(".applied").exists()
+                    && !runs::active(&runs::state(&pdir))
+                    && !runs::agent_alive(&pdir)
+                    && !propagate_targets.contains(&pdir)
+                {
                     propagate_targets.push(pdir.clone());
                 }
                 cur_dir = pdir;
@@ -2882,6 +2877,9 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                 }
                 if !s(&applied_json, "head").is_empty() {
                     other_meta["appliedHead"] = applied_json["head"].clone();
+                }
+                if !tail_id.is_empty() {
+                    other_meta["supersededBy"] = json!(&tail_id);
                 }
                 let _ = write_json(other.join("meta.json"), &other_meta);
                 if run.join(".sync-base").is_file() {
@@ -4328,7 +4326,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                             is_cleaned,
                             is_question,
                             result_read,
-                            false,
+                            is_replied,
                             zero_change,
                         ));
                 let note_pending = if notes_exist {
