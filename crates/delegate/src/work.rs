@@ -556,6 +556,7 @@ pub struct WorkItem {
     pub id: String,
     pub title: String,
     pub repo: String,
+    pub repo_explicit: bool,
     pub repos: Vec<String>,
     pub state: String,
     pub class: String,
@@ -812,6 +813,7 @@ impl WorkItem {
             id,
             title: s(v, "title").to_string(),
             repo: s(v, "repo").to_string(),
+            repo_explicit: b(v, "repoExplicit"),
             repos: strings(&v["repos"]),
             state,
             class: s(v, "class").trim().to_string(),
@@ -890,6 +892,9 @@ impl WorkItem {
             "updatedAt": self.updated_at,
             "stateSince": self.state_since,
         });
+        if self.repo_explicit {
+            obj["repoExplicit"] = json!(true);
+        }
         if !self.repos.is_empty() {
             obj["repos"] = json!(self.repos);
         }
@@ -1965,6 +1970,7 @@ struct FoldedHistoryRun {
     name: String,
     state: String,
     question: bool,
+    source_root: String,
     applied_at: String,
     applied_head: String,
     replied_at: String,
@@ -2008,6 +2014,11 @@ fn folded_history_for_run(
                 ..Default::default()
             });
             entry.last_line = line_idx;
+            if !s(&v, "sourceRoot").is_empty() {
+                entry.source_root = s(&v, "sourceRoot").to_string();
+            } else if entry.source_root.is_empty() && !s(&v, "repo").is_empty() {
+                entry.source_root = s(&v, "repo").to_string();
+            }
             match s(&v, "event") {
                 "" | "finish" => {
                     if !s(&v, "name").is_empty() {
@@ -3429,7 +3440,12 @@ fn select_fill_candidates(
         if !ad.dispatched_run.is_empty() || is_readonly_start_args(&ad.start_args) {
             continue;
         }
-        let rkey = canonical_repo_key(&item.repo);
+        let target_repo = resolve_auto_dispatch_repo(item, items, state);
+        let rkey = canonical_repo_key(if !target_repo.is_empty() {
+            &target_repo
+        } else {
+            &item.repo
+        });
         if !rkey.is_empty() && seen_repos.insert(rkey.clone()) {
             candidate_repos.push(rkey);
         }
@@ -3536,12 +3552,26 @@ fn select_fill_candidates(
         // Also account for active work items (or items already selected in this reconcile pass)
         // whose live run dir was not counted above (e.g. synthetic active items or freshly queued).
         for w in items {
-            if w.owner.is_some() || canonical_repo_key(&w.repo) != rkey {
+            if w.owner.is_some() {
                 continue;
             }
-            let is_active_item =
-                w.state == "active" || already_dispatched_ids.contains(&w.id);
+            let in_already_dispatched = already_dispatched_ids.contains(&w.id);
+            let is_active_item = w.state == "active" || in_already_dispatched;
             if !is_active_item {
+                continue;
+            }
+            let item_rkey = if in_already_dispatched {
+                let target_repo = resolve_auto_dispatch_repo(w, items, state);
+                let eff_repo = if !target_repo.is_empty() {
+                    target_repo.as_str()
+                } else {
+                    w.repo.as_str()
+                };
+                canonical_repo_key(eff_repo)
+            } else {
+                canonical_repo_key(&w.repo)
+            };
+            if item_rkey != rkey {
                 continue;
             }
             if w.runs.iter().any(|r| counted_runs.contains(r)) {
@@ -3578,15 +3608,24 @@ fn select_fill_candidates(
         let mut cands: Vec<(&WorkItem, u8, usize, i64)> = items
             .iter()
             .filter(|w| {
-                w.owner.is_none()
-                    && w.state == "ready"
-                    && canonical_repo_key(&w.repo) == rkey
-                    && !w.brief.trim().is_empty()
-                    && WORK_CLASSES.contains(&w.class.as_str())
-                    && !already_dispatched_ids.contains(&w.id)
-                    && w.auto_dispatch.as_ref().is_some_and(|ad| {
+                if w.owner.is_some()
+                    || w.state != "ready"
+                    || w.brief.trim().is_empty()
+                    || !WORK_CLASSES.contains(&w.class.as_str())
+                    || already_dispatched_ids.contains(&w.id)
+                    || !w.auto_dispatch.as_ref().is_some_and(|ad| {
                         ad.dispatched_run.is_empty() && !is_readonly_start_args(&ad.start_args)
                     })
+                {
+                    return false;
+                }
+                let target_repo = resolve_auto_dispatch_repo(w, items, state);
+                let eff_repo = if !target_repo.is_empty() {
+                    target_repo.as_str()
+                } else {
+                    w.repo.as_str()
+                };
+                canonical_repo_key(eff_repo) == rkey
             })
             .map(|w| {
                 let prio = work_class_priority(&w.class);
@@ -4027,9 +4066,15 @@ fn reconcile_all_locked_full_at(
                         if item.set_state("ready", &now_iso) {
                             out.changed = true;
                         }
+                        let target_repo = resolve_auto_dispatch_repo(item, &snapshot, state);
+                        let fill_repo = if !target_repo.is_empty() {
+                            target_repo.as_str()
+                        } else {
+                            item.repo.as_str()
+                        };
                         if compute_fill
                             && WORK_CLASSES.contains(&item.class.as_str())
-                            && load_repo_fill_and_hotspots(&item.repo).is_some()
+                            && load_repo_fill_and_hotspots(fill_repo).is_some()
                         {
                             out.unlocked_ready.push(item.clone());
                         } else {
@@ -4231,6 +4276,504 @@ fn release_fill_claim(state: &Path, work_id: &str) {
     }
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return abs;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return abs;
+        };
+        cur = parent;
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for comp in tail.into_iter().rev() {
+        base.push(comp);
+    }
+    base
+}
+
+fn path_is_inside_path(child: &Path, parent: &Path) -> bool {
+    if child.as_os_str().is_empty() || parent.as_os_str().is_empty() {
+        return false;
+    }
+    let c = canonicalize_best_effort(child);
+    let p = canonicalize_best_effort(parent);
+    c.starts_with(&p)
+}
+
+fn path_is_inside(child: &str, parent: &str) -> bool {
+    if child.trim().is_empty() || parent.trim().is_empty() {
+        return false;
+    }
+    path_is_inside_path(Path::new(child.trim()), Path::new(parent.trim()))
+}
+
+fn normalize_repo_arg(raw: &str) -> Res<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--repo requires a non-empty directory path".into());
+    }
+    let pb = PathBuf::from(trimmed);
+    if !pb.is_dir() {
+        return Err(format!("--repo directory does not exist: {trimmed}"));
+    }
+    if let Some(top) = git_top(&pb) {
+        return Ok(fs::canonicalize(&top)
+            .unwrap_or(top)
+            .to_string_lossy()
+            .into_owned());
+    }
+    Ok(fs::canonicalize(&pb)
+        .unwrap_or(pb)
+        .to_string_lossy()
+        .into_owned())
+}
+
+fn repo_from_run_meta(meta: &Value) -> Option<String> {
+    let raw = {
+        let src = crate::history::source_root_for_meta(meta);
+        if !src.is_empty() {
+            src
+        } else {
+            s(meta, "repo").trim().to_string()
+        }
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let pb = PathBuf::from(&raw);
+    Some(
+        fs::canonicalize(&pb)
+            .unwrap_or(pb)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn repo_from_events_for_run(run_id: &str, state: &Path) -> Option<String> {
+    let ev_path = state.join("events.jsonl");
+    let f = OpenOptions::new().read(true).open(ev_path).ok()?;
+    let mut best_applied: Option<String> = None;
+    let mut best_any: Option<String> = None;
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if !run_id_matches(s(&v, "run"), run_id) {
+            continue;
+        }
+        let repo_s = s(&v, "repo").trim();
+        if repo_s.is_empty() {
+            continue;
+        }
+        let pb = PathBuf::from(repo_s);
+        let canon = fs::canonicalize(&pb)
+            .unwrap_or(pb)
+            .to_string_lossy()
+            .into_owned();
+        if s(&v, "kind") == "applied" {
+            best_applied = Some(canon);
+        } else {
+            best_any = Some(canon);
+        }
+    }
+    best_applied.or(best_any)
+}
+
+fn resolve_single_run_repo_nonlive(
+    run_id: &str,
+    state: &Path,
+    repo_hint: Option<&str>,
+) -> Option<String> {
+    if let Some(arch) = find_archived_record(run_id) {
+        let meta = json(arch.join("meta.json"));
+        if let Some(r) = repo_from_run_meta(&meta) {
+            return Some(r);
+        }
+    }
+    if let Some(h) = folded_history_for_run(run_id, state, repo_hint) {
+        if !h.source_root.trim().is_empty() {
+            let pb = PathBuf::from(h.source_root.trim());
+            return Some(
+                fs::canonicalize(&pb)
+                    .unwrap_or(pb)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    repo_from_events_for_run(run_id, state)
+}
+
+fn resolve_run_repo(run_ref: &str, state: &Path, repo_hint: Option<&str>) -> Option<String> {
+    let trimmed = run_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match resolve_reply_chain_tail(trimmed, state, repo_hint) {
+        ChainTailResolution::Live { dir, run_id, .. } => {
+            let meta = json(dir.join("meta.json"));
+            if let Some(r) = repo_from_run_meta(&meta) {
+                return Some(r);
+            }
+            resolve_single_run_repo_nonlive(&run_id, state, repo_hint).or_else(|| {
+                (run_id != trimmed)
+                    .then(|| resolve_single_run_repo_nonlive(trimmed, state, repo_hint))
+                    .flatten()
+            })
+        }
+        ChainTailResolution::NonLive { run_id, .. } => {
+            resolve_single_run_repo_nonlive(&run_id, state, repo_hint).or_else(|| {
+                (run_id != trimmed)
+                    .then(|| resolve_single_run_repo_nonlive(trimmed, state, repo_hint))
+                    .flatten()
+            })
+        }
+    }
+}
+
+fn resolve_after_applied_repo(
+    item: &WorkItem,
+    all_items: &[WorkItem],
+    state: &Path,
+) -> Option<String> {
+    for cond in item.wait_on.iter().rev() {
+        if let Some(wid) = cond.strip_prefix("work_applied:") {
+            let norm = normalize_work_id(wid).unwrap_or_else(|| wid.to_string());
+            let Some(w) = all_items.iter().find(|x| x.id == norm) else {
+                continue;
+            };
+            let hint = (!w.repo.is_empty()).then_some(w.repo.as_str());
+            if let Some(target_run) = replied_auto_close_target(w) {
+                if let Some(r) = resolve_run_repo(&target_run, state, hint) {
+                    return Some(r);
+                }
+            }
+            for rid in w.runs.iter().rev() {
+                if let Some(r) = resolve_run_repo(rid, state, hint) {
+                    return Some(r);
+                }
+                if let Some(dir_s) = w.run_dirs.get(rid) {
+                    let meta = json(Path::new(dir_s).join("meta.json"));
+                    if let Some(r) = repo_from_run_meta(&meta) {
+                        return Some(r);
+                    }
+                }
+            }
+            if !w.repo.trim().is_empty() {
+                let pb = PathBuf::from(w.repo.trim());
+                return Some(
+                    fs::canonicalize(&pb)
+                        .unwrap_or(pb)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        } else if let Some(run_ref) = cond.strip_prefix("run_applied:") {
+            let hint = (!item.repo.is_empty()).then_some(item.repo.as_str());
+            if let Some(r) = resolve_run_repo(run_ref, state, hint) {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the target repository for auto-dispatching a work item.
+/// Priority:
+/// 1. Explicit work item repo (`work add/wait --repo DIR`)
+/// 2. Predecessor run repo (`--after-applied RUN|Wxx` latest run)
+/// 3. Registration repo (`item.repo`), with legacy fallback (`ad.repo` -> `ad.cwd`) when empty.
+pub fn resolve_auto_dispatch_repo(
+    item: &WorkItem,
+    all_items: &[WorkItem],
+    state: &Path,
+) -> String {
+    if item.repo_explicit && !item.repo.trim().is_empty() {
+        let pb = PathBuf::from(item.repo.trim());
+        return fs::canonicalize(&pb)
+            .unwrap_or(pb)
+            .to_string_lossy()
+            .into_owned();
+    }
+    if let Some(pred_repo) = resolve_after_applied_repo(item, all_items, state) {
+        return pred_repo;
+    }
+    if !item.repo.trim().is_empty() {
+        let pb = PathBuf::from(item.repo.trim());
+        return fs::canonicalize(&pb)
+            .unwrap_or(pb)
+            .to_string_lossy()
+            .into_owned();
+    }
+    if let Some(ad) = &item.auto_dispatch {
+        if !ad.repo.trim().is_empty() {
+            let pb = PathBuf::from(ad.repo.trim());
+            return fs::canonicalize(&pb)
+                .unwrap_or(pb)
+                .to_string_lossy()
+                .into_owned();
+        }
+        if !ad.cwd.trim().is_empty() {
+            let pb = PathBuf::from(ad.cwd.trim());
+            let root = git_top(&pb).unwrap_or(pb);
+            return fs::canonicalize(&root)
+                .unwrap_or(root)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    String::new()
+}
+
+fn other_registered_repos(state: &Path, current_repo: &Path) -> Vec<PathBuf> {
+    let cur_canon = canonicalize_best_effort(current_repo);
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    seen.insert(cur_canon);
+
+    let doc = json(state.join("repos.json"));
+    if let Some(map) = doc["repos"].as_object() {
+        for entry in map.values() {
+            let repo_s = s(entry, "repo").trim();
+            let runs_s = s(entry, "runs").trim();
+            let rrepo = if !repo_s.is_empty() {
+                PathBuf::from(repo_s)
+            } else if !runs_s.is_empty() {
+                let rdir = PathBuf::from(runs_s);
+                rdir.parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .unwrap_or(rdir)
+            } else {
+                continue;
+            };
+            if !rrepo.is_dir() {
+                continue;
+            }
+            let canon = fs::canonicalize(&rrepo).unwrap_or(rrepo);
+            if seen.insert(canon.clone()) {
+                out.push(canon);
+            }
+        }
+    }
+    // Longest path first so containment checks prefer nested repos over parents, then lexicographical.
+    out.sort_by(|a, b| {
+        b.as_os_str()
+            .len()
+            .cmp(&a.as_os_str().len())
+            .then_with(|| a.cmp(b))
+    });
+    out
+}
+
+fn read_text_capped(path: &Path, max_bytes: usize) -> Option<String> {
+    let f = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(f, max_bytes as u64);
+    std::io::Read::read_to_end(&mut limited, &mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn detect_cross_repo_add_warning(
+    state: &Path,
+    cur_repo: &str,
+    work_id: &str,
+    title: &str,
+    done_when: &str,
+    brief: &str,
+    files: &[String],
+) -> Option<String> {
+    if cur_repo.trim().is_empty() {
+        return None;
+    }
+    let cur_path = canonicalize_best_effort(Path::new(cur_repo));
+    let other_repos = other_registered_repos(state, &cur_path);
+
+    let brief_trimmed = brief.trim();
+    let resolved_brief = if !brief_trimmed.is_empty() {
+        let raw = PathBuf::from(brief_trimmed);
+        let chosen = if raw.is_absolute() || raw.exists() {
+            raw
+        } else {
+            let in_cur = cur_path.join(&raw);
+            if in_cur.exists() {
+                in_cur
+            } else {
+                raw
+            }
+        };
+        Some(canonicalize_best_effort(&chosen))
+    } else {
+        None
+    };
+
+    // 1. `--brief` points into another repository (registered or another git repo).
+    if let Some(ref babs) = resolved_brief {
+        if !babs.starts_with(&cur_path) {
+            let other_hit = other_repos
+                .iter()
+                .find(|r| babs.starts_with(r))
+                .cloned()
+                .or_else(|| {
+                    let mut probe = if babs.is_dir() {
+                        babs.as_path()
+                    } else {
+                        babs.parent()?
+                    };
+                    while !probe.exists() {
+                        probe = probe.parent()?;
+                    }
+                    let top = git_top(probe)?;
+                    let canon = fs::canonicalize(&top).unwrap_or(top);
+                    (canon != cur_path).then_some(canon)
+                });
+            if let Some(target) = other_hit {
+                let target_s = target.to_string_lossy().into_owned();
+                return Some(format!(
+                    "提示：--brief 位于仓库 {}（{}），而当前登记仓库是 {}；如需改仓库：delegate work wait {} --repo {}",
+                    short_repo_name(&target_s),
+                    target_s,
+                    short_repo_name(cur_repo),
+                    work_id,
+                    shell_quote(&target_s),
+                ));
+            }
+        }
+    }
+
+    // 2. All mentioned paths in title / done_when / brief / files are absent from cur_repo
+    //    and exist together in a single other registered repo.
+    if other_repos.is_empty() {
+        return None;
+    }
+    let mut texts: Vec<String> = Vec::new();
+    if !title.trim().is_empty() {
+        texts.push(title.to_string());
+    }
+    if !done_when.trim().is_empty() {
+        texts.push(done_when.to_string());
+    }
+    if let Some(ref babs) = resolved_brief {
+        if babs.is_file() {
+            if let Some(content) = read_text_capped(babs, 256 * 1024) {
+                texts.push(content);
+            }
+        }
+    }
+    let cur_raw_path = Path::new(cur_repo);
+    let mut cur_strip_roots: Vec<&Path> = vec![cur_path.as_path()];
+    if cur_raw_path != cur_path.as_path() {
+        cur_strip_roots.push(cur_raw_path);
+    }
+
+    let mut cur_tokens: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for f in files {
+        let norm = f.trim().trim_start_matches("./").trim_end_matches('/');
+        if !norm.is_empty() {
+            cur_tokens.insert(norm.to_string());
+        }
+    }
+    for text in &texts {
+        for m in crate::brief_check::scan_path_mentions(text, &cur_strip_roots) {
+            let norm = m.path.trim_end_matches('/').to_string();
+            if !norm.is_empty() {
+                cur_tokens.insert(norm);
+            }
+        }
+    }
+
+    // Track (display_token, matching_other_indices) for mentions that resolve to at least one known repo.
+    let mut resolved: Vec<(String, Vec<usize>)> = Vec::new();
+    for tok in &cur_tokens {
+        if cur_path.join(tok).exists() {
+            // At least one mentioned path exists in current repo -> not exclusively another repo.
+            return None;
+        }
+        let hits: Vec<usize> = other_repos
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| r.join(tok).exists().then_some(idx))
+            .collect();
+        if !hits.is_empty() {
+            resolved.push((tok.clone(), hits));
+        }
+    }
+
+    // Also detect absolute paths explicitly rooted inside another registered repo.
+    let mut seen_abs_other: HashSet<(usize, String)> = HashSet::new();
+    for (idx, other) in other_repos.iter().enumerate() {
+        let roots = [other.as_path()];
+        for text in &texts {
+            for m in crate::brief_check::scan_path_mentions(text, &roots) {
+                let norm = m.path.trim_end_matches('/').to_string();
+                if norm.is_empty() || cur_tokens.contains(&norm) {
+                    continue;
+                }
+                if other.join(&norm).exists() && seen_abs_other.insert((idx, norm.clone())) {
+                    resolved.push((norm, vec![idx]));
+                }
+            }
+        }
+    }
+
+    if resolved.is_empty() {
+        return None;
+    }
+
+    let common_others: Vec<usize> = (0..other_repos.len())
+        .filter(|idx| resolved.iter().all(|(_, hits)| hits.contains(idx)))
+        .collect();
+    if common_others.len() != 1 {
+        return None;
+    }
+
+    let target = &other_repos[common_others[0]];
+    let target_s = target.to_string_lossy().into_owned();
+    let mut samples: Vec<&str> = Vec::new();
+    for (tok, _) in &resolved {
+        if !samples.contains(&tok.as_str()) {
+            samples.push(tok.as_str());
+            if samples.len() >= 2 {
+                break;
+            }
+        }
+    }
+    let sample_str = if resolved.len() > samples.len() {
+        format!("{} 等 {} 处", samples.join("、"), resolved.len())
+    } else {
+        samples.join("、")
+    };
+    Some(format!(
+        "提示：标题/说明点名的路径（{}）在当前仓库 {} 不存在，均位于已登记仓库 {}（{}）；如需改仓库：delegate work wait {} --repo {}",
+        sample_str,
+        short_repo_name(cur_repo),
+        short_repo_name(&target_s),
+        target_s,
+        work_id,
+        shell_quote(&target_s),
+    ))
+}
+
 fn emit_reconcile_events_and_dispatch(
     state: &Path,
     outcome: &ReconcileOutcome,
@@ -4274,15 +4817,25 @@ fn emit_reconcile_events_and_dispatch(
         );
     }
 
+    let snapshot_items = if !outcome.to_auto_dispatch.is_empty() || !outcome.to_fill_dispatch.is_empty() {
+        load_raw(state)
+    } else {
+        Vec::new()
+    };
+
     let mut dispatched = Vec::new();
     for item in &outcome.to_auto_dispatch {
         let Some(ad) = &item.auto_dispatch else {
             continue;
         };
+        let target_repo = resolve_auto_dispatch_repo(item, &snapshot_items, state);
+        let event_repo = if !target_repo.is_empty() {
+            target_repo.as_str()
+        } else {
+            item.repo.as_str()
+        };
         let shadow_hold = if !is_readonly_start_args(&ad.start_args) {
-            let repo_hint = (!ad.repo.is_empty())
-                .then(|| Path::new(ad.repo.as_str()))
-                .or_else(|| (!item.repo.is_empty()).then(|| Path::new(item.repo.as_str())));
+            let repo_hint = (!event_repo.is_empty()).then(|| Path::new(event_repo));
             crate::agy_accounts::resolve_start_args_quota_pool(&ad.start_args, repo_hint).and_then(
                 |pool| match crate::agy_accounts::check_write_quota_headroom_in(
                     state,
@@ -4296,27 +4849,45 @@ fn emit_reconcile_events_and_dispatch(
         } else {
             None
         };
-        let res = dispatch_work_auto(item, ad);
+        let res = dispatch_work_auto(item, ad, &target_repo);
         if let Some(d) = shadow_hold {
             let run_id = res.as_deref().unwrap_or("");
             let _ = events::emit_in(
                 state,
                 run_id,
-                &item.repo,
+                event_repo,
                 "quota_would_hold",
                 d.event_payload("work_auto", Some(&item.id), None),
             );
         }
+        let mut dispatched_item = item.clone();
+        if !target_repo.is_empty() {
+            dispatched_item.repo = target_repo.clone();
+        }
         match &res {
             Ok(new_run) => {
-                // Record dispatchedRun on the work item
+                // Record dispatchedRun and resolved target repo on the work item
                 if let Ok(_guard) = crate::locks::acquire_state(state) {
                     let mut items = load_raw(state);
                     if let Some(w) = items.iter_mut().find(|w| w.id == item.id) {
+                        if !target_repo.is_empty() {
+                            w.repo = target_repo.clone();
+                            w.repos.retain(|r| r != &target_repo);
+                        }
                         if let Some(wad) = w.auto_dispatch.as_mut() {
                             wad.dispatched_run = new_run.clone();
+                            if !target_repo.is_empty() {
+                                wad.repo = target_repo.clone();
+                                if wad.cwd.is_empty() || !path_is_inside(&wad.cwd, &target_repo) {
+                                    wad.cwd = target_repo.clone();
+                                }
+                            }
                         }
-                        w.add_run(new_run, None, Some(&ad.repo));
+                        w.add_run(
+                            new_run,
+                            None,
+                            (!event_repo.is_empty()).then_some(event_repo),
+                        );
                         let now_iso = iso();
                         w.set_state("active", &now_iso);
                         let _ = save_raw(state, &items);
@@ -4324,30 +4895,32 @@ fn emit_reconcile_events_and_dispatch(
                 }
                 events::emit(
                     new_run,
-                    &item.repo,
+                    event_repo,
                     "work_dispatched",
                     json!({
                         "workId": item.id,
                         "name": item.title,
                         "nextRun": new_run,
                         "brief": ad.prompt_file,
+                        "repo": event_repo,
                     }),
                 );
             }
             Err(err) => {
                 events::emit(
                     "",
-                    &item.repo,
+                    event_repo,
                     "work_ready",
                     json!({
                         "workId": item.id,
                         "name": item.title,
+                        "repo": event_repo,
                         "autoDispatchError": err,
                     }),
                 );
             }
         }
-        dispatched.push((item.clone(), res));
+        dispatched.push((dispatched_item, res));
     }
 
     for cand in &outcome.to_fill_dispatch {
@@ -4358,10 +4931,14 @@ fn emit_reconcile_events_and_dispatch(
         if !try_claim_fill_item(state, &item.id) {
             continue;
         }
+        let target_repo = resolve_auto_dispatch_repo(item, &snapshot_items, state);
+        let event_repo = if !target_repo.is_empty() {
+            target_repo.as_str()
+        } else {
+            item.repo.as_str()
+        };
         let shadow_hold = if !is_readonly_start_args(&ad.start_args) {
-            let repo_hint = (!ad.repo.is_empty())
-                .then(|| Path::new(ad.repo.as_str()))
-                .or_else(|| (!item.repo.is_empty()).then(|| Path::new(item.repo.as_str())));
+            let repo_hint = (!event_repo.is_empty()).then(|| Path::new(event_repo));
             crate::agy_accounts::resolve_start_args_quota_pool(&ad.start_args, repo_hint).and_then(
                 |pool| match crate::agy_accounts::check_write_quota_headroom_in(
                     state,
@@ -4375,26 +4952,44 @@ fn emit_reconcile_events_and_dispatch(
         } else {
             None
         };
-        let res = dispatch_work_auto(item, ad);
+        let res = dispatch_work_auto(item, ad, &target_repo);
         if let Some(d) = shadow_hold {
             let run_id = res.as_deref().unwrap_or("");
             let _ = events::emit_in(
                 state,
                 run_id,
-                &item.repo,
+                event_repo,
                 "quota_would_hold",
                 d.event_payload("fill", Some(&item.id), None),
             );
+        }
+        let mut dispatched_item = item.clone();
+        if !target_repo.is_empty() {
+            dispatched_item.repo = target_repo.clone();
         }
         match &res {
             Ok(new_run) => {
                 if let Ok(_guard) = crate::locks::acquire_state(state) {
                     let mut items = load_raw(state);
                     if let Some(w) = items.iter_mut().find(|w| w.id == item.id) {
+                        if !target_repo.is_empty() {
+                            w.repo = target_repo.clone();
+                            w.repos.retain(|r| r != &target_repo);
+                        }
                         if let Some(wad) = w.auto_dispatch.as_mut() {
                             wad.dispatched_run = new_run.clone();
+                            if !target_repo.is_empty() {
+                                wad.repo = target_repo.clone();
+                                if wad.cwd.is_empty() || !path_is_inside(&wad.cwd, &target_repo) {
+                                    wad.cwd = target_repo.clone();
+                                }
+                            }
                         }
-                        w.add_run(new_run, None, Some(&ad.repo));
+                        w.add_run(
+                            new_run,
+                            None,
+                            (!event_repo.is_empty()).then_some(event_repo),
+                        );
                         let now_iso = iso();
                         w.set_state("active", &now_iso);
                         let _ = save_raw(state, &items);
@@ -4412,13 +5007,14 @@ fn emit_reconcile_events_and_dispatch(
                 }
                 events::emit(
                     new_run,
-                    &item.repo,
+                    event_repo,
                     "work_dispatched",
                     json!({
                         "workId": item.id,
                         "name": item.title,
                         "nextRun": new_run,
                         "brief": ad.prompt_file,
+                        "repo": event_repo,
                         "reason": "fill",
                         "class": item.class,
                         "activeWriteRuns": cand.active_writes,
@@ -4429,23 +5025,24 @@ fn emit_reconcile_events_and_dispatch(
                 release_fill_claim(state, &item.id);
                 events::emit(
                     "",
-                    &item.repo,
+                    event_repo,
                     "work_ready",
                     json!({
                         "workId": item.id,
                         "name": item.title,
+                        "repo": event_repo,
                         "reason": "fill",
                         "autoDispatchError": err,
                     }),
                 );
             }
         }
-        dispatched.push((item.clone(), res));
+        dispatched.push((dispatched_item, res));
     }
     dispatched
 }
 
-fn dispatch_work_auto(item: &WorkItem, ad: &AutoDispatch) -> Res<String> {
+fn dispatch_work_auto(item: &WorkItem, ad: &AutoDispatch, target_repo: &str) -> Res<String> {
     let mut cmd = Command::new(script());
     cmd.arg("start")
         .arg("--json")
@@ -4459,7 +5056,17 @@ fn dispatch_work_auto(item: &WorkItem, ad: &AutoDispatch) -> Res<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if !ad.cwd.is_empty() && Path::new(&ad.cwd).is_dir() {
+    if !target_repo.is_empty() && Path::new(target_repo).is_dir() {
+        if !item.repo_explicit
+            && !ad.cwd.is_empty()
+            && Path::new(&ad.cwd).is_dir()
+            && path_is_inside(&ad.cwd, target_repo)
+        {
+            cmd.current_dir(&ad.cwd);
+        } else {
+            cmd.current_dir(target_repo);
+        }
+    } else if !ad.cwd.is_empty() && Path::new(&ad.cwd).is_dir() {
         cmd.current_dir(&ad.cwd);
     } else if !item.repo.is_empty() && Path::new(&item.repo).is_dir() {
         cmd.current_dir(&item.repo);
@@ -4467,8 +5074,30 @@ fn dispatch_work_auto(item: &WorkItem, ad: &AutoDispatch) -> Res<String> {
     for guard in GUARDS {
         cmd.env_remove(guard);
     }
+    let runs_belongs_to_other_repo = |runs_path: &str| -> bool {
+        if runs_path.is_empty() || target_repo.is_empty() || path_is_inside(runs_path, target_repo) {
+            return false;
+        }
+        let cur = current_repo_str();
+        (!ad.repo.is_empty() && path_is_inside(runs_path, &ad.repo))
+            || (!item.repo.is_empty() && path_is_inside(runs_path, &item.repo))
+            || (!cur.is_empty() && path_is_inside(runs_path, &cur))
+    };
     if !ad.runs_dir.is_empty() {
-        cmd.env("DELEGATE_RUNS", &ad.runs_dir);
+        if runs_belongs_to_other_repo(&ad.runs_dir) {
+            cmd.env_remove("DELEGATE_RUNS");
+            cmd.env_remove("PI_DELEGATE_RUNS");
+        } else {
+            cmd.env("DELEGATE_RUNS", &ad.runs_dir);
+        }
+    } else if let Some(inherited) = std::env::var_os("DELEGATE_RUNS")
+        .or_else(|| std::env::var_os("PI_DELEGATE_RUNS"))
+        .filter(|v| !v.is_empty())
+    {
+        if runs_belongs_to_other_repo(&inherited.to_string_lossy()) {
+            cmd.env_remove("DELEGATE_RUNS");
+            cmd.env_remove("PI_DELEGATE_RUNS");
+        }
     }
     let effective_caller = if !ad.caller.is_empty() {
         ad.caller.as_str()
@@ -5623,11 +6252,17 @@ pub fn on_runs_applied_with_options(
     for (w, res) in dispatched.iter().take(3) {
         match res {
             Ok(new_run) => {
+                let repo_suffix = if !w.repo.is_empty() {
+                    format!(" · 仓库 {}", short_repo_name(&w.repo))
+                } else {
+                    String::new()
+                };
                 hints.push(format!(
-                    "已自动派发 [{}] {} -> {}（卡片：delegate work show {}）",
+                    "已自动派发 [{}] {} -> {}{}（卡片：delegate work show {}）",
                     w.id,
                     clip_chars(&w.title, 28),
                     new_run,
+                    repo_suffix,
                     w.id
                 ));
             }
@@ -7749,8 +8384,14 @@ fn render_card_with_eta(
         } else {
             format!("已派 {}", ad.dispatched_run)
         };
+        let target_repo = resolve_auto_dispatch_repo(item, all_items, state);
+        let repo_part = if !target_repo.is_empty() {
+            format!(" · repo={}", short_repo_name(&target_repo))
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "自动派发：{status} · prompt={}{}",
+            "自动派发：{status}{repo_part} · prompt={}{}",
             ad.prompt_file,
             if ad.start_args.is_empty() {
                 String::new()
@@ -9559,9 +10200,9 @@ fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<ParsedWaitAr
                 ];
                 let usage = if allow_clear {
                     valid.extend_from_slice(&["--no-needs-verify", "--no-auto", "--clear"]);
-                    "delegate work wait <Wxx|Qxx|Dxxx> [--class C] [--files P] [--after-applied X] [--after-work W] [--wait-owner Q] [--needs-owner K] [--drop-path P] [--brief FILE] [--no-auto] [--clear] [--json]"
+                    "delegate work wait <Wxx|Qxx|Dxxx> [--repo DIR] [--class C] [--files P] [--after-applied X] [--after-work W] [--wait-owner Q] [--needs-owner K] [--drop-path P] [--brief FILE] [--no-auto] [--clear] [--json]"
                 } else {
-                    "delegate work add \"<title>\" [--class C] [--files P] [--done-when TEXT] [--repo PATH] [--brief FILE] [--after-applied X] [--needs-owner K] [--drop-path P] [--json]"
+                    "delegate work add \"<title>\" [--repo DIR] [--class C] [--files P] [--done-when TEXT] [--brief FILE] [--after-applied X] [--needs-owner K] [--drop-path P] [--json]"
                 };
                 return Err(unrecognized_arg(a, &valid, usage));
             }
@@ -9582,18 +10223,42 @@ fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<ParsedWaitAr
     })
 }
 
-fn build_auto_dispatch(brief: &str, start_args: &[String], repo: &str) -> Res<AutoDispatch> {
+fn build_auto_dispatch(
+    brief: &str,
+    start_args: &[String],
+    repo: &str,
+    repo_explicit: bool,
+) -> Res<AutoDispatch> {
     if brief.trim().is_empty() {
         return Err("--auto requires --brief <FILE> (or --prompt-file <FILE>)".into());
     }
-    let p = PathBuf::from(brief);
+    let p = {
+        let raw = PathBuf::from(brief);
+        if raw.is_file() {
+            raw
+        } else if !raw.is_absolute() && !repo.is_empty() {
+            let in_repo = Path::new(repo).join(&raw);
+            if in_repo.is_file() {
+                in_repo
+            } else {
+                raw
+            }
+        } else {
+            raw
+        }
+    };
     if !p.is_file() {
         return Err(format!("brief/prompt file does not exist: {brief}"));
     }
     let resolved = fs::canonicalize(&p).unwrap_or(p);
-    let cwd = std::env::current_dir()
-        .map(|d| fs::canonicalize(&d).unwrap_or(d))
-        .unwrap_or_else(|_| PathBuf::from(repo));
+    let cwd = if repo_explicit && !repo.is_empty() {
+        let rp = PathBuf::from(repo);
+        fs::canonicalize(&rp).unwrap_or(rp)
+    } else {
+        std::env::current_dir()
+            .map(|d| fs::canonicalize(&d).unwrap_or(d))
+            .unwrap_or_else(|_| PathBuf::from(repo))
+    };
     let runs_dir = std::env::var_os("DELEGATE_RUNS")
         .or_else(|| std::env::var_os("PI_DELEGATE_RUNS"))
         .filter(|v| !v.is_empty())
@@ -9826,14 +10491,12 @@ fn add_cmd(args: &[String]) -> Res<i32> {
         None
     };
 
-    let repo = extra
-        .get("--repo")
-        .and_then(|v| v.last())
-        .map(|p| {
-            let pb = PathBuf::from(p);
-            fs::canonicalize(&pb).unwrap_or(pb).to_string_lossy().into_owned()
-        })
-        .unwrap_or_else(current_repo_str);
+    let explicit_repo = extra.get("--repo").and_then(|v| v.last());
+    let repo_explicit = explicit_repo.is_some();
+    let repo = match explicit_repo {
+        Some(p) => normalize_repo_arg(p)?,
+        None => current_repo_str(),
+    };
     let done_when = extra
         .get("--done-when")
         .and_then(|v| v.last())
@@ -9856,7 +10519,12 @@ fn add_cmd(args: &[String]) -> Res<i32> {
     }
     let brief = wf.brief.unwrap_or_default();
     let auto_dispatch = if wf.auto {
-        Some(build_auto_dispatch(&brief, &wf.start_args, &repo)?)
+        Some(build_auto_dispatch(
+            &brief,
+            &wf.start_args,
+            &repo,
+            repo_explicit,
+        )?)
     } else {
         None
     };
@@ -9870,6 +10538,10 @@ fn add_cmd(args: &[String]) -> Res<i32> {
         && wf.wait_on.is_empty()
         && needs_owner_kind.is_none()
         && matches_owner_wait_keyword(&title, &done_when);
+    let warn_title = title.clone();
+    let warn_done_when = done_when.clone();
+    let warn_brief = brief.clone();
+    let warn_files = files.clone();
 
     let extra_conds: Vec<(&str, &str)> = wf
         .wait_on
@@ -9893,6 +10565,7 @@ fn add_cmd(args: &[String]) -> Res<i32> {
                 id: qid.clone(),
                 title: title.clone(),
                 repo: repo.clone(),
+                repo_explicit,
                 state: "attention".to_string(),
                 owner: Some(OwnerInfo {
                     kind: kind.clone(),
@@ -9958,6 +10631,7 @@ fn add_cmd(args: &[String]) -> Res<i32> {
             id: id.clone(),
             title,
             repo: repo.clone(),
+            repo_explicit,
             state: init_state.to_string(),
             class: work_class,
             files,
@@ -10030,6 +10704,17 @@ fn add_cmd(args: &[String]) -> Res<i32> {
     if should_warn_owner_kw {
         eprintln!("{OWNER_WAIT_WARNING}");
     }
+    if let Some(cross_warn) = detect_cross_repo_add_warning(
+        &state,
+        &repo,
+        &created_id,
+        &warn_title,
+        &warn_done_when,
+        &warn_brief,
+        &warn_files,
+    ) {
+        eprintln!("{cross_warn}");
+    }
     let items = load_raw(&state);
     let final_item = items.iter().find(|w| w.id == created_id).unwrap();
     let now_epoch = epoch() as i64;
@@ -10066,9 +10751,14 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
     } = parse_wait_conditions(args, true)?;
     let raw_id = positional
         .first()
-        .ok_or("usage: delegate work wait <Wxx|Qxx> --after-applied <run>|--after-time <TIME>|--needs-owner nod|act|card [--brief <FILE>] [--auto -- <start-args>]")?;
+        .ok_or("usage: delegate work wait <Wxx|Qxx> [--repo DIR] --after-applied <run>|--after-time <TIME>|--needs-owner nod|act|card [--brief <FILE>] [--auto -- <start-args>]")?;
     let norm = normalize_work_id(raw_id)
         .ok_or_else(|| format!("invalid work id '{raw_id}' (expected W001... / Q01...)"))?;
+
+    let repo_update = match extra.get("--repo").and_then(|v| v.last()) {
+        Some(raw) => Some(normalize_repo_arg(raw)?),
+        None => None,
+    };
 
     let needs_owner_kind = match extra.get("--needs-owner").and_then(|v| v.last()) {
         Some(raw) => {
@@ -10128,12 +10818,13 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
         && wf.brief.is_none()
         && !wf.auto
         && !extra.contains_key("--artifact")
+        && repo_update.is_none()
         && class_update.is_none()
         && files_update.is_none()
         && needs_owner_kind.is_none()
         && !has_owner_field_updates
     {
-        return Err("work wait requires at least one condition (--class / --files / --after-applied / --after-delivered / --after-work / --wait-owner / --needs-owner / --after-time / --needs-verify / --verify-on / --brief / --ask / --recommendation / --if-undecided / --cost / --drop-path / --no-auto / --clear)".into());
+        return Err("work wait requires at least one condition (--repo / --class / --files / --after-applied / --after-delivered / --after-work / --wait-owner / --needs-owner / --after-time / --needs-verify / --verify-on / --brief / --ask / --recommendation / --if-undecided / --cost / --drop-path / --no-auto / --clear)".into());
     }
 
     let recorded_wait_on = !wf.wait_on.is_empty() || needs_owner_kind.is_some();
@@ -10143,10 +10834,14 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
     let now_iso = iso();
     let wait_prefetch = {
         let existing = load_raw(&state);
-        let target_repo = existing
-            .iter()
-            .find(|w| w.id == norm)
-            .map(|w| w.repo.as_str())
+        let target_repo = repo_update
+            .as_deref()
+            .or_else(|| {
+                existing
+                    .iter()
+                    .find(|w| w.id == norm)
+                    .map(|w| w.repo.as_str())
+            })
             .unwrap_or("");
         let extra_conds: Vec<(&str, &str)> = wf
             .wait_on
@@ -10171,14 +10866,22 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
         if !wf.wait_on.is_empty() && has_work_cycle(&items, &norm, &wf.wait_on) {
             return Err(format!("dependency cycle detected when updating '{norm}'"));
         }
-        let repo = items[pos].repo.clone();
+        let repo = repo_update
+            .clone()
+            .unwrap_or_else(|| items[pos].repo.clone());
+        let repo_explicit = repo_update.is_some() || items[pos].repo_explicit;
         let target_title = items[pos].title.clone();
         let brief_eff = wf
             .brief
             .clone()
             .unwrap_or_else(|| items[pos].brief.clone());
         let ad = if wf.auto {
-            Some(build_auto_dispatch(&brief_eff, &wf.start_args, &repo)?)
+            Some(build_auto_dispatch(
+                &brief_eff,
+                &wf.start_args,
+                &repo,
+                repo_explicit,
+            )?)
         } else {
             None
         };
@@ -10201,6 +10904,7 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
                 id: qid.clone(),
                 title: target_title,
                 repo: repo.clone(),
+                repo_explicit,
                 state: "attention".to_string(),
                 owner: Some(OwnerInfo {
                     kind: kind.clone(),
@@ -10298,6 +11002,22 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
         }
         if let Some(a) = ad {
             item.auto_dispatch = Some(a);
+        }
+        if let Some(new_repo) = repo_update {
+            item.repo = new_repo.clone();
+            item.repo_explicit = true;
+            item.repos.retain(|r| r != &new_repo);
+            if let Some(existing_ad) = item.auto_dispatch.as_mut() {
+                if !existing_ad.runs_dir.is_empty()
+                    && !existing_ad.repo.is_empty()
+                    && path_is_inside(&existing_ad.runs_dir, &existing_ad.repo)
+                    && !path_is_inside(&existing_ad.runs_dir, &new_repo)
+                {
+                    existing_ad.runs_dir.clear();
+                }
+                existing_ad.repo = new_repo.clone();
+                existing_ad.cwd = new_repo;
+            }
         }
         if let Some(arts) = extra.get("--artifact") {
             for p in arts {
@@ -10576,11 +11296,17 @@ fn close_cmd(args: &[String]) -> Res<i32> {
         }
         for (w, res) in dispatched.iter().take(3) {
             if let Ok(new_run) = res {
+                let repo_suffix = if !w.repo.is_empty() {
+                    format!(" · 仓库 {}", short_repo_name(&w.repo))
+                } else {
+                    String::new()
+                };
                 println!(
-                    "已自动派发 [{}] {} -> {}（卡片：delegate work show {}）",
+                    "已自动派发 [{}] {} -> {}{}（卡片：delegate work show {}）",
                     w.id,
                     clip_chars(&w.title, 28),
                     new_run,
+                    repo_suffix,
                     w.id
                 );
             }
@@ -12053,15 +12779,11 @@ fn import_dag_cmd(args: &[String]) -> Res<i32> {
     let doc: Value =
         serde_json::from_str(&content).map_err(|e| format!("{file_str}: invalid JSON: {e}"))?;
 
-    let repo = repo_arg
-        .map(|r| {
-            let pb = PathBuf::from(r);
-            fs::canonicalize(&pb)
-                .unwrap_or(pb)
-                .to_string_lossy()
-                .into_owned()
-        })
-        .unwrap_or_else(current_repo_str);
+    let repo_explicit = repo_arg.is_some();
+    let repo = match repo_arg {
+        Some(r) => normalize_repo_arg(&r)?,
+        None => current_repo_str(),
+    };
 
     let state = state_dir();
     let existing_ids: HashSet<String> = load_raw(&state).into_iter().map(|w| w.id).collect();
@@ -12186,11 +12908,12 @@ fn import_dag_cmd(args: &[String]) -> Res<i32> {
             } else {
                 "blocked"
             };
-            let ad = build_auto_dispatch(&it.brief_resolved, &it.start_args(), &repo)?;
+            let ad = build_auto_dispatch(&it.brief_resolved, &it.start_args(), &repo, repo_explicit)?;
             let wi = WorkItem {
                 id: id.clone(),
                 title: it.title.clone(),
                 repo: repo.clone(),
+                repo_explicit,
                 state: init_state.to_string(),
                 class: it.class.clone(),
                 files: it.files.clone(),
@@ -15241,6 +15964,529 @@ mod tests {
         let cnext = next_action_for(&conf_items[0], &conf_items, &state);
         assert!(cnext.contains("work close W305"), "got next={cnext}");
         assert!(cnext.contains("--sync=agent"), "got next={cnext}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_auto_dispatch_repo_priority_and_legacy_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-auto-dispatch-repo-prio-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let repo_a = dir.join("repo-a");
+        let repo_a_sub = repo_a.join("sub");
+        let repo_b = dir.join("repo-b");
+        let repo_c = dir.join("repo-c");
+        let runs_b = repo_b.join(".local/run/delegate");
+        let runs_c = repo_c.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo_a_sub).unwrap();
+        fs::create_dir_all(&runs_b).unwrap();
+        fs::create_dir_all(&runs_c).unwrap();
+
+        let repo_a_s = fs::canonicalize(&repo_a)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let repo_a_sub_s = fs::canonicalize(&repo_a_sub)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let repo_b_s = fs::canonicalize(&repo_b)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let repo_c_s = fs::canonicalize(&repo_c)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let runs_b_s = fs::canonicalize(&runs_b)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let runs_c_s = fs::canonicalize(&runs_c)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        write_json(
+            state.join("repos.json"),
+            &json!({
+                "repos": {
+                    runs_b_s.clone(): { "repo": repo_b_s, "runs": runs_b_s },
+                    runs_c_s.clone(): { "repo": repo_c_s, "runs": runs_c_s },
+                }
+            }),
+        )
+        .unwrap();
+
+        let r1_id = "20261130-010000-r1";
+        let r2_id = "20261130-010500-r2";
+        let r1_dir = runs_b.join(r1_id);
+        let r2_dir = runs_c.join(r2_id);
+        fs::create_dir_all(&r1_dir).unwrap();
+        fs::create_dir_all(&r2_dir).unwrap();
+        write_json(
+            r1_dir.join("meta.json"),
+            &json!({
+                "run": r1_id,
+                "mode": "write",
+                "worktree": { "source": repo_b_s },
+                "repliedBy": r2_id,
+            }),
+        )
+        .unwrap();
+        write_json(
+            r2_dir.join("meta.json"),
+            &json!({
+                "run": r2_id,
+                "parent": r1_id,
+                "mode": "write",
+                "worktree": { "source": repo_c_s },
+            }),
+        )
+        .unwrap();
+
+        // Also write a cleaned run only in events.jsonl
+        let r_ev_id = "20261130-005000-evonly";
+        fs::write(
+            state.join("events.jsonl"),
+            format!(
+                "{}\n",
+                json!({"run": r_ev_id, "repo": repo_b_s, "kind": "applied", "payload": {}})
+            ),
+        )
+        .unwrap();
+
+        let w320 = WorkItem {
+            id: "W320".into(),
+            title: "上游项".into(),
+            // Intentionally registered in repo_a while actual run ran in repo_b -> replied in repo_c
+            repo: repo_a_s.clone(),
+            runs: vec![r1_id.into()],
+            ..Default::default()
+        };
+        let make_ad = |cwd: &str, r: &str| {
+            Some(AutoDispatch {
+                prompt_file: "/tmp/p.md".into(),
+                start_args: vec!["--read-only".into()],
+                cwd: cwd.into(),
+                repo: r.into(),
+                runs_dir: String::new(),
+                caller: String::new(),
+                dispatched_run: String::new(),
+            })
+        };
+
+        // 1. Cross-repo --after-applied W320 follows latest run in reply chain -> repo_c
+        let w321 = WorkItem {
+            id: "W321".into(),
+            repo: repo_a_s.clone(),
+            repo_explicit: false,
+            wait_on: vec!["work_applied:W320".into()],
+            auto_dispatch: make_ad(&repo_a_s, &repo_a_s),
+            ..Default::default()
+        };
+        let all = vec![w320.clone(), w321.clone()];
+        assert_eq!(
+            resolve_auto_dispatch_repo(&w321, &all, &state),
+            repo_c_s,
+            "work_applied should resolve to chain tail run's repo"
+        );
+
+        // 2. Cross-repo --after-applied RUN follows reply chain -> repo_c
+        let w322 = WorkItem {
+            id: "W322".into(),
+            repo: repo_a_s.clone(),
+            repo_explicit: false,
+            wait_on: vec![format!("run_applied:{r1_id}")],
+            auto_dispatch: make_ad(&repo_a_s, &repo_a_s),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_auto_dispatch_repo(&w322, &all, &state),
+            repo_c_s,
+            "run_applied should follow reply chain to latest run's repo"
+        );
+
+        // 3. Explicit --repo overrides --after-applied predecessor repo
+        let w323 = WorkItem {
+            id: "W323".into(),
+            repo: repo_a_s.clone(),
+            repo_explicit: true,
+            wait_on: vec!["work_applied:W320".into()],
+            auto_dispatch: make_ad(&repo_a_s, &repo_a_s),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_auto_dispatch_repo(&w323, &all, &state),
+            repo_a_s,
+            "explicit --repo must take priority over --after-applied"
+        );
+
+        // 4. Without --after-applied, falls back to registration repo
+        let w324 = WorkItem {
+            id: "W324".into(),
+            repo: repo_a_s.clone(),
+            repo_explicit: false,
+            wait_on: vec!["after_time:2026-11-30T00:00:00Z".into()],
+            auto_dispatch: make_ad(&repo_a_s, &repo_a_s),
+            ..Default::default()
+        };
+        assert_eq!(resolve_auto_dispatch_repo(&w324, &all, &state), repo_a_s);
+
+        // 5. Cleaned predecessor run resolved from events.jsonl
+        let w325 = WorkItem {
+            id: "W325".into(),
+            repo: repo_a_s.clone(),
+            repo_explicit: false,
+            wait_on: vec![format!("run_applied:{r_ev_id}")],
+            auto_dispatch: make_ad(&repo_a_s, &repo_a_s),
+            ..Default::default()
+        };
+        assert_eq!(resolve_auto_dispatch_repo(&w325, &all, &state), repo_b_s);
+
+        // 6. Legacy item without repo / repoExplicit preserves ad.cwd fallback
+        let legacy = WorkItem::from_value(&json!({
+            "id": "W099",
+            "title": "旧工作项",
+            "state": "blocked",
+            "waitOn": ["after_time:2026-11-30T00:00:00Z"],
+            "autoDispatch": {
+                "promptFile": "/tmp/p.md",
+                "startArgs": ["--read-only"],
+                "cwd": repo_a_sub_s,
+                "repo": ""
+            }
+        }))
+        .unwrap();
+        assert!(legacy.repo.is_empty());
+        assert!(!legacy.repo_explicit);
+        assert_eq!(
+            resolve_auto_dispatch_repo(&legacy, &all, &state),
+            repo_a_sub_s,
+            "legacy item without repo in non-git dir must fall back to autoDispatch.cwd"
+        );
+
+        // 7. Legacy item without repo whose ad.cwd is a git repo subdir normalizes to git root
+        let git_legacy = dir.join("git-legacy");
+        let git_legacy_sub = git_legacy.join("nested/sub");
+        fs::create_dir_all(&git_legacy_sub).unwrap();
+        let git_init = Command::new("git")
+            .args(["init", "-q"])
+            .arg(&git_legacy)
+            .status()
+            .unwrap();
+        assert!(git_init.success());
+        let git_legacy_s = fs::canonicalize(&git_legacy)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let git_legacy_sub_s = fs::canonicalize(&git_legacy_sub)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let legacy_git = WorkItem::from_value(&json!({
+            "id": "W100",
+            "title": "旧版git子目录工作项",
+            "state": "blocked",
+            "waitOn": ["after_time:2026-11-30T00:00:00Z"],
+            "autoDispatch": {
+                "promptFile": "/tmp/p.md",
+                "startArgs": ["--read-only"],
+                "cwd": git_legacy_sub_s,
+                "repo": ""
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_auto_dispatch_repo(&legacy_git, &all, &state),
+            git_legacy_s,
+            "legacy item without repo in git subdir must normalize to git repo root"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_fill_candidates_counts_cross_repo_already_dispatched_against_target_repo() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-fill-cross-repo-count-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        let runs_b = repo_b.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&runs_b).unwrap();
+        fs::write(repo_b.join(".delegate.json"), r#"{"fill":{"target":1}}"#).unwrap();
+
+        let repo_a_s = fs::canonicalize(&repo_a)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let repo_b_s = fs::canonicalize(&repo_b)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let runs_b_s = fs::canonicalize(&runs_b)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_json(
+            state.join("repos.json"),
+            &json!({
+                "repos": {
+                    runs_b_s.clone(): { "repo": repo_b_s, "runs": runs_b_s },
+                }
+            }),
+        )
+        .unwrap();
+
+        let up_run_id = "20261130-020000-up";
+        let up_dir = runs_b.join(up_run_id);
+        fs::create_dir_all(&up_dir).unwrap();
+        write_json(
+            up_dir.join("meta.json"),
+            &json!({"run": up_run_id, "mode": "write", "worktree": {"source": repo_b_s}}),
+        )
+        .unwrap();
+
+        let ts = "2026-11-30T02:00:00Z";
+        let w_up = WorkItem {
+            id: "W001".into(),
+            title: "上游项".into(),
+            repo: repo_b_s.clone(),
+            state: "done".into(),
+            runs: vec![up_run_id.into()],
+            applied: true,
+            created_at: ts.into(),
+            updated_at: ts.into(),
+            state_since: ts.into(),
+            ..Default::default()
+        };
+        // Registered in repo_a without --repo, waiting on W001 (in repo_b), just entered already_dispatched_ids
+        let w_just_dispatched = WorkItem {
+            id: "W002".into(),
+            title: "本轮跨仓自动派发写项".into(),
+            repo: repo_a_s,
+            repo_explicit: false,
+            state: "ready".into(),
+            class: "feat".into(),
+            brief: "/tmp/w2.md".into(),
+            wait_on: vec!["work_applied:W001".into()],
+            auto_dispatch: Some(AutoDispatch {
+                prompt_file: "/tmp/w2.md".into(),
+                start_args: vec!["--worktree".into()],
+                cwd: String::new(),
+                repo: String::new(),
+                runs_dir: String::new(),
+                caller: String::new(),
+                dispatched_run: String::new(),
+            }),
+            created_at: ts.into(),
+            updated_at: ts.into(),
+            state_since: ts.into(),
+            ..Default::default()
+        };
+        // Another ready fill candidate in repo_b
+        let w_fill_cand = WorkItem {
+            id: "W003".into(),
+            title: "repo_b 待补位写项".into(),
+            repo: repo_b_s.clone(),
+            state: "ready".into(),
+            class: "feat".into(),
+            brief: "/tmp/w3.md".into(),
+            auto_dispatch: Some(AutoDispatch {
+                prompt_file: "/tmp/w3.md".into(),
+                start_args: vec!["--worktree".into()],
+                cwd: repo_b_s.clone(),
+                repo: repo_b_s,
+                runs_dir: String::new(),
+                caller: String::new(),
+                dispatched_run: String::new(),
+            }),
+            created_at: ts.into(),
+            updated_at: ts.into(),
+            state_since: ts.into(),
+            ..Default::default()
+        };
+
+        let items = vec![w_up, w_just_dispatched, w_fill_cand];
+        let already: HashSet<String> = ["W002".to_string()].into_iter().collect();
+        let selected = select_fill_candidates(&state, &items, None, &already);
+        assert!(
+            selected.is_empty(),
+            "cross-repo already_dispatched write item W002 must count toward repo_b fill.target=1, got: {:?}",
+            selected.iter().map(|c| &c.item.id).collect::<Vec<_>>()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_cross_repo_add_warning_brief_and_path_mentions() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-cross-repo-warn-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        let runs_a = repo_a.join(".local/run/delegate");
+        let runs_b = repo_b.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(repo_a.join("src")).unwrap();
+        fs::create_dir_all(&runs_a).unwrap();
+        fs::create_dir_all(repo_b.join("crates/demo-tui/src")).unwrap();
+        fs::create_dir_all(repo_b.join("docs")).unwrap();
+        fs::create_dir_all(&runs_b).unwrap();
+
+        fs::write(repo_a.join("src/app.py"), "print('a')\n").unwrap();
+        fs::write(repo_b.join("crates/demo-tui/src/ui.rs"), "fn main() {}\n").unwrap();
+        let brief_in_b = repo_b.join("docs/plan.md");
+        fs::write(&brief_in_b, "修改 crates/demo-tui/src/ui.rs\n").unwrap();
+        let brief_outside = dir.join("scratch-plan.md");
+        fs::write(&brief_outside, "请修改 `crates/demo-tui/src/ui.rs` 的渲染逻辑\n").unwrap();
+
+        let repo_a_s = fs::canonicalize(&repo_a)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let repo_b_s = fs::canonicalize(&repo_b)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let runs_a_s = fs::canonicalize(&runs_a)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let runs_b_s = fs::canonicalize(&runs_b)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_json(
+            state.join("repos.json"),
+            &json!({
+                "repos": {
+                    runs_a_s.clone(): { "repo": repo_a_s, "runs": runs_a_s },
+                    runs_b_s.clone(): { "repo": repo_b_s, "runs": runs_b_s },
+                }
+            }),
+        )
+        .unwrap();
+
+        // A. --brief points to repo_b while registered in repo_a -> warns
+        let w_brief = detect_cross_repo_add_warning(
+            &state,
+            &repo_a_s,
+            "W001",
+            "普通标题",
+            "",
+            &brief_in_b.to_string_lossy(),
+            &[],
+        );
+        assert!(
+            w_brief
+                .as_deref()
+                .is_some_and(|m| m.contains("--brief") && m.contains("repo-b") && m.contains("--repo")),
+            "expected --brief cross-repo warning, got: {w_brief:?}"
+        );
+
+        // B. Title mentions path only existing in repo_b -> warns
+        let w_title = detect_cross_repo_add_warning(
+            &state,
+            &repo_a_s,
+            "W002",
+            "修复 crates/demo-tui/src/ui.rs 布局",
+            "",
+            "",
+            &[],
+        );
+        assert!(
+            w_title
+                .as_deref()
+                .is_some_and(|m| m.contains("crates/demo-tui/src/ui.rs") && m.contains("repo-b")),
+            "expected title path cross-repo warning, got: {w_title:?}"
+        );
+
+        // C. External brief mentions path only existing in repo_b -> warns
+        let w_ext_brief = detect_cross_repo_add_warning(
+            &state,
+            &repo_a_s,
+            "W003",
+            "TUI 渲染调整",
+            "",
+            &brief_outside.to_string_lossy(),
+            &[],
+        );
+        assert!(
+            w_ext_brief
+                .as_deref()
+                .is_some_and(|m| m.contains("crates/demo-tui/src/ui.rs") && m.contains("repo-b")),
+            "expected brief content cross-repo warning, got: {w_ext_brief:?}"
+        );
+
+        // D. Path exists in current repo -> no warning
+        assert!(detect_cross_repo_add_warning(
+            &state,
+            &repo_a_s,
+            "W004",
+            "修改 src/app.py",
+            "",
+            "",
+            &[],
+        )
+        .is_none());
+
+        // E. Mixed paths (one in repo_a, one in repo_b) -> no warning
+        assert!(detect_cross_repo_add_warning(
+            &state,
+            &repo_a_s,
+            "W005",
+            "联动 src/app.py 与 crates/demo-tui/src/ui.rs",
+            "",
+            "",
+            &[],
+        )
+        .is_none());
+
+        // F. Registered in repo_b with brief in repo_b -> no warning
+        assert!(detect_cross_repo_add_warning(
+            &state,
+            &repo_b_s,
+            "W006",
+            "修改 crates/demo-tui/src/ui.rs",
+            "",
+            &brief_in_b.to_string_lossy(),
+            &[],
+        )
+        .is_none());
+
+        // G. Duplicate absolute paths in title and done_when are deduplicated (no inflated count)
+        let abs_in_b = format!("{repo_b_s}/crates/demo-tui/src/ui.rs");
+        let w_dup_abs = detect_cross_repo_add_warning(
+            &state,
+            &repo_a_s,
+            "W007",
+            &format!("修改 {abs_in_b}"),
+            &format!("确认 {abs_in_b} 通过测试"),
+            "",
+            &[],
+        );
+        assert!(
+            w_dup_abs
+                .as_deref()
+                .is_some_and(|m| m.contains("crates/demo-tui/src/ui.rs") && !m.contains("等 2 处")),
+            "duplicate absolute path should be deduplicated, got: {w_dup_abs:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

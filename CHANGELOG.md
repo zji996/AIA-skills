@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：修复跨仓登记的工作项在 `--after-applied ... --auto` 解锁时误派到登记仓库而非任务代码所在仓库的问题——自动派发目标仓库按「显式 `--repo DIR`（`work add` 与新增 `work wait --repo DIR` 可修改）> 前置运行（`--after-applied RUN|Wxx` 对应最近一次运行）所在仓库 > 登记时仓库（旧无 `repo` 项保持原 `cwd` 兼容）」解析，并将最终选定仓库写入 `work.jsonl`、`work_dispatched` 事件及 `work show`/自动派发回显；`work add` 检测到 `--brief` 位于其它仓库或标题/说明点名路径全在另一个已登记仓库时输出非阻断提示。
+
 - `delegate`：TUI 合并工作表与运行表并去掉独立「运行」页签（4 页签：`1 工作 / 2 总览 / 3 额度 / 4 事件`，默认打开 `1 工作`）——工作项行新增「用量」合计与展开指示，按 `→`/`Enter` 展开名下按时间顺序排列的缩进运行子行（侦察、写手、审查状态与 reply 各轮，含阶段/状态、开始时间、耗时、用量与是否已合入；正在跑的工作项默认展开、其余默认收起），未挂工作项的运行统一归入末尾可展开的「未登记」组（剔除重复的 `ephemeral` 虚拟项）；原运行页的详情审查卡、全文（`Enter`）、Diff（`d`）、命令弹窗（`a/c/s/p`）、复制（`y`）与过滤（`/`）全部可在运行子行直接使用，并新增 `u` 快捷键按「仅看在跑」筛选。
 
 - `delegate`：修复工作项状态与合入不同步并新增 `work reopen`——已合入未结项的工作项不再退回 `ready`，统一保持 `verify` 并展示「已合入待结项」，Stop hook 提示 `delegate work close <W> --evidence "…"` 且 `UnreadEvent` 的 `events --since` 游标改为指向当前事件（`seq - 1`）而非旧全局游标；`apply --merge` 留下冲突标记时不自动关闭工作项、不误解锁下游且不写 `applied` 事件/历史，工作项落 `attention` 标「合入中（有冲突）」并提示解冲突后 `work close` 或撤销后 `reply --sync=agent`；新增 `delegate work reopen <W> --reason "…"` 恢复误关项并记录原因。

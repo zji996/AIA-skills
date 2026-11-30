@@ -1515,14 +1515,32 @@ pub fn format_human(ev: &Value) -> String {
         "work_dispatched" => {
             let wid = s(p, "workId");
             let next = s(p, "nextRun");
+            let repo_raw = {
+                let pr = s(p, "repo");
+                if !pr.is_empty() {
+                    pr
+                } else {
+                    s(ev, "repo")
+                }
+            };
             if s(p, "reason") == "fill" {
                 let cls = s(p, "class");
                 let active = n(p, "activeWriteRuns");
+                let repo_part = if !repo_raw.is_empty() {
+                    format!(" · {}", crate::work::short_repo_name(repo_raw))
+                } else {
+                    String::new()
+                };
                 format!(
-                    "工作项补位派发 [{wid}]（{cls} · 在跑 {active}）-> {next}（卡片：delegate work show {wid}）"
+                    "工作项补位派发 [{wid}]（{cls} · 在跑 {active}{repo_part}）-> {next}（卡片：delegate work show {wid}）"
                 )
             } else {
-                format!("工作项自动派发 [{wid}] -> {next}（卡片：delegate work show {wid}）")
+                let repo_tag = if !repo_raw.is_empty() {
+                    format!("（{}）", crate::work::short_repo_name(repo_raw))
+                } else {
+                    String::new()
+                };
+                format!("工作项自动派发 [{wid}]{repo_tag} -> {next}（卡片：delegate work show {wid}）")
             }
         }
         "work_defer_expired" => {
