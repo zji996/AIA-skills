@@ -11,6 +11,7 @@ mod card;
 mod changes;
 mod cleanup;
 mod cmd_out;
+mod colab;
 mod common;
 mod completion;
 mod config;
@@ -4427,6 +4428,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
 
             let arch_usage = archive::usage();
             let disk_health = disk::inspect_readonly(&state_root, &cache_dir(), now_ts);
+            let colab_snap = colab::inspect_readonly_in(&cache_dir(), now_ts);
             let owner_drop_diags =
                 owner_drop::diagnostics_readonly(&state_root, Some(&cur_repo_canon));
             let concurrency_plan = lane::local_plan(None).ok();
@@ -4490,6 +4492,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
                         .map(|d| d.to_json())
                         .collect::<Vec<_>>());
                 }
+                if let Some(ref snap) = colab_snap {
+                    summary["colab"] = snap.to_summary_json();
+                }
                 println!("{}", json!({"statusSummary": summary}));
             } else {
                 let warn_line = pulse::format_status_quota_alert_line_in(&state_root, now_ts);
@@ -4498,6 +4503,11 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 }
                 if let Some(diag) = owner_drop_diags.first() {
                     println!("{}", diag.format_warning_line());
+                }
+                if let Some(ref snap) = colab_snap {
+                    for line in snap.format_status_alert_lines() {
+                        println!("{line}");
+                    }
                 }
                 let mut counts = format!(
                     "运行中 {running} · 待合入 {pending_apply} · 待回答 {pending_question} · 排队 {queued}"
@@ -4579,6 +4589,11 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     }
                 }
                 print_status_lanes()?;
+                if let Some(ref snap) = colab_snap {
+                    if let Some(line) = snap.format_status_compact_line() {
+                        println!("{line}");
+                    }
+                }
             }
             for (run, st, _) in &entries {
                 premerge::collect_stale_repo(run, st, &mut stale_repos);
@@ -4627,6 +4642,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
         "stop" => stop(rest),
         "clean" => clean(rest),
         "disk" => disk::command(rest),
+        "colab" => colab::command(rest),
         "tiers" => tiers(rest),
         "fit" => fit::command(rest),
         "handoff" => handoff::command(rest),

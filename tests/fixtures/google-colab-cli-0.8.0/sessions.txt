@@ -1,0 +1,3 @@
+[train-a100] m-s-abc123def | Hardware: A100 | Shape: High-RAM | Variant: GPU
+[?] m-s-orphan999 | Hardware: T4 | Shape: Standard | Variant: GPU
+[cpu-dev] m-s-cpu001 | Hardware: CPU | Shape: Standard | Variant: DEFAULT

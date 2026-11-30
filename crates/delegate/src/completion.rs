@@ -163,6 +163,34 @@ pub fn complete_words(raw_words: &[String], accounts_root: &Path) -> Vec<String>
             }
             Vec::new()
         }
+        "colab" => {
+            if prev.len() == 1 {
+                return filter_prefix(
+                    crate::colab::COLAB_SUBCOMMANDS
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                    cur,
+                );
+            }
+            match prev[1].as_str() {
+                "status" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(vec!["--json".to_string()], cur);
+                    }
+                    Vec::new()
+                }
+                "stop" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            vec!["-s".to_string(), "--session".to_string(), "--json".to_string()],
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            }
+        }
         "agy" => {
             if prev.len() == 1 {
                 return filter_prefix(
@@ -573,5 +601,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn colab_subcommand_completion_covers_status_stop_and_flags() {
+        let missing = Path::new("/nonexistent/delegate-completion-dir");
+        assert_eq!(
+            complete_words(&svec(&["colab", ""]), missing),
+            svec(&["status", "stop"])
+        );
+        assert_eq!(
+            complete_words(&svec(&["colab", "status", "-"]), missing),
+            svec(&["--json"])
+        );
+        assert_eq!(
+            complete_words(&svec(&["colab", "stop", "-"]), missing),
+            svec(&["-s", "--session", "--json"])
+        );
     }
 }

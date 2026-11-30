@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：原生接入 Colab 算力监管与 Stop Hook 防遗漏兜底——新增 `delegate colab status [--json]`（读取 `~/.cache/delegate/colab-status.json`，支持 `DELEGATE_COLAB_STATUS_FILE`/`DELEGATE_COLAB_BIN` 与可选 `accounts` 多账号汇总，安装 `colab` 时以 5s 短超时刷新 `colab usage`/`colab sessions` 并保留训练脚本元数据原子写回，未安装且无缓存时提示「未配置 Colab」并正常退出 0）与 `delegate colab stop [session_name] [--json]`（调用 `colab stop [-s <name>]` 后立即刷新状态并打印剩余点数），同步接入帮助与 bash 补全；`delegate status`、`delegate hook pending` 与 Stop Hook 仅只读本地状态文件零阻塞（无文件静默跳过），正常训练时在 `status` 末尾附精简算力状态，命中空转（死 PID / 日志超 5m 未更新 / 孤儿活跃卡超 2m）时醒目告警并在 `hook pending`/Stop Hook 挂出最高优 `[Colab 空转]` 拦截收工。
+
 - `delegate`：完善「一图多用（地图复用）」的提醒与共享等待机制——git 仓库内正常交付的只读 `scout`/`review` 运行在 `wait`/`status`/`show` 回执中自带 `复用地图：delegate start --tier write --map <run-id> ...` 入口（`show --json` 同步输出 `next.reuseMap`，非 git 目录或失败/拒收/提问态不显示）；`start --tier write` 未传 `--map`/`--no-scout` 时按纯本地元数据与路径重叠扫描同仓近 6 小时已完成地图及运行中探路，命中精确路径或至少 2 个同模块目录时在 stderr 最多提示 2 条候选（仅提醒不自动跳过探路）；`--map <run-id>` 扩展支持指向同仓运行中/排队中的只读 `scout`/`review`/`探路-*`，写手自动进入 `.scouting` 等待共享地图完成后采用并开工（不消耗或误停原探路，目标失败/取消/策略拦截/空结果时写手按 P7 失败关闭），并在状态与 `usage --by scout` 中归类为 `reused-map`。
 
 - `delegate`：`delegate-tui` 新增轻量「Colab 算力状态胶囊 + 空转标红 + 一键停机」面板——启动期静默检测 `colab` 与共享状态文件（`~/.cache/delegate/colab-status.json`，支持 `DELEGATE_COLAB_STATUS_FILE` 覆盖），未安装或未授权且无有效状态文件时完全隐藏不报错；后台线程按空闲 5 分钟 / 活跃 30 秒稀疏采样 `colab usage` 与 `colab sessions`（5 秒超时、失败优雅降级沿用缓存并标旧）并合并训练进度，检测本地 PID 失效（跳过远端独立标记）、日志停滞 >5 分钟与孤儿活跃卡 >2 分钟三类空转告警；顶栏区分空闲/运行/空转告警胶囊，总览与额度页展示余额、速率、活跃会话与最近日志/checkpoint 时间，支持 `r`/`Q`（及非工作页 `R`）立即刷新与全局 `X` 二次确认弹窗后台执行 `colab stop [-s <name>]` 并即时重刷反馈。

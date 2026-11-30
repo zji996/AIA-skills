@@ -40,6 +40,7 @@
 | `tui` | 终端看板（`0`/`O` 总览图表、`6`/`A` 账号与真实额度、`Q` 刷新、`Enter`/`u` 切换） |
 | `eta [<run>\|<Wxx>\|--work\|--queue]` | 查进度预估与停表归责（`status`/`work`/`queue`/`wait` 已直显），见 [容量与工期](capacity.md) |
 | `disk [status\|prune] [--dry-run] [--json]` | 查看主盘/溢出盘水位、溢出槽数与超 24h 占槽提醒（`status`），或按三信号在用判活执行零代价清理、整盘水位全局 LRU 与冷槽溢出/回迁并写 `<state>/disk-health.json`（`prune`，见 [磁盘健康](disk-health.md)） |
+| `colab <status\|stop> [session_name] [--json]` | 查看 Colab 算力余额、实时速率、活跃会话、多账号汇总与统一空转告警（`colab status` 在安装 `colab` 时以 5s 超时刷新并原子更新 `~/.cache/delegate/colab-status.json`，支持 `DELEGATE_COLAB_STATUS_FILE`/`DELEGATE_COLAB_BIN`，未配置优雅退出 0），或停机并立即刷新状态（`colab stop [session_name]`）；`status` 与 Stop 钩子只读本地状态零阻塞，命中空转自动挂出最高优待办 |
 | `lane [--label <文字>] [--measure] [--stdin-inherit] [--] <命令>` | 整机重任务队列执行命令，子进程 stdin 默认接 `/dev/null`（避免伪终端下触发交互卡住；交互命令可加 `--stdin-inherit` 继承调用方 stdin），结束时在 `lane_released` 记录子进程树 `cpuUserSecs`/`cpuSysSecs`/`maxRssKb`（`events` 与 `--measure` 摘要显示 CPU user/sys、墙钟与 CPU/墙钟 比）；`--measure` 预约核串行排队，退出码原样返回；无参列占用 |
 | `agy login [<id>] [--reauth] [--force]` / `agy account <list\|status\|pick\|add\|use\|note\|remove\|import-agy-swap\|restore-entry>` | 本机 `~/.gemini` 登录（`agy login`）与委派选号（`agy account use <id\|auto>`）及加号（`agy account add`）彻底分离，见 [agy 账号](agy-accounts.md) |
 | `completion bash` | 输出 bash 补全脚本（在 `~/.bashrc` 加 `eval "$(delegate completion bash)"` 开启子命令与 agy 账号 id Tab 补全） |

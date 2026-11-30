@@ -206,6 +206,10 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
         "disk",
         "Check build-cache disk health (disk status) or run liveness-aware zero-cost cleanup and whole-disk global LRU pruning (disk prune [--dry-run] [--json]).",
     ),
+    (
+        "colab",
+        "Monitor Colab GPU balance/rate/sessions with idle detection (`colab status [--json]`) and stop idle runtimes (`colab stop [session]`).",
+    ),
     ("fit", "Show or update the four-class model suitability & cost card (fit set; fit bench review; fit --json)."),
     (
         "tiers",
@@ -612,6 +616,11 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
             ("status", "Show read-only disk watermarks, overflow slot count, and >24h/>10 GiB stale-slot reminders (default)."),
             ("prune", "Run zero-cost cleanup on all non-busy targets, then global atime LRU when above high watermark down to target watermark, plus cold-idle overflow migration only at >= migratePct."),
             ("--dry-run", "With `prune`: preview deletions and projected watermarks without deleting files or writing disk-health.json."),
+            ("--json", "Print structured JSON output."),
+        ]),
+        "colab" => ("<status|stop> [session_name] [--json]", "Inspect Google Colab compute-unit balance, consumption rate, active sessions, and unified idle alerts (`colab status`, refreshing via `colab usage`/`colab sessions` with a 5s timeout into ~/.cache/delegate/colab-status.json; supports `DELEGATE_COLAB_STATUS_FILE`, `DELEGATE_COLAB_BIN`, and optional multi-account `accounts` aggregation), or terminate an active session (`colab stop [session_name]`) and immediately refresh the status cache.", &[
+            ("status [--json]", "Show Colab balance, rate, active sessions, multi-account totals, and idle alerts; refreshes when `colab` is installed and gracefully degrades if unconfigured."),
+            ("stop [session_name] [--json]", "Run `colab stop` (or `colab stop -s <session_name>`), refresh `colab usage`/`sessions`, update ~/.cache/delegate/colab-status.json, and print remaining compute units."),
             ("--json", "Print structured JSON output."),
         ]),
         "protocol" => ("", "Print one JSON line for harness adapters: protocol version, delegate version, the caller session and its source variable, and each agent's tier, resolved binary, version and PATH entries it shadows.", &[]),

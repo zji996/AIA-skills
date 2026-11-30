@@ -2835,6 +2835,13 @@ enum TemplateKind {
         matched_title: Option<String>,
         sole_open_act_id: Option<String>,
     },
+    ColabIdle {
+        gpu: String,
+        idle_mins: u64,
+        rate: String,
+        session: Option<String>,
+        reason: String,
+    },
 }
 
 fn quote_path_if_needed(p: &str) -> String {
@@ -2970,6 +2977,9 @@ impl PendingItem {
                     format!("处理后 `{ack_cmd}`")
                 }
             }
+            TemplateKind::ColabIdle { session, .. } => {
+                crate::colab::colab_stop_command(session.as_deref())
+            }
         }
     }
 
@@ -3103,10 +3113,39 @@ impl PendingItem {
                 };
                 format!("{repo_prefix}交接目录新文件 {path_disp}（{detail}）。下一步：{next}{more}")
             }
+            TemplateKind::ColabIdle {
+                gpu,
+                idle_mins,
+                rate,
+                reason,
+                ..
+            } => {
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{reason}）")
+                };
+                format!(
+                    "[Colab 空转] {gpu} 空转 {idle_mins}m ({rate} CU/h){detail} · 下一步：{next}{more}"
+                )
+            }
         }
     }
 
     fn format_pending_line(&self) -> String {
+        if let TemplateKind::ColabIdle {
+            gpu,
+            idle_mins,
+            rate,
+            session,
+            ..
+        } = &self.template
+        {
+            let stop_cmd = crate::colab::colab_stop_command(session.as_deref());
+            return format!(
+                "[Colab 空转] {gpu} 空转 {idle_mins}m ({rate} CU/h) · 下一步：{stop_cmd}"
+            );
+        }
         let next = self.next_command(HookFormat::Claude);
         let obj = match &self.template {
             TemplateKind::WorkReady { wid, title, .. }
@@ -3145,6 +3184,21 @@ impl PendingItem {
         } = &self.template
         {
             obj["fastestEta"] = json!(eta);
+        }
+        if let TemplateKind::ColabIdle {
+            gpu,
+            idle_mins,
+            rate,
+            session,
+            ..
+        } = &self.template
+        {
+            obj["gpu"] = json!(gpu);
+            obj["idleMins"] = json!(idle_mins);
+            obj["rate"] = json!(rate);
+            if let Some(sess) = session {
+                obj["session"] = json!(sess);
+            }
         }
         obj
     }
@@ -4512,7 +4566,50 @@ fn evaluate_core(
     }
 
     // ------------------------------------------------------------------
+    // 5b. Colab idle guard (strictly read-only local cache file, P13)
+    //     Tier 0: burning remote GPU credits while idle (dead PID / stale
+    //     log > 5m / orphan assignment > 2m). Missing file is silently skipped.
+    // ------------------------------------------------------------------
+    if let Some(colab_snap) = crate::colab::inspect_readonly_in(cache, now) {
+        for alert in colab_snap.idle_alerts {
+            let rate_str = alert.format_rate();
+            let target_id = alert
+                .session
+                .clone()
+                .unwrap_or_else(|| format!("colab-{}", alert.reason_code));
+            let display_name = format!(
+                "{} 空转 {}m ({} CU/h)",
+                alert.gpu, alert.idle_mins, rate_str
+            );
+            out_items.push(PendingItem {
+                priority_tier: 0,
+                stall_score: u64::MAX / 2,
+                blocked_downstream: Vec::new(),
+                wait_secs: (alert.idle_mins as i64).saturating_mul(60),
+                is_orphan: false,
+                hook_kind: "colab_idle",
+                category: "colab_idle",
+                category_label: "Colab 空转",
+                target_id,
+                display_name,
+                repo_root: None,
+                is_current: true,
+                status_text: alert.reason_text.clone(),
+                work_id_for_cooldown: None,
+                template: TemplateKind::ColabIdle {
+                    gpu: alert.gpu,
+                    idle_mins: alert.idle_mins,
+                    rate: rate_str,
+                    session: alert.session,
+                    reason: alert.reason_text,
+                },
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 6. Deterministic priority ordering
+    //    Tier 0: Colab idle GPU guard (real credit burn)
     //    Tier 1: question
     //    Tier 2: stall-chain blocking items (highest stall_score first)
     //    Tier 3: unread deliveries & unread alert events
@@ -6987,6 +7084,104 @@ mod tests {
             t0 + 600 + DEFAULT_AGY_STOP_LOOP_WINDOW_SECS + 1,
             DEFAULT_AGY_STOP_LOOP_WINDOW_SECS
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colab_idle_hook_blocks_with_top_priority_and_skips_when_unconfigured_or_healthy() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-hook-colab-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let cwd_dir = dir.join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&cwd_dir).unwrap();
+
+        let now = iso_epoch("2026-11-30T06:30:00Z").unwrap();
+        let payload = json!({ "session_id": "ctrl-colab-test", "cwd": cwd_dir.to_string_lossy() });
+        let cwd_str = cwd_dir.to_string_lossy().into_owned();
+
+        // 1. Missing colab-status.json => silently skipped (zero items, zero subprocess).
+        let out_missing = evaluate_core(&state, &cache, &payload, &cwd_str, now, EvalMode::Pending);
+        assert!(out_missing.items.is_empty());
+
+        // 2. Healthy active Colab training (current process PID is alive, log updated 1m ago) => no block.
+        let status_file = cache.join(crate::colab::STATUS_FILE_NAME);
+        let healthy = json!({
+            "updatedAt": "2026-11-30T06:29:30Z",
+            "balance": 90.0,
+            "usageRate": 1.96,
+            "activeAssignments": 1,
+            "sessions": [{
+                "name": "train-a100",
+                "endpoint": "m-s-live",
+                "gpu": "A100",
+                "localPid": std::process::id(),
+                "runName": "exp-1",
+                "step": 100,
+                "lastLogAt": "2026-11-30T06:29:00Z"
+            }]
+        });
+        write_json(&status_file, &healthy).unwrap();
+        let out_healthy = evaluate_core(&state, &cache, &payload, &cwd_str, now, EvalMode::Check);
+        assert!(out_healthy.items.is_empty());
+
+        // 3. Stale log (> 5m) => high-priority tier 0 block & pending line matches exact spec.
+        let stale = json!({
+            "updatedAt": "2026-11-30T06:29:30Z",
+            "balance": 88.5,
+            "usageRate": 1.96,
+            "activeAssignments": 1,
+            "sessions": [{
+                "name": "train-a100",
+                "endpoint": "m-s-live",
+                "gpu": "A100",
+                "localPid": std::process::id(),
+                "lastLogAt": "2026-11-30T06:22:00Z"
+            }]
+        });
+        write_json(&status_file, &stale).unwrap();
+        let out_stale = evaluate_core(&state, &cache, &payload, &cwd_str, now, EvalMode::Pending);
+        assert_eq!(out_stale.items.len(), 1);
+        let item = &out_stale.items[0];
+        assert_eq!(item.priority_tier, 0);
+        assert_eq!(item.hook_kind, "colab_idle");
+        assert_eq!(item.category, "colab_idle");
+        assert_eq!(
+            item.format_pending_line(),
+            "[Colab 空转] A100 空转 8m (1.96 CU/h) · 下一步：delegate colab stop train-a100"
+        );
+        let block_reason = item.format_block_reason(0, HookFormat::Claude);
+        assert!(
+            block_reason.contains("[Colab 空转] A100 空转 8m (1.96 CU/h)"),
+            "reason={block_reason}"
+        );
+        assert!(
+            block_reason.contains("delegate colab stop train-a100"),
+            "reason={block_reason}"
+        );
+
+        // 4. Orphan assignment (> 2m, empty sessions) => next command degrades to `delegate colab stop`.
+        let orphan = json!({
+            "updatedAt": "2026-11-30T06:29:30Z",
+            "orphanSinceAt": "2026-11-30T06:24:00Z",
+            "balance": 50.0,
+            "usageRate": 1.96,
+            "activeAssignments": 1,
+            "sessions": []
+        });
+        write_json(&status_file, &orphan).unwrap();
+        let out_orphan = evaluate_core(&state, &cache, &payload, &cwd_str, now, EvalMode::Check);
+        assert_eq!(out_orphan.items.len(), 1);
+        assert_eq!(
+            out_orphan.items[0].format_pending_line(),
+            "[Colab 空转] Colab GPU 空转 6m (1.96 CU/h) · 下一步：delegate colab stop"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
