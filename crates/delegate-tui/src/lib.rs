@@ -1,4 +1,5 @@
 pub mod app;
+pub mod colab;
 pub mod data;
 pub mod markdown;
 pub mod model;

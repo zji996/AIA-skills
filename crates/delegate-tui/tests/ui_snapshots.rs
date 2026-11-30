@@ -4042,3 +4042,317 @@ fn w320_rework_overview_4_tab_hints_active_pool_and_historical_applied_round() {
     assert!(ov_narrow.contains("按 1 查看工作表"), "narrow empty work chain hint should point to tab 1:\n{ov_narrow}");
     assert!(!ov_narrow.contains("按 2 查看工作表") && !ov_narrow.contains("按 3 展开"), "stale 5-tab hint leaked in narrow overview:\n{ov_narrow}");
 }
+
+#[test]
+fn colab_capsule_detail_card_confirm_modal_and_silent_hidden_p7() {
+    use delegate_tui::app::{AppAction, ViewTab};
+    use delegate_tui::colab::{ColabIdleAlert, ColabIdleReason, ColabSession, ColabState};
+
+    let mut app = make_sample_app();
+    assert!(app.colab.is_none());
+
+    // 1. P7: when colab is None (uninstalled/unauthorized), zero Colab chrome across all views,
+    //    and `X` is a silent no-op.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(matches!(app.overlay, Overlay::None));
+    let work_hidden = render_to_string(&mut app, 160, 32);
+    assert!(
+        !work_hidden.contains("Colab"),
+        "P7 violation on Work tab:\n{work_hidden}"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    let ov_hidden = render_to_string(&mut app, 160, 36);
+    assert!(
+        !ov_hidden.contains("Colab"),
+        "P7 violation on Overview tab:\n{ov_hidden}"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    let q_hidden = render_to_string(&mut app, 160, 36);
+    assert!(
+        !q_hidden.contains("Colab"),
+        "P7 violation on Quota tab:\n{q_hidden}"
+    );
+
+    // 2. Idle state (`activeAssignments == 0`): minimalist gray capsule + detail card, `X` inactive.
+    app.colab = Some(ColabState {
+        cli_available: true,
+        balance_x100: Some(249976),
+        rate_per_hr_x100: 0,
+        active_assignments: 0,
+        updated_at_epoch: Some(current_utc_epoch()),
+        ..ColabState::default()
+    });
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE)),
+        AppAction::None
+    );
+    let q_idle = render_to_string(&mut app, 160, 36);
+    assert_lines_fit_width(&q_idle, 160);
+    assert!(
+        q_idle.contains("Colab 2499.8 CU · 空闲"),
+        "top bar idle capsule missing:\n{q_idle}"
+    );
+    assert!(
+        q_idle.contains("Colab 算力 · 空闲") && q_idle.contains("余额 2499.76 CU"),
+        "quota Colab detail card missing:\n{q_idle}"
+    );
+
+    // 3. Running healthy state: highlighted top bar capsule + Overview/Quota session telemetry.
+    let now = current_utc_epoch();
+    app.colab = Some(ColabState {
+        cli_available: true,
+        balance_x100: Some(249810),
+        rate_per_hr_x100: 180,
+        active_assignments: 1,
+        sessions: vec![ColabSession {
+            name: "train-l4".to_string(),
+            gpu: "L4".to_string(),
+            started_at: Some("2026-11-30T05:00:00Z".to_string()),
+            local_pid: Some(42424),
+            run_name: Some("exp-v3".to_string()),
+            step: Some(12400),
+            last_log_at: Some("2026-11-30T06:00:00Z".to_string()),
+            last_ckpt_at: Some("2026-11-30T05:45:00Z".to_string()),
+            log_path: Some("/tmp/exp-v3.log".to_string()),
+            status: "running".to_string(),
+            from_status_file: true,
+            ..ColabSession::default()
+        }],
+        updated_at_epoch: Some(now),
+        ..ColabState::default()
+    });
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    let ov_running = render_to_string(&mut app, 180, 42);
+    assert_lines_fit_width(&ov_running, 180);
+    assert!(
+        ov_running.contains("Colab ⚡ L4 · 1.8 CU/h · 剩 2498.1 CU · exp-v3 step 12400"),
+        "running capsule missing:\n{ov_running}"
+    );
+    assert!(
+        ov_running.contains("Colab 算力 · 运行中")
+            && ov_running.contains("[train-l4] L4")
+            && ov_running.contains("已跑")
+            && ov_running.contains("日志")
+            && ov_running.contains("ckpt"),
+        "overview Colab detail card telemetry missing:\n{ov_running}"
+    );
+    assert!(
+        ov_running.contains("X 停Colab"),
+        "bottom bar should hint X 停Colab when active:\n{ov_running}"
+    );
+
+    // 4. Idle alert state: red alarm capsule prioritized on wide & narrow screens + detail warning.
+    if let Some(ref mut c) = app.colab {
+        c.idle_alert = Some(ColabIdleAlert {
+            gpu: "L4".to_string(),
+            idle_mins: 8,
+            reason: ColabIdleReason::DeadPid {
+                session_name: "train-l4".to_string(),
+                pid: 42424,
+            },
+        });
+    }
+    let ov_alarm = render_to_string(&mut app, 140, 40);
+    assert_lines_fit_width(&ov_alarm, 140);
+    assert!(
+        ov_alarm.contains("Colab ⚠ L4 空转 8m (1.8 CU/h) · 按 X 停机"),
+        "idle alarm capsule missing:\n{ov_alarm}"
+    );
+    assert!(
+        ov_alarm.contains("PID 42424") && ov_alarm.contains("空转告警"),
+        "idle alarm detail missing:\n{ov_alarm}"
+    );
+
+    // Narrow 80-col screen must still surface the idle alarm without overflowing.
+    let narrow_alarm = render_to_string(&mut app, 80, 32);
+    assert_lines_fit_width(&narrow_alarm, 80);
+    assert!(
+        narrow_alarm.contains("Colab ⚠ L4 空转 8m"),
+        "narrow screen dropped idle alarm:\n{narrow_alarm}"
+    );
+
+    // 5. `X` opens explicit secondary confirmation modal, `n` cancels, `X` + `y` emits StopColab.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE)),
+        AppAction::Redraw
+    );
+    assert!(matches!(app.overlay, Overlay::ConfirmColabStop { .. }));
+    let modal_screen = render_to_string(&mut app, 120, 32);
+    assert_lines_fit_width(&modal_screen, 120);
+    assert!(
+        modal_screen.contains("确认停止 Colab 运行时")
+            && modal_screen.contains("colab stop -s train-l4")
+            && modal_screen.contains("Enter/y 确认停机"),
+        "stop confirm modal missing expected text:\n{modal_screen}"
+    );
+
+    // Cancel with `n`.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+        AppAction::Redraw
+    );
+    assert!(matches!(app.overlay, Overlay::None));
+    assert!(!app.colab_stopping);
+
+    // Confirm with `X` then `y`.
+    app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        AppAction::StopColab(Some("train-l4".to_string()))
+    );
+    assert!(matches!(app.overlay, Overlay::None));
+    assert!(app.colab_stopping);
+
+    // 6. `R` triggers RefreshColab on Overview/Quota/Events, while Work tab preserves `R` for Reply.
+    app.tab = ViewTab::Overview;
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)),
+        AppAction::RefreshColab
+    );
+    app.tab = ViewTab::Quota;
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)),
+        AppAction::RefreshColab
+    );
+    app.tab = ViewTab::Events;
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)),
+        AppAction::RefreshColab
+    );
+    app.tab = ViewTab::Work;
+    let work_r = app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+    assert_ne!(
+        work_r,
+        AppAction::RefreshColab,
+        "Work tab must preserve R for WriteAction::Reply"
+    );
+}
+
+#[test]
+fn colab_multi_session_stop_modal_targets_alerting_session_and_top_bar_fits_medium_widths() {
+    use delegate_tui::app::AppAction;
+    use delegate_tui::colab::{ColabIdleAlert, ColabIdleReason, ColabSession, ColabState};
+
+    let mut app = make_sample_app();
+    let now = current_utc_epoch();
+
+    // 1. Multi-session: sessions[0] is healthy (`train-a` L4), sessions[1] is alerting (`train-b` A100).
+    app.colab = Some(ColabState {
+        cli_available: true,
+        balance_x100: Some(249050),
+        rate_per_hr_x100: 360,
+        active_assignments: 2,
+        sessions: vec![
+            ColabSession {
+                name: "train-a".to_string(),
+                gpu: "L4".to_string(),
+                local_pid: Some(1001),
+                run_name: Some("exp-healthy".to_string()),
+                step: Some(100),
+                status: "running".to_string(),
+                from_status_file: true,
+                ..ColabSession::default()
+            },
+            ColabSession {
+                name: "train-b".to_string(),
+                gpu: "A100".to_string(),
+                local_pid: Some(2002),
+                run_name: Some("exp-stuck".to_string()),
+                step: Some(500),
+                status: "running".to_string(),
+                from_status_file: true,
+                ..ColabSession::default()
+            },
+        ],
+        updated_at_epoch: Some(now),
+        idle_alert: Some(ColabIdleAlert {
+            gpu: "A100".to_string(),
+            idle_mins: 9,
+            reason: ColabIdleReason::DeadPid {
+                session_name: "train-b".to_string(),
+                pid: 2002,
+            },
+        }),
+        ..ColabState::default()
+    });
+
+    // Pressing `X` must target `train-b` (A100, exp-stuck step 500), NOT healthy `train-a`.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE)),
+        AppAction::Redraw
+    );
+    let modal = render_to_string(&mut app, 120, 30);
+    assert_lines_fit_width(&modal, 120);
+    assert!(
+        modal.contains("colab stop -s train-b")
+            && modal.contains("A100")
+            && modal.contains("exp-stuck step 500"),
+        "confirm modal must target alerting session train-b:\n{modal}"
+    );
+    assert!(
+        !modal.contains("colab stop -s train-a") && !modal.contains("exp-healthy"),
+        "confirm modal must not show healthy session train-a:\n{modal}"
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        AppAction::StopColab(Some("train-b".to_string()))
+    );
+    app.colab_stopping = false;
+
+    // 2. Top-bar IdleAlert at 110 cols AND 80 cols with active `/` filter must NOT disappear.
+    app.filter = "abcdefgh".to_string();
+    let s110 = render_to_string(&mut app, 110, 28);
+    assert_lines_fit_width(&s110, 110);
+    let top110 = s110.lines().next().unwrap_or("");
+    assert!(
+        top110.contains("Colab ⚠ A100") && top110.contains("滤:abcdefgh"),
+        "110-col filtered top bar must keep both idle alarm and filter badge:\n{top110}"
+    );
+
+    let s80 = render_to_string(&mut app, 80, 28);
+    assert_lines_fit_width(&s80, 80);
+    let top80 = s80.lines().next().unwrap_or("");
+    assert!(
+        top80.contains("Colab ⚠") && top80.contains("滤:"),
+        "80-col filtered top bar must keep both idle alarm and filter badge:\n{top80}"
+    );
+
+    // 3. Top-bar Running capsule with long runName at 120 cols and 140 cols must fit (never break/drop).
+    app.filter.clear();
+    app.colab = Some(ColabState {
+        cli_available: true,
+        balance_x100: Some(249810),
+        rate_per_hr_x100: 180,
+        active_assignments: 1,
+        sessions: vec![ColabSession {
+            name: "train-l4".to_string(),
+            gpu: "L4".to_string(),
+            run_name: Some("very-long-experiment-run-name-2026".to_string()),
+            step: Some(12400),
+            status: "running".to_string(),
+            from_status_file: true,
+            ..ColabSession::default()
+        }],
+        updated_at_epoch: Some(now),
+        ..ColabState::default()
+    });
+
+    let s120 = render_to_string(&mut app, 120, 28);
+    assert_lines_fit_width(&s120, 120);
+    let top120 = s120.lines().next().unwrap_or("");
+    assert!(
+        top120.contains("Colab ⚡ L4"),
+        "120-col top bar must retain fitted Running capsule:\n{top120}"
+    );
+
+    let s140 = render_to_string(&mut app, 140, 28);
+    assert_lines_fit_width(&s140, 140);
+    let top140 = s140.lines().next().unwrap_or("");
+    assert!(
+        top140.contains("Colab ⚡ L4 · 1.8 CU/h · 剩 2498.1 CU") && top140.contains("step 12400"),
+        "140-col top bar must preserve balance and step while truncating long runName:\n{top140}"
+    );
+}

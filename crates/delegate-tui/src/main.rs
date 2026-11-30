@@ -5,6 +5,9 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use delegate_tui::app::{copy_to_clipboard, App, AppAction, Overlay, ViewTab};
+use delegate_tui::colab::{
+    spawn_colab_worker, ColabCmd, ColabEvent, COLAB_ACTIVE_POLL_SECS, COLAB_IDLE_POLL_SECS,
+};
 use delegate_tui::data::{discover_repos, home_dir, local_hms, state_dir, DelegateClient};
 use delegate_tui::model::{AgyAccountsState, AppSnapshot, LineStatsSnapshot};
 use delegate_tui::ui;
@@ -942,10 +945,11 @@ fn main() {
         client,
         cli.repos.clone(),
         cli.root.clone(),
-        home,
+        home.clone(),
         cwd.clone(),
     );
     let (tx_quota, rx_quota, quota_handle) = spawn_quota_worker(quota_client);
+    let (tx_colab, rx_colab, colab_handle) = spawn_colab_worker(home);
 
     let initial = AppSnapshot {
         refreshed_at: local_hms(),
@@ -989,6 +993,10 @@ fn main() {
     let mut last_lines_refresh: Option<Instant> = None;
     let mut quota_in_flight = false;
     let mut lines_in_flight = false;
+    let mut last_colab_refresh = Instant::now();
+    let mut colab_in_flight = true;
+    let mut colab_unauthorized_silent = false;
+    let _ = tx_colab.send(ColabCmd::Refresh { manual: false });
     let mut was_on_overview = false;
     let mut terminal_focused = true;
     let mut print_on_exit: Option<String> = None;
@@ -1090,6 +1098,76 @@ fn main() {
                             app.dirty = true;
                         }
                     }
+                }
+            }
+        }
+
+        // Sparse background Colab polling (30s active / 300s idle; never blocks render).
+        let colab_interval = if app
+            .colab
+            .as_ref()
+            .is_some_and(|c| c.active_assignments > 0)
+        {
+            Duration::from_secs(COLAB_ACTIVE_POLL_SECS)
+        } else {
+            Duration::from_secs(COLAB_IDLE_POLL_SECS)
+        };
+        if !colab_in_flight
+            && !app.colab_stopping
+            && !colab_unauthorized_silent
+            && last_colab_refresh.elapsed() >= colab_interval
+        {
+            colab_in_flight = true;
+            app.colab_refreshing = true;
+            last_colab_refresh = Instant::now();
+            let _ = tx_colab.send(ColabCmd::Refresh { manual: false });
+        }
+
+        // Drain completed Colab worker events without blocking UI.
+        while let Ok(cev) = rx_colab.try_recv() {
+            match cev {
+                ColabEvent::Refreshed {
+                    state,
+                    manual,
+                    unauthorized_silent,
+                    error,
+                } => {
+                    colab_in_flight = false;
+                    app.colab_refreshing = false;
+                    last_colab_refresh = Instant::now();
+                    colab_unauthorized_silent = unauthorized_silent;
+                    if app.colab != state {
+                        app.colab = state;
+                        app.dirty = true;
+                    } else if manual {
+                        app.dirty = true;
+                    }
+                    if manual && !unauthorized_silent {
+                        if let Some(err) = error {
+                            if app.colab.is_some() {
+                                app.set_toast(format!("Colab 刷新失败（沿用缓存）：{err}"));
+                            }
+                        } else if app.colab.is_some() {
+                            app.set_toast("Colab 状态已刷新");
+                        }
+                    }
+                }
+                ColabEvent::Stopped {
+                    session_name,
+                    result,
+                    state,
+                } => {
+                    colab_in_flight = false;
+                    app.colab_refreshing = false;
+                    app.colab_stopping = false;
+                    last_colab_refresh = Instant::now();
+                    app.colab = state;
+                    let label = session_name.as_deref().unwrap_or("默认会话");
+                    match result {
+                        Ok(msg) => app.set_toast(format!("Colab 停机完成 ({label})：{msg}")),
+                        Err(err) => app.set_toast(format!("Colab 停机失败 ({label})：{err}")),
+                    }
+                    app.dirty = true;
                 }
             }
         }
@@ -1232,6 +1310,8 @@ fn main() {
         let busy_ui = refresh_in_flight
             || quota_in_flight
             || lines_in_flight
+            || colab_in_flight
+            || app.colab_stopping
             || !inflight_results.is_empty()
             || !inflight_diffs.is_empty()
             || app.toast.is_some();
@@ -1281,6 +1361,15 @@ fn main() {
                                         force: true,
                                         has_active_runs,
                                     });
+                                }
+                                if !colab_in_flight
+                                    && !app.colab_stopping
+                                    && app.colab.is_some()
+                                {
+                                    colab_in_flight = true;
+                                    app.colab_refreshing = true;
+                                    last_colab_refresh = Instant::now();
+                                    let _ = tx_colab.send(ColabCmd::Refresh { manual: false });
                                 }
                                 app.set_toast("刷新中…");
                                 last_refresh = Instant::now();
@@ -1358,6 +1447,39 @@ fn main() {
                                 } else {
                                     app.set_toast("额度已在刷新中…");
                                 }
+                                if !colab_in_flight
+                                    && !app.colab_stopping
+                                    && app.colab.is_some()
+                                {
+                                    colab_in_flight = true;
+                                    app.colab_refreshing = true;
+                                    last_colab_refresh = Instant::now();
+                                    let _ = tx_colab.send(ColabCmd::Refresh { manual: false });
+                                }
+                            }
+                            AppAction::RefreshColab => {
+                                if app.colab_stopping {
+                                    app.set_toast("Colab 停机正在执行中…");
+                                } else if colab_in_flight {
+                                    if app.colab.is_some() {
+                                        app.set_toast("Colab 已在刷新中…");
+                                    }
+                                } else {
+                                    colab_in_flight = true;
+                                    colab_unauthorized_silent = false;
+                                    app.colab_refreshing = true;
+                                    last_colab_refresh = Instant::now();
+                                    let _ = tx_colab.send(ColabCmd::Refresh { manual: true });
+                                    if app.colab.is_some() {
+                                        app.set_toast("正在刷新 Colab 状态…");
+                                    }
+                                }
+                            }
+                            AppAction::StopColab(session_name) => {
+                                let label = session_name.as_deref().unwrap_or("默认会话");
+                                app.set_toast(format!("正在停止 Colab ({label})…"));
+                                colab_in_flight = true;
+                                let _ = tx_colab.send(ColabCmd::Stop { session_name });
                             }
                             AppAction::Quit => break,
                             AppAction::QuitAndPrint(cmd) => {
@@ -1384,10 +1506,12 @@ fn main() {
     stop_watcher.signal();
     let _ = tx_worker.send(WorkerCmd::Shutdown);
     let _ = tx_quota.send(QuotaCmd::Shutdown);
+    let _ = tx_colab.send(ColabCmd::Shutdown);
     drop(_guard);
     // Avoid blocking exit if a slow subprocess is mid-flight; detach cleanly if needed.
     drop(worker_handle);
     drop(quota_handle);
+    drop(colab_handle);
     if let Some(cmd) = print_on_exit {
         println!("{cmd}");
     }

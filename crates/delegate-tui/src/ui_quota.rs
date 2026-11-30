@@ -8,10 +8,11 @@
 use crate::app::{App, FocusPane, Overlay};
 use crate::model::*;
 use crate::ui::{
-    bold_primary, build_horiz_bar, evaluate_window_outcome, format_eta_compact, format_iso_compact,
-    format_quota_estimate_lines, format_quota_updated, format_running_agy_proc,
-    format_sparkline_axis, format_tokens_short, inline_spark_text, muted, primary,
-    push_indented_wrapped, push_wrapped, render_quota_gauge_row, rounded_block, section_header,
+    bold_primary, build_colab_detail_lines, build_horiz_bar, colab_card_needed_height,
+    evaluate_window_outcome, format_eta_compact, format_iso_compact, format_quota_estimate_lines,
+    format_quota_updated, format_running_agy_proc, format_sparkline_axis, format_tokens_short,
+    inline_spark_text, muted, primary, push_indented_wrapped, push_wrapped,
+    render_colab_detail_card, render_quota_gauge_row, rounded_block, section_header,
     short_pool_name, window_display_name, WindowEstimateOutcome, NARROW_BREAKPOINT, STATUS_FAILED,
     STATUS_PENDING, STATUS_QUEUED, STATUS_RUNNING,
 };
@@ -50,7 +51,23 @@ pub(crate) fn render_quota_tab(frame: &mut Frame, app: &mut App, area: Rect) {
         render_quota_accounts_pane(frame, app, left_chunks[0], true);
         render_quota_7d_distribution_pane(frame, app, left_chunks[1]);
 
-        let right_h = cols[1].height as usize;
+        let right_area = if let Some(ref colab) = app.colab {
+            if cols[1].height >= 16 {
+                let h_colab = colab_card_needed_height(colab)
+                    .min((cols[1].height as usize).saturating_sub(14).max(4));
+                let split = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(h_colab as u16), Constraint::Min(12)])
+                    .split(cols[1]);
+                render_colab_detail_card(frame, app, split[0]);
+                split[1]
+            } else {
+                cols[1]
+            }
+        } else {
+            cols[1]
+        };
+        let right_h = right_area.height as usize;
         let trend_h = 12usize.min((right_h * 40 / 100).max(8));
         let right_chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -58,7 +75,7 @@ pub(crate) fn render_quota_tab(frame: &mut Frame, app: &mut App, area: Rect) {
                 Constraint::Min(10),
                 Constraint::Length(trend_h as u16),
             ])
-            .split(cols[1]);
+            .split(right_area);
 
         render_quota_account_detail_pane(frame, app, right_chunks[0]);
         render_quota_7d_efficiency_pane(frame, app, right_chunks[1]);
@@ -1242,6 +1259,16 @@ fn render_quota_narrow_detail(
     let inner_h = area.height.saturating_sub(2) as usize;
 
     let mut out: Vec<Line<'static>> = Vec::new();
+    if let Some(ref colab) = app.colab {
+        out.push(section_header("Colab 算力"));
+        out.extend(build_colab_detail_lines(
+            app,
+            colab,
+            inner_w,
+            current_utc_epoch(),
+        ));
+        out.push(Line::raw(""));
+    }
     let agy = &app.snapshot.agy_accounts;
     let is_auto_mode = agy.auto_switch.enabled;
     if matches!(app.selected_account_row(), Some(AccountRow::Auto)) {

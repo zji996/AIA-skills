@@ -12,9 +12,10 @@
 use crate::app::{App, OverviewAttentionEntry, OverviewFocus, Overlay, WorkRow};
 use crate::model::*;
 use crate::ui::{
-    bold_primary, build_horiz_bar, evaluate_window_outcome, format_eta_compact,
-    format_quota_updated, format_reset_countdown_zh, format_tokens_short, format_tree_prefix_wide,
-    inline_spark_text, muted, primary, quota_bar_color, render_quota_bar_spans, rounded_block,
+    bold_primary, build_colab_detail_lines, build_horiz_bar, colab_card_needed_height,
+    evaluate_window_outcome, format_eta_compact, format_quota_updated, format_reset_countdown_zh,
+    format_tokens_short, format_tree_prefix_wide, inline_spark_text, muted, primary,
+    quota_bar_color, render_colab_detail_card, render_quota_bar_spans, rounded_block,
     run_glyph_color, short_pool_name, short_repo_display, work_item_glyph_color,
     WindowEstimateOutcome, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
     STATUS_RUNNING,
@@ -174,7 +175,25 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
     render_running_card(frame, app, &running_entries, dag_pending_count, left_chunks[1]);
     render_work_chains_card(frame, app, &work_rows, left_chunks[2]);
 
-    // Right column dynamic height allocation: ④ 额度与消耗, ⑤ 代码量, ⑥ 最近交付
+    // Right column dynamic height allocation: (optional Colab) + ④ 额度与消耗, ⑤ 代码量, ⑥ 最近交付
+    let right_area = if let Some(ref colab) = app.colab {
+        if cols[1].height >= 12 {
+            let h_colab = colab_card_needed_height(colab)
+                .min((cols[1].height as usize).saturating_sub(9).max(4));
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(h_colab as u16), Constraint::Min(9)])
+                .split(cols[1]);
+            render_colab_detail_card(frame, app, split[0]);
+            split[1]
+        } else {
+            cols[1]
+        }
+    } else {
+        cols[1]
+    };
+
+    let right_h = right_area.height as usize;
     let acct_count = app.snapshot.agy_accounts.accounts.len();
     let need_4: usize = if acct_count == 0 {
         4
@@ -193,8 +212,8 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
     } else {
         3 // compact loading/empty card + 2 borders
     };
-    let min_deliv: usize = if h >= 14 { 5 } else { 3 };
-    let (h4, h_lines, h5) = allocate_right_heights(h, need_4, need_lines, min_deliv);
+    let min_deliv: usize = if right_h >= 14 { 5 } else { 3 };
+    let (h4, h_lines, h5) = allocate_right_heights(right_h, need_4, need_lines, min_deliv);
 
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -203,7 +222,7 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
             Constraint::Length(h_lines as u16),
             Constraint::Min(h5 as u16),
         ])
-        .split(cols[1]);
+        .split(right_area);
 
     render_quota_summary_card(frame, app, right_chunks[0]);
     render_line_stats_card(frame, app, right_chunks[1]);
@@ -1695,6 +1714,39 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     lines.push(Line::raw(""));
+
+    // Colab 算力（有状态时展示，无安装/未授权时静默隐藏）
+    if let Some(ref colab) = app.colab {
+        let hdr_style = if colab.idle_alert.is_some() {
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD)
+        } else if colab.active_assignments > 0 {
+            Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            bold_primary()
+        };
+        let hdr_txt = if colab.idle_alert.is_some() {
+            "▸ Colab 算力 · ⚠ 空转告警 (按 X 停机)"
+        } else if colab.active_assignments > 0 {
+            "▸ Colab 算力 · 运行中 (按 X 停机)"
+        } else {
+            "▸ Colab 算力 · 空闲"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(hdr_txt, inner_w),
+            hdr_style,
+        )));
+        lines.extend(build_colab_detail_lines(
+            app,
+            colab,
+            inner_w,
+            current_utc_epoch(),
+        ));
+        lines.push(Line::raw(""));
+    }
 
     // ⑤ 代码量
     lines.push(Line::from(Span::styled(

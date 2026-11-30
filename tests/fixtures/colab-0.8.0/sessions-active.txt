@@ -1,0 +1,2 @@
+[train-l4] m-s-2abc123def | Hardware: L4 | Shape: Standard | Variant: GPU
+[?] m-s-9orphan001 | Hardware: A100 | Shape: High-RAM | Variant: GPU

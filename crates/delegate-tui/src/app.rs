@@ -1,3 +1,4 @@
+use crate::colab::{format_idle_reason_detail, ColabState};
 use crate::data::extract_result_excerpt;
 use crate::model::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -204,6 +205,16 @@ pub enum Overlay {
         is_already_active: bool,
         running_count: usize,
     },
+    ConfirmColabStop {
+        session_name: Option<String>,
+        gpu: String,
+        rate_per_hr_x100: u64,
+        balance_x100: Option<i64>,
+        active_assignments: usize,
+        run_name: Option<String>,
+        step: Option<u64>,
+        idle_reason: Option<String>,
+    },
     Help,
 }
 
@@ -220,6 +231,8 @@ pub enum AppAction {
     SwitchAgyAccount(String),
     AckQuotaRateShift(Option<String>),
     RefreshQuota,
+    RefreshColab,
+    StopColab(Option<String>),
     Quit,
     QuitAndPrint(String),
 }
@@ -263,6 +276,9 @@ pub struct App {
     pub quota_last_error: Option<String>,
     pub lines_refreshing: bool,
     pub line_stats_error: Option<String>,
+    pub colab: Option<ColabState>,
+    pub colab_refreshing: bool,
+    pub colab_stopping: bool,
     pub show_lane_events: bool,
     pub hidden_lane_events: usize,
     pub work_rows: Vec<WorkRow>,
@@ -340,6 +356,9 @@ impl App {
             quota_last_error: None,
             lines_refreshing: false,
             line_stats_error: None,
+            colab: None,
+            colab_refreshing: false,
+            colab_stopping: false,
             show_lane_events: false,
             hidden_lane_events: 0,
             work_rows: Vec::new(),
@@ -1816,6 +1835,48 @@ impl App {
         }
     }
 
+    pub fn open_colab_stop_confirm(&mut self) -> AppAction {
+        let Some(ref colab) = self.colab else {
+            return AppAction::None;
+        };
+        if colab.active_assignments == 0 {
+            return AppAction::None;
+        }
+        if self.colab_stopping {
+            self.set_toast("Colab 停机正在执行中…");
+            return AppAction::Redraw;
+        }
+        if !colab.cli_available {
+            self.set_toast("未检测到 colab 命令，无法执行停机");
+            return AppAction::Redraw;
+        }
+        let target = colab.primary_stop_session();
+        let session_name = target
+            .filter(|s| s.has_concrete_name())
+            .map(|s| s.name.trim().to_string());
+        let gpu = target
+            .map(|s| s.gpu.trim())
+            .filter(|g| !g.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| colab.idle_alert.as_ref().map(|a| a.gpu.clone()))
+            .unwrap_or_else(|| colab.primary_gpu());
+        let run_name = target.and_then(|s| s.run_name.clone());
+        let step = target.and_then(|s| s.step);
+        let idle_reason = colab.idle_alert.as_ref().map(format_idle_reason_detail);
+        self.overlay = Overlay::ConfirmColabStop {
+            session_name,
+            gpu,
+            rate_per_hr_x100: colab.rate_per_hr_x100,
+            balance_x100: colab.balance_x100,
+            active_assignments: colab.active_assignments,
+            run_name,
+            step,
+            idle_reason,
+        };
+        self.dirty = true;
+        AppAction::Redraw
+    }
+
     pub fn move_merge_selection(&mut self, delta: isize) -> bool {
         if self.filtered_merges.is_empty() {
             self.selected_merge = None;
@@ -2119,6 +2180,26 @@ impl App {
                     _ => AppAction::None,
                 }
             }
+            Overlay::ConfirmColabStop { session_name, .. } => {
+                let target = session_name.clone();
+                match key.code {
+                    KeyCode::Esc
+                    | KeyCode::Char('n')
+                    | KeyCode::Char('N')
+                    | KeyCode::Char('q') => {
+                        self.overlay = Overlay::None;
+                        self.dirty = true;
+                        AppAction::Redraw
+                    }
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.overlay = Overlay::None;
+                        self.colab_stopping = true;
+                        self.dirty = true;
+                        AppAction::StopColab(target)
+                    }
+                    _ => AppAction::None,
+                }
+            }
             Overlay::WorkCard { work_id, scroll } => {
                 let wid = work_id.clone();
                 match key.code {
@@ -2252,6 +2333,9 @@ impl App {
             KeyCode::Char(']') => {
                 let next = self.tab.next();
                 return switch_tab(self, next);
+            }
+            KeyCode::Char('X') => {
+                return self.open_colab_stop_confirm();
             }
             _ => {}
         }
@@ -2466,6 +2550,7 @@ impl App {
                     None => AppAction::None,
                 },
                 KeyCode::Char('Q') => AppAction::RefreshQuota,
+                KeyCode::Char('R') => AppAction::RefreshColab,
                 KeyCode::Char('r') => AppAction::Refresh,
                 KeyCode::Char('/') => {
                     self.filter_mode = true;
@@ -3113,6 +3198,7 @@ impl App {
                     }
                 },
                 KeyCode::Char('Q') => AppAction::RefreshQuota,
+                KeyCode::Char('R') => AppAction::RefreshColab,
                 KeyCode::Char('r') => AppAction::Refresh,
                 KeyCode::Char('/') => {
                     self.filter_mode = true;
@@ -3539,6 +3625,7 @@ impl App {
                 }
             }
             KeyCode::Char('Q') => AppAction::RefreshQuota,
+            KeyCode::Char('R') => AppAction::RefreshColab,
             KeyCode::Char('r') => AppAction::Refresh,
             KeyCode::Char('?') => {
                 self.overlay = Overlay::Help;

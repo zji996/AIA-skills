@@ -1,6 +1,11 @@
 use crate::app::{
     App, FocusPane, Overlay, ViewTab, WorkFilterMode, WorkFoldKind, WorkRow,
 };
+use crate::colab::{
+    format_balance_1dp, format_balance_2dp, format_colab_capsule, format_duration_short,
+    format_elapsed_since, format_idle_reason_detail, format_rate_1dp, format_rate_2dp,
+    format_relative_iso, ColabCapsuleKind, ColabIdleAlert, ColabIdleReason, ColabState,
+};
 use crate::data::read_work_brief_markdown;
 use crate::markdown::render_markdown;
 use crate::model::*;
@@ -78,6 +83,27 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             current_active.as_deref(),
             *is_already_active,
             *running_count,
+        ),
+        Overlay::ConfirmColabStop {
+            session_name,
+            gpu,
+            rate_per_hr_x100,
+            balance_x100,
+            active_assignments,
+            run_name,
+            step,
+            idle_reason,
+        } => render_colab_stop_modal(
+            frame,
+            area,
+            session_name.as_deref(),
+            gpu,
+            *rate_per_hr_x100,
+            *balance_x100,
+            *active_assignments,
+            run_name.as_deref(),
+            *step,
+            idle_reason.as_deref(),
         ),
         Overlay::CommandModal {
             action_label,
@@ -453,10 +479,128 @@ fn append_fitting_counts(
     }
 }
 
+fn top_bar_colab_capsule(app: &App) -> Option<(ColabCapsuleKind, String, Style)> {
+    let colab = app.colab.as_ref()?;
+    if app.colab_stopping {
+        return Some((
+            ColabCapsuleKind::IdleAlert,
+            "Colab 停机中…".to_string(),
+            Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let (kind, text) = format_colab_capsule(colab);
+    let style = match kind {
+        ColabCapsuleKind::Idle => muted(),
+        ColabCapsuleKind::Running => Style::default()
+            .fg(STATUS_RUNNING)
+            .add_modifier(Modifier::BOLD),
+        ColabCapsuleKind::IdleAlert => Style::default()
+            .fg(STATUS_FAILED)
+            .add_modifier(Modifier::BOLD),
+    };
+    Some((kind, text, style))
+}
+
+/// Fit an active healthy Colab capsule into `max_w` display columns without triggering
+/// `append_fitting_counts`'s early break. Progressively truncates `runName`, drops tail fields,
+/// and falls back to compact `Colab ⚡ <gpu> · <rate> CU/h` / `Colab ⚡ <gpu>` when tight.
+fn fit_colab_running_capsule(colab: &ColabState, full: &str, max_w: usize) -> Option<String> {
+    if display_width(full) <= max_w {
+        return Some(full.to_string());
+    }
+    let stale_suffix = if colab.stale { " (旧)" } else { "" };
+    let gpu = colab.primary_gpu();
+    let rate = format_rate_1dp(colab.rate_per_hr_x100);
+    let bal = colab
+        .balance_x100
+        .map(format_balance_1dp)
+        .unwrap_or_else(|| "--".to_string());
+    let core = format!("Colab ⚡ {gpu} · {rate} CU/h · 剩 {bal} CU");
+
+    if let Some(s) = colab.primary_stop_session() {
+        let rn = s.run_name.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        match (rn, s.step) {
+            (Some(rn), Some(step)) => {
+                let step_part = format!(" step {step}{stale_suffix}");
+                let overhead =
+                    display_width(&core) + display_width(" · ") + display_width(&step_part);
+                if max_w >= overhead + 4 {
+                    let rn_short = truncate(rn, max_w - overhead);
+                    let cand = format!("{core} · {rn_short}{step_part}");
+                    if display_width(&cand) <= max_w {
+                        return Some(cand);
+                    }
+                }
+                let step_only = format!("{core} · step {step}{stale_suffix}");
+                if display_width(&step_only) <= max_w {
+                    return Some(step_only);
+                }
+            }
+            (Some(rn), None) => {
+                let overhead =
+                    display_width(&core) + display_width(" · ") + display_width(stale_suffix);
+                if max_w >= overhead + 4 {
+                    let rn_short = truncate(rn, max_w - overhead);
+                    let cand = format!("{core} · {rn_short}{stale_suffix}");
+                    if display_width(&cand) <= max_w {
+                        return Some(cand);
+                    }
+                }
+            }
+            (None, Some(step)) => {
+                let step_only = format!("{core} · step {step}{stale_suffix}");
+                if display_width(&step_only) <= max_w {
+                    return Some(step_only);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    let core_with_stale = format!("{core}{stale_suffix}");
+    if display_width(&core_with_stale) <= max_w {
+        return Some(core_with_stale);
+    }
+    let compact = format!("Colab ⚡ {gpu} · {rate} CU/h{stale_suffix}");
+    if display_width(&compact) <= max_w {
+        return Some(compact);
+    }
+    let minimal = format!("Colab ⚡ {gpu}");
+    if display_width(&minimal) <= max_w {
+        return Some(minimal);
+    }
+    None
+}
+
 fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     let pulse = app.snapshot.effective_pulse();
     let mut spans = build_top_bar_tabs(app, &pulse, area.width);
     let ultra_compact = area.width < 92;
+    let colab_capsule = top_bar_colab_capsule(app);
+
+    let filter_badge = if !app.filter.is_empty() {
+        let max_f = if area.width < NARROW_BREAKPOINT { 8 } else { 16 };
+        Some(Span::styled(
+            format!(" 滤:{} ", truncate(&app.filter, max_f)),
+            Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        ))
+    } else {
+        None
+    };
+    let tabs_used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
+    let badge_reserve = filter_badge
+        .as_ref()
+        .map(|b| display_width(&b.content) + 1)
+        .unwrap_or(0);
+    let avail_budget = (area.width as usize)
+        .saturating_sub(badge_reserve)
+        .saturating_sub(tabs_used);
+    let sep = if ultra_compact { " " } else { " · " };
+    let sep_w = display_width(sep);
 
     let mut counts: Vec<(String, Style)> = Vec::new();
     if ultra_compact {
@@ -475,9 +619,31 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                 muted()
             },
         ));
+        if let Some((kind, text, style)) = colab_capsule {
+            match kind {
+                ColabCapsuleKind::IdleAlert => {
+                    let max_cap = avail_budget.saturating_sub(2);
+                    if max_cap >= 6 {
+                        counts.insert(0, (truncate(&text, max_cap), style));
+                    }
+                }
+                ColabCapsuleKind::Running => {
+                    let prefix_w = 2 + display_width(&counts[0].0);
+                    let rem = avail_budget.saturating_sub(prefix_w + sep_w);
+                    if let Some(ref colab) = app.colab {
+                        if let Some(fitted) = fit_colab_running_capsule(colab, &text, rem) {
+                            counts.push((fitted, style));
+                        }
+                    }
+                }
+                ColabCapsuleKind::Idle => {
+                    counts.push((text, style));
+                }
+            }
+        }
     } else {
         // Ordered left-to-right by priority so rightmost items trim first under narrow widths:
-        // 等你 -> 待主控 -> 在跑 -> 排队 -> 本波 -> ★账号周% -> 今日合入
+        // (Colab空转告警) -> 等你 -> 待主控 -> 在跑 -> (Colab运行中) -> 排队 -> 本波 -> ★账号周% -> 今日合入 -> (Colab空闲)
         counts.push((
             format!("等你 {}", pulse.owner_open),
             if pulse.owner_open > 0 {
@@ -508,6 +674,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                 muted()
             },
         ));
+        let running_insert_idx = counts.len();
         counts.push((
             format!("排队 {}", pulse.queued_runs),
             if pulse.queued_runs > 0 {
@@ -532,21 +699,33 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                 muted()
             },
         ));
+        if let Some((kind, text, style)) = colab_capsule {
+            match kind {
+                ColabCapsuleKind::IdleAlert => {
+                    let max_cap = avail_budget.saturating_sub(2);
+                    if max_cap >= 6 {
+                        counts.insert(0, (truncate(&text, max_cap), style));
+                    }
+                }
+                ColabCapsuleKind::Running => {
+                    let prefix_w: usize = 2
+                        + counts[..running_insert_idx]
+                            .iter()
+                            .map(|(t, _)| display_width(t))
+                            .sum::<usize>()
+                        + sep_w * running_insert_idx.saturating_sub(1);
+                    let rem = avail_budget.saturating_sub(prefix_w + sep_w);
+                    if let Some(ref colab) = app.colab {
+                        if let Some(fitted) = fit_colab_running_capsule(colab, &text, rem) {
+                            counts.insert(running_insert_idx, (fitted, style));
+                        }
+                    }
+                }
+                ColabCapsuleKind::Idle => counts.push((text, style)),
+            }
+        }
     }
 
-    let filter_badge = if !app.filter.is_empty() {
-        let max_f = if area.width < NARROW_BREAKPOINT { 8 } else { 16 };
-        Some(Span::styled(
-            format!(" 滤:{} ", truncate(&app.filter, max_f)),
-            Style::default()
-                .fg(STATUS_PENDING)
-                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-        ))
-    } else {
-        None
-    };
-
-    let sep = if ultra_compact { " " } else { " · " };
     append_fitting_counts(&mut spans, area.width as usize, counts, sep, filter_badge);
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -1707,6 +1886,18 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                 }
             }
         };
+        let mut keys = keys;
+        if app
+            .colab
+            .as_ref()
+            .is_some_and(|c| c.active_assignments > 0)
+        {
+            if area.width >= NARROW_BREAKPOINT {
+                keys.push_str("  X 停Colab");
+            } else {
+                keys.push_str(" X停Colab");
+            }
+        }
         Line::from(Span::styled(truncate(&keys, w), muted()))
     };
     frame.render_widget(Paragraph::new(line2), rows[1]);
@@ -1858,7 +2049,7 @@ fn render_command_modal(
 
 fn render_help_modal(frame: &mut Frame, area: Rect) {
     let w = area.width.saturating_sub(6).clamp(44, 78);
-    let h = 19u16.min(area.height.saturating_sub(2));
+    let h = 20u16.min(area.height.saturating_sub(2));
     let modal = centered_rect(area, w, h);
     frame.render_widget(Clear, modal);
 
@@ -1883,6 +2074,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         ("a / c / s / p", "运行子行：apply / clean / stop / reply（候选行 p 挑草稿）"),
         ("u / i / a / e", "额度页：手动切号 / 显隐全称 / 确认费率变化 / 展收已确认"),
         ("f / l", "事件页：开关跟随最新 / 显隐槽位事件"),
+        ("R / X", "刷新 Colab（非工作页）/ 停止活跃 Colab（带二次确认）"),
         ("? / q / Ctrl-C", "帮助 / 关闭浮层或退出"),
     ];
     let iw = inner.width as usize;
@@ -5207,6 +5399,337 @@ fn render_account_switch_modal(
         }
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_colab_stop_modal(
+    frame: &mut Frame,
+    area: Rect,
+    session_name: Option<&str>,
+    gpu: &str,
+    rate_per_hr_x100: u64,
+    balance_x100: Option<i64>,
+    active_assignments: usize,
+    run_name: Option<&str>,
+    step: Option<u64>,
+    idle_reason: Option<&str>,
+) {
+    let w = area.width.saturating_sub(6).clamp(44, 78);
+    let extra_rows = usize::from(run_name.is_some() || step.is_some())
+        + usize::from(idle_reason.is_some());
+    let h = ((10 + extra_rows) as u16).min(area.height.saturating_sub(2));
+    let modal = centered_rect(area, w, h);
+    frame.render_widget(Clear, modal);
+
+    let title_style = Style::default()
+        .fg(if idle_reason.is_some() {
+            STATUS_FAILED
+        } else {
+            STATUS_PENDING
+        })
+        .add_modifier(Modifier::BOLD);
+    let block = rounded_block(
+        Line::from(Span::styled(" 确认停止 Colab 运行时 ", title_style)),
+        true,
+    )
+    .title_bottom(Line::from(Span::styled(
+        " Enter/y 确认停机 · Esc/n 取消 ",
+        muted(),
+    )));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let iw = inner.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let cmd_text = match session_name {
+        Some(name) if !name.trim().is_empty() && name != "?" => format!("colab stop -s {name}"),
+        _ => "colab stop".to_string(),
+    };
+    lines.push(Line::from(vec![
+        Span::styled("执行命令: ", muted()),
+        Span::styled(truncate(&cmd_text, iw.saturating_sub(10)), bold_primary()),
+    ]));
+
+    let bal_str = balance_x100
+        .map(format_balance_2dp)
+        .unwrap_or_else(|| "--".to_string());
+    let rate_str = format_rate_1dp(rate_per_hr_x100);
+    let multi_note = if active_assignments > 1 {
+        format!("（共 {active_assignments} 个活跃分配）")
+    } else {
+        String::new()
+    };
+    lines.push(Line::from(vec![
+        Span::styled("算力状态: ", muted()),
+        Span::styled(
+            truncate(
+                &format!("{gpu} · {rate_str} CU/h · 余额 {bal_str} CU{multi_note}"),
+                iw.saturating_sub(10),
+            ),
+            primary(),
+        ),
+    ]));
+
+    if run_name.is_some() || step.is_some() {
+        let task_desc = match (run_name, step) {
+            (Some(rn), Some(st)) => format!("{rn} step {st}"),
+            (Some(rn), None) => rn.to_string(),
+            (None, Some(st)) => format!("step {st}"),
+            (None, None) => String::new(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled("关联任务: ", muted()),
+            Span::styled(truncate(&task_desc, iw.saturating_sub(10)), primary()),
+        ]));
+    }
+
+    if let Some(reason) = idle_reason {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "空转告警: ",
+                Style::default()
+                    .fg(STATUS_FAILED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate(reason, iw.saturating_sub(10)),
+                Style::default().fg(STATUS_FAILED),
+            ),
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+    for l in wrap_text(
+        "确认后将在后台执行停机并释放远端 Colab 运行时；未保存训练进度将丢失，停机后会自动刷新状态。",
+        iw,
+    ) {
+        lines.push(Line::from(Span::styled(l, primary())));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(crate) fn colab_card_needed_height(colab: &ColabState) -> usize {
+    let mut rows = 1usize; // summary line
+    if colab.idle_alert.is_some() {
+        rows += 1;
+    }
+    if colab.active_assignments == 0 {
+        rows += 1; // idle hint
+    } else if colab.sessions.is_empty() {
+        rows += 1; // orphan notice
+    } else {
+        rows += colab.sessions.len().min(3) * 2;
+    }
+    if colab.last_error.is_some() {
+        rows += 1;
+    }
+    (rows + 2).clamp(4, 11)
+}
+
+pub(crate) fn build_colab_detail_lines(
+    app: &App,
+    colab: &ColabState,
+    inner_w: usize,
+    now_epoch: i64,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let bal_str = colab
+        .balance_x100
+        .map(format_balance_2dp)
+        .unwrap_or_else(|| "--".to_string());
+    let rate_str = format_rate_2dp(colab.rate_per_hr_x100);
+    let upd_str = if app.colab_stopping {
+        "停机中…".to_string()
+    } else if app.colab_refreshing {
+        "刷新中…".to_string()
+    } else if colab.stale {
+        "缓存旧".to_string()
+    } else if let Some(ep) = colab.updated_at_epoch {
+        format!("{}前", format_duration_short((now_epoch - ep).max(0)))
+    } else {
+        "-".to_string()
+    };
+
+    let summary_txt = format!(
+        "余额 {bal_str} CU · 速率 {rate_str} CU/h · 活跃 {} · {upd_str}",
+        colab.active_assignments
+    );
+    let summary_style = if colab.idle_alert.is_some() {
+        Style::default()
+            .fg(STATUS_FAILED)
+            .add_modifier(Modifier::BOLD)
+    } else if colab.active_assignments > 0 {
+        Style::default()
+            .fg(STATUS_RUNNING)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        primary()
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&summary_txt, inner_w),
+        summary_style,
+    )));
+
+    if let Some(ref alert) = colab.idle_alert {
+        let reason = format_idle_reason_detail(alert);
+        let warn_txt = format!("⚠ 空转告警: {reason} · 按 X 停机");
+        lines.push(Line::from(Span::styled(
+            truncate(&warn_txt, inner_w),
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    if colab.active_assignments == 0 {
+        lines.push(Line::from(Span::styled(
+            truncate("  当前无活跃 GPU 会话 · r/Q/R 立即刷新", inner_w),
+            muted(),
+        )));
+    } else if colab.sessions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate(
+                &format!(
+                    "  活跃分配 {} 个，无本地会话元数据（疑似手工开卡 · 按 X 停机）",
+                    colab.active_assignments
+                ),
+                inner_w,
+            ),
+            Style::default().fg(STATUS_PENDING),
+        )));
+    } else {
+        let dead_pid = match colab.idle_alert.as_ref() {
+            Some(ColabIdleAlert {
+                reason: ColabIdleReason::DeadPid { pid, .. },
+                ..
+            }) => Some(*pid),
+            _ => None,
+        };
+        for s in colab.sessions.iter().take(3) {
+            let name = if s.name.trim().is_empty() {
+                "?"
+            } else {
+                s.name.trim()
+            };
+            let gpu = if s.gpu.trim().is_empty() {
+                "GPU"
+            } else {
+                s.gpu.trim()
+            };
+            let mut parts: Vec<String> = vec![format!("[{name}] {gpu}")];
+            match (
+                s.run_name.as_deref().filter(|r| !r.trim().is_empty()),
+                s.step,
+            ) {
+                (Some(rn), Some(st)) => parts.push(format!("{rn} step {st}")),
+                (Some(rn), None) => parts.push(rn.to_string()),
+                (None, Some(st)) => parts.push(format!("step {st}")),
+                (None, None) => {}
+            }
+            if s.started_at.is_some() {
+                parts.push(format!(
+                    "已跑 {}",
+                    format_elapsed_since(s.started_at.as_deref(), now_epoch)
+                ));
+            }
+            if let Some(pid) = s.local_pid {
+                if dead_pid == Some(pid) {
+                    parts.push(format!("PID {pid}(已退)"));
+                } else {
+                    parts.push(format!("PID {pid}"));
+                }
+            }
+            if !s.status.trim().is_empty() {
+                parts.push(s.status.trim().to_string());
+            }
+            let row_style = if dead_pid.is_some() && dead_pid == s.local_pid {
+                Style::default().fg(STATUS_FAILED)
+            } else {
+                primary()
+            };
+            lines.push(Line::from(Span::styled(
+                truncate(&format!("  {}", parts.join(" · ")), inner_w),
+                row_style,
+            )));
+
+            let log_rel = format_relative_iso(s.last_log_at.as_deref(), now_epoch);
+            let ckpt_rel = format_relative_iso(s.last_ckpt_at.as_deref(), now_epoch);
+            let mut sub = format!("    日志 {log_rel} · ckpt {ckpt_rel}");
+            if let Some(ref lp) = s.log_path {
+                if inner_w > 46 {
+                    sub.push_str(&format!(" · {lp}"));
+                }
+            }
+            lines.push(Line::from(Span::styled(truncate(&sub, inner_w), muted())));
+        }
+        if colab.sessions.len() > 3 {
+            lines.push(Line::from(Span::styled(
+                format!("  … 另有 {} 个会话", colab.sessions.len() - 3),
+                muted(),
+            )));
+        }
+    }
+
+    if let Some(ref err) = colab.last_error {
+        lines.push(Line::from(Span::styled(
+            truncate(&format!("  ⚠ 上次采样失败: {err}（沿用缓存）"), inner_w),
+            Style::default().fg(STATUS_PENDING),
+        )));
+    }
+    lines
+}
+
+pub(crate) fn render_colab_detail_card(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(ref colab) = app.colab else {
+        return;
+    };
+    let (title_txt, title_style, focus_border) = if app.colab_stopping {
+        (
+            " Colab 算力 · 停机中… ",
+            Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+            true,
+        )
+    } else if colab.idle_alert.is_some() {
+        (
+            " Colab 算力 · ⚠ 空转告警 (按 X 停机) ",
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+            true,
+        )
+    } else if colab.active_assignments > 0 {
+        (
+            " Colab 算力 · 运行中 (按 X 停机) ",
+            Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD),
+            false,
+        )
+    } else if app.colab_refreshing {
+        (" Colab 算力 · 刷新中… ", muted(), false)
+    } else {
+        (" Colab 算力 · 空闲 ", muted(), false)
+    };
+
+    let block = rounded_block(
+        Line::from(Span::styled(
+            truncate(title_txt, area.width.saturating_sub(2) as usize),
+            title_style,
+        )),
+        focus_border,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let now_epoch = current_utc_epoch();
+    let lines = build_colab_detail_lines(app, colab, inner.width as usize, now_epoch);
+    let visible: Vec<Line> = lines.into_iter().take(inner.height as usize).collect();
+    frame.render_widget(Paragraph::new(visible), inner);
 }
 
 #[cfg(test)]
