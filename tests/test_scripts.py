@@ -838,7 +838,12 @@ class ScriptTests(unittest.TestCase):
         run.mkdir(parents=True)
         (run / "meta.json").write_text("{}")
         (run / "exit_code").write_text("0")
-        result = self.run_script(SNAPSHOT, "--repo", repo)
+        fallback_env = {
+            **os.environ,
+            "DELEGATE_BIN": "",
+            "DELEGATE_COLAB_STATUS_FILE": str(self.work / "no-colab-status.json"),
+        }
+        result = self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("first commit", result.stdout)
         self.assertIn("`AGENTS.md`", result.stdout)
@@ -849,23 +854,24 @@ class ScriptTests(unittest.TestCase):
         (new_run / "meta.json").write_text("{}")
         (new_run / "exit_code").write_text("0")
         self.assertIn("20260102-000000-build 已结束，结果未读取",
-                      self.run_script(SNAPSHOT, "--repo", repo).stdout)
+                      self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout)
         (new_run / ".delivered").touch()
         (run / ".delivered").touch()
-        self.assertNotIn("review", self.run_script(SNAPSHOT, "--repo", repo).stdout)
+        self.assertNotIn("review", self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout)
         tree = repo.parent / "wt"
         tree.mkdir()
         # Any JSON formatting: the Python delegate writes ", "/": ", the Rust one compact separators.
         for separators in ((", ", ": "), (",", ":")):
             meta = {"mode": "write", "worktree": {"source": str(repo), "path": str(tree)}}
             (run / "meta.json").write_text(json.dumps(meta, separators=separators))
-            self.assertIn(f"20260101-000000-review 的 worktree 改动未合并：{tree}",
-                          self.run_script(SNAPSHOT, "--repo", repo).stdout)
+            out = self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout
+            self.assertIn(f"20260101-000000-review 的 worktree 改动未合并：{tree}", out)
+            self.assertIn("delegate land 或 clean", out)
             (run / "meta.json").write_text(json.dumps({**meta, "mode": "read-only"}, separators=separators))
-            self.assertNotIn("未合并", self.run_script(SNAPSHOT, "--repo", repo).stdout)  # a snapshot to read
+            self.assertNotIn("未合并", self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout)  # a snapshot to read
             (run / "meta.json").write_text(json.dumps(meta, separators=separators))
         (run / ".applied").touch()
-        self.assertNotIn("review", self.run_script(SNAPSHOT, "--repo", repo).stdout)
+        self.assertNotIn("review", self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout)
 
     def test_handoff_snapshot_decodes_escaped_worktree_path(self):
         repo = self.git_repo()
@@ -876,9 +882,70 @@ class ScriptTests(unittest.TestCase):
         (run / "meta.json").write_text(json.dumps({"mode": "write", "worktree": {"path": str(tree)}}))
         (run / "exit_code").write_text("0")
         (run / ".delivered").touch()
-        result = self.run_script(SNAPSHOT, "--repo", repo)
+        fallback_env = {
+            **os.environ,
+            "DELEGATE_BIN": "",
+            "DELEGATE_COLAB_STATUS_FILE": str(self.work / "no-colab-status.json"),
+        }
+        result = self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"escaped 的 worktree 改动未合并：{tree}", result.stdout)
+
+    def test_handoff_snapshot_uses_board_resume_and_flags_active_colab(self):
+        repo = self.git_repo()
+        mock_delegate = self.work / "mock-delegate"
+        mock_delegate.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [ \"${1:-}\" = \"board\" ] && [ \"${2:-}\" = \"--resume\" ]; then\n"
+            "  echo 'Board 恢复摘要 · 推进中卡片 1 · 待合入交付 0'\n"
+            "  echo '- [W01] 示例卡片 · 推进中'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
+        mock_delegate.chmod(0o755)
+        colab_file = self.work / "colab-status.json"
+        colab_file.write_text(json.dumps({
+            "balance": 88.5,
+            "usageRate": 1.96,
+            "activeAssignments": 1,
+            "sessions": [{"name": "train-a100", "gpu": "A100", "runName": "exp-1"}],
+        }))
+        env = {
+            **os.environ,
+            "DELEGATE_BIN": str(mock_delegate),
+            "DELEGATE_COLAB_STATUS_FILE": str(colab_file),
+        }
+        result = self.run_script(SNAPSHOT, "--repo", repo, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("委派推进链（delegate board --resume）", result.stdout)
+        self.assertIn("Board 恢复摘要 · 推进中卡片 1", result.stdout)
+        self.assertIn("Colab 活跃 GPU", result.stdout)
+        self.assertIn("活跃实例 1 个", result.stdout)
+        self.assertIn("delegate colab stop", result.stdout)
+
+        # Idle Colab should not emit the active GPU warning.
+        colab_file.write_text(json.dumps({"balance": 88.5, "usageRate": 0.0, "activeAssignments": 0, "sessions": []}))
+        idle_result = self.run_script(SNAPSHOT, "--repo", repo, env=env)
+        self.assertEqual(idle_result.returncode, 0, idle_result.stderr)
+        self.assertNotIn("Colab 活跃 GPU", idle_result.stdout)
+
+        # Non-numeric or malformed colab-status.json must degrade silently without aborting the ledger.
+        for bad_payload in (
+            json.dumps({
+                "balance": "not-a-number",
+                "usageRate": "unknown",
+                "activeAssignments": "unknown",
+                "accounts": [{"activeAssignments": "bad", "balance": "bad"}],
+            }),
+            "{broken-json",
+        ):
+            colab_file.write_text(bad_payload)
+            bad_res = self.run_script(SNAPSHOT, "--repo", repo, env=env)
+            self.assertEqual(bad_res.returncode, 0, bad_res.stderr)
+            self.assertIn("验证状态：", bad_res.stdout)
+            self.assertIn("下一步行动：", bad_res.stdout)
+            self.assertNotIn("Colab 活跃 GPU", bad_res.stdout)
 
     def test_audit_context_reports_drift(self):
         repo = self.git_repo()

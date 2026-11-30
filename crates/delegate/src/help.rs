@@ -210,7 +210,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "colab",
-        "Monitor Colab GPU balance/rate/sessions with idle detection (`colab status [--json]`) and stop idle runtimes (`colab stop [session]`).",
+        "Monitor Colab GPU balance/rate/sessions with idle detection (`colab status`), stop runtimes (`colab stop`), and switch saved Colab accounts manually (`colab login|list|use`).",
     ),
     ("fit", "Show or update the four-class model suitability & cost card (fit set; fit bench review; fit --json)."),
     (
@@ -622,9 +622,13 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--dry-run", "With `prune`: preview deletions and projected watermarks without deleting files or writing disk-health.json."),
             ("--json", "Print structured JSON output."),
         ]),
-        "colab" => ("<status|stop> [session_name] [--json]", "Inspect Google Colab compute-unit balance, consumption rate, active sessions, and unified idle alerts (`colab status`, refreshing via `colab usage`/`colab sessions` with a 5s timeout into ~/.cache/delegate/colab-status.json; supports `DELEGATE_COLAB_STATUS_FILE`, `DELEGATE_COLAB_BIN`, and optional multi-account `accounts` aggregation), or terminate an active session (`colab stop [session_name]`) and immediately refresh the status cache.", &[
-            ("status [--json]", "Show Colab balance, rate, active sessions, multi-account totals, and idle alerts; refreshes when `colab` is installed and gracefully degrades if unconfigured."),
+        "colab" => ("<status|stop|login|list|use> [args] [--json]", "Inspect Google Colab compute-unit balance, rate, sessions, and idle alerts (`colab status`), terminate an active runtime (`colab stop`), or manage manual multi-account snapshots (`colab login|list|use`) under ~/.local/state/delegate/colab-accounts/ with 0700/0600 permissions (supports `DELEGATE_COLAB_STATUS_FILE`, `DELEGATE_COLAB_BIN`, `DELEGATE_COLAB_KEYRING_FILE`).", &[
+            ("status [--json]", "Show Colab balance, rate, active sessions, multi-account totals, and idle alerts; refreshes via `colab usage`/`sessions` (5s timeout) and gracefully degrades if unconfigured."),
             ("stop [session_name] [--json]", "Run `colab stop` (or `colab stop -s <session_name>`), refresh `colab usage`/`sessions`, update ~/.cache/delegate/colab-status.json, and print remaining compute units."),
+            ("login <alias> [--json]", "Run interactive `colab usage` (inherited stdio, no 5s timeout) to complete OAuth, atomically snapshot keyring_pass.cfg (0600) to ~/.local/state/delegate/colab-accounts/<alias>/, record balance, and sync colab-status.json."),
+            ("list [--json]", "List saved Colab accounts, active marker, cached balances, and multi-account total balance; atomically syncs `accounts` to colab-status.json (exits 0 with a hint when unconfigured)."),
+            ("use <alias> [--force] [--json]", "Manually switch active Colab account: requires `Active assignments == 0` unless `--force` is given, atomically replaces keyring_pass.cfg (0600), updates active account, and immediately refreshes `colab usage`."),
+            ("--force", "With `use`: override the pre-switch active-assignment safety check."),
             ("--json", "Print structured JSON output."),
         ]),
         "protocol" => ("", "Print one JSON line for harness adapters: protocol version, delegate version, the caller session and its source variable, and each agent's tier, resolved binary, version and PATH entries it shadows.", &[]),

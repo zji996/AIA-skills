@@ -3,20 +3,24 @@ use crate::output;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const STATUS_FILE_NAME: &str = "colab-status.json";
+pub const ACCOUNTS_DIR_NAME: &str = "colab-accounts";
+pub const KEYRING_FILE_NAME: &str = "keyring_pass.cfg";
+pub const ACCOUNTS_META_FILE: &str = "accounts.json";
 pub const STATUS_CMD_TIMEOUT_SECS: u64 = 5;
 pub const STOP_CMD_TIMEOUT_SECS: u64 = 15;
 pub const IDLE_LOG_STALE_SECS: i64 = 5 * 60;
 pub const IDLE_ORPHAN_SECS: i64 = 2 * 60;
 
-pub const COLAB_SUBCOMMANDS: &[&str] = &["status", "stop"];
+pub const COLAB_SUBCOMMANDS: &[&str] = &["status", "stop", "login", "list", "use"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedUsage {
@@ -1050,7 +1054,7 @@ fn run_colab_cmd(bin: &Path, args: &[&str], timeout: Duration) -> Result<CmdResu
     })
 }
 
-fn fetch_live_colab(bin: &Path, timeout: Duration) -> Result<(ParsedUsage, Vec<ParsedSession>), String> {
+fn fetch_live_usage(bin: &Path, timeout: Duration) -> Result<ParsedUsage, String> {
     let usage_res = run_colab_cmd(bin, &["usage"], timeout)?;
     if usage_res.timed_out {
         return Err(format!("colab usage 超时（>{}s）", timeout.as_secs()));
@@ -1064,8 +1068,10 @@ fn fetch_live_colab(bin: &Path, timeout: Duration) -> Result<(ParsedUsage, Vec<P
             usage_res.exit_code
         ));
     }
-    let usage = parse_usage_output(&usage_res.stdout)?;
+    parse_usage_output(&usage_res.stdout)
+}
 
+fn fetch_live_sessions(bin: &Path, timeout: Duration) -> Result<Vec<ParsedSession>, String> {
     let sess_res = run_colab_cmd(bin, &["sessions"], timeout)?;
     if sess_res.timed_out {
         return Err(format!("colab sessions 超时（>{}s）", timeout.as_secs()));
@@ -1079,7 +1085,12 @@ fn fetch_live_colab(bin: &Path, timeout: Duration) -> Result<(ParsedUsage, Vec<P
             sess_res.exit_code
         ));
     }
-    let sessions = parse_sessions_output(&sess_res.stdout);
+    Ok(parse_sessions_output(&sess_res.stdout))
+}
+
+fn fetch_live_colab(bin: &Path, timeout: Duration) -> Result<(ParsedUsage, Vec<ParsedSession>), String> {
+    let usage = fetch_live_usage(bin, timeout)?;
+    let sessions = fetch_live_sessions(bin, timeout)?;
     Ok((usage, sessions))
 }
 
@@ -1550,7 +1561,821 @@ pub fn render_stop_human(outcome: &StopOutcome) -> String {
     lines.join("\n")
 }
 
-/// CLI entrypoint for `delegate colab <status|stop> ...`.
+/// Validate a Colab account alias used as a directory name under `colab-accounts/`.
+pub fn validate_alias(alias: &str) -> Res<()> {
+    if alias.is_empty() || alias.len() > 64 {
+        return Err("Colab 账号别名长度须为 1..=64 个字符".into());
+    }
+    if alias.starts_with('.') || alias.contains("..") || alias.contains('/') || alias.contains('\\') {
+        return Err(format!(
+            "无效的 Colab 账号别名 {alias:?}：不能以 '.' 开头，也不能包含 '..' 或路径分隔符"
+        ));
+    }
+    if !alias
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+    {
+        return Err(format!(
+            "无效的 Colab 账号别名 {alias:?}：仅支持 ASCII 字母、数字、'-'、'_'、'.'、'@'"
+        ));
+    }
+    Ok(())
+}
+
+pub fn colab_accounts_root() -> PathBuf {
+    state_dir().join(ACCOUNTS_DIR_NAME)
+}
+
+pub fn resolve_keyring_path() -> PathBuf {
+    if let Some(override_path) = env::var_os("DELEGATE_COLAB_KEYRING_FILE").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(override_path);
+    }
+    home().join(".local/share/python_keyring").join(KEYRING_FILE_NAME)
+}
+
+fn account_slot_dir(accounts_dir: &Path, alias: &str) -> PathBuf {
+    accounts_dir.join(alias)
+}
+
+fn account_keyring_path(accounts_dir: &Path, alias: &str) -> PathBuf {
+    account_slot_dir(accounts_dir, alias).join(KEYRING_FILE_NAME)
+}
+
+fn accounts_meta_path(accounts_dir: &Path) -> PathBuf {
+    accounts_dir.join(ACCOUNTS_META_FILE)
+}
+
+fn ensure_dir_0700(path: &Path) -> Res<()> {
+    if !path.exists() {
+        fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod 700 {}: {e}", path.display()))
+}
+
+fn ensure_secret_parent_0700(path: &Path, force_chmod: bool) -> Res<()> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let existed = parent.exists();
+    if !existed {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    if force_chmod || !existed || parent.file_name().and_then(|n| n.to_str()) == Some("python_keyring") {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 700 {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Atomic secret file write with `0600` permissions from creation (no world-readable window).
+fn write_secret_0600(path: &Path, data: &[u8], force_parent_0700: bool) -> Res<()> {
+    ensure_secret_parent_0700(path, force_parent_0700)?;
+    let tmp = atomic_tmp_path(path);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_data()?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {err}", path.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+/// Fast, lock-free account alias listing for shell completion (reads directory entries only;
+/// never hits the network, never invokes `colab`, and returns empty on any error).
+pub fn list_account_aliases_for_completion(accounts_dir: &Path) -> Vec<String> {
+    discover_stored_aliases(accounts_dir)
+}
+
+fn discover_stored_aliases(accounts_dir: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(accounts_dir) else {
+        return Vec::new();
+    };
+    let mut aliases = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if validate_alias(name).is_err() {
+            continue;
+        }
+        if entry.path().join(KEYRING_FILE_NAME).is_file() {
+            aliases.push(name.to_string());
+        }
+    }
+    aliases.sort();
+    aliases
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoredAccountRecord {
+    pub balance: f64,
+    pub usage_rate: f64,
+    pub active_assignments: u64,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AccountsStore {
+    active: Option<String>,
+    records: HashMap<String, StoredAccountRecord>,
+}
+
+fn read_accounts_store(accounts_dir: &Path) -> AccountsStore {
+    let path = accounts_meta_path(accounts_dir);
+    let Some(doc) = read_existing_doc(&path) else {
+        return AccountsStore::default();
+    };
+    let active = value_str(&doc, &["active"]);
+    let mut records = HashMap::new();
+    if let Some(obj) = doc.get("accounts").and_then(Value::as_object) {
+        for (alias, item) in obj {
+            if !item.is_object() {
+                continue;
+            }
+            records.insert(
+                alias.clone(),
+                StoredAccountRecord {
+                    balance: value_f64(item, &["balance", "paidComputeUnitsBalance"]).unwrap_or(0.0),
+                    usage_rate: value_f64(item, &["usageRate", "rate", "consumptionRateHourly"])
+                        .unwrap_or(0.0),
+                    active_assignments: value_u64(item, &["activeAssignments", "assignmentsCount"])
+                        .unwrap_or(0),
+                    updated_at: value_str(item, &["updatedAt", "updated_at"]),
+                },
+            );
+        }
+    }
+    AccountsStore { active, records }
+}
+
+fn write_accounts_store(accounts_dir: &Path, store: &AccountsStore) -> Res<()> {
+    ensure_dir_0700(accounts_dir)?;
+    let mut acc_map = Map::new();
+    let mut keys: Vec<&String> = store.records.keys().collect();
+    keys.sort();
+    for alias in keys {
+        let rec = &store.records[alias];
+        let mut entry = json!({
+            "balance": rec.balance,
+            "usageRate": rec.usage_rate,
+            "activeAssignments": rec.active_assignments,
+        });
+        if let Some(ref ts) = rec.updated_at {
+            entry["updatedAt"] = json!(ts);
+        }
+        acc_map.insert(alias.clone(), entry);
+    }
+    let mut doc = json!({
+        "schemaVersion": 1,
+        "accounts": Value::Object(acc_map),
+    });
+    if let Some(ref act) = store.active {
+        doc["active"] = json!(act);
+    }
+    let body = serde_json::to_vec_pretty(&doc).map_err(|e| format!("serialize accounts.json: {e}"))?;
+    write_secret_0600(&accounts_meta_path(accounts_dir), &body, true)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColabAccountListItem {
+    pub id: String,
+    pub active: bool,
+    pub balance: f64,
+    pub usage_rate: f64,
+    pub active_assignments: u64,
+    pub updated_at: Option<String>,
+}
+
+impl ColabAccountListItem {
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "id": self.id,
+            "active": self.active,
+            "isLocal": self.active,
+            "balance": self.balance,
+            "usageRate": self.usage_rate,
+            "activeAssignments": self.active_assignments,
+        });
+        if let Some(ref ts) = self.updated_at {
+            obj["updatedAt"] = json!(ts);
+        }
+        obj
+    }
+}
+
+/// Merge stored account records with any fresher cached entries from existing `colab-status.json`.
+fn build_account_list_items(
+    aliases: &[String],
+    store: &AccountsStore,
+    existing_status: Option<&Value>,
+) -> (Option<String>, Vec<ColabAccountListItem>) {
+    let mut status_by_id: HashMap<String, &Value> = HashMap::new();
+    if let Some(arr) = existing_status
+        .and_then(|d| d.get("accounts"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(id) = value_str(item, &["id", "name", "email", "account"]) {
+                status_by_id.insert(id, item);
+            }
+        }
+    }
+
+    let active = store
+        .active
+        .as_deref()
+        .filter(|a| aliases.iter().any(|x| x == a))
+        .map(str::to_string)
+        .or_else(|| {
+            existing_status
+                .and_then(|d| value_str(d, &["account", "accountId"]))
+                .filter(|a| aliases.iter().any(|x| x == a))
+        });
+
+    let mut items = Vec::with_capacity(aliases.len());
+    for alias in aliases {
+        let stored = store.records.get(alias);
+        let status_item = status_by_id.get(alias).copied();
+
+        let stored_ts = stored
+            .and_then(|r| r.updated_at.as_deref())
+            .and_then(parse_timestamp_str);
+        let status_ts = status_item
+            .and_then(|v| v.get("updatedAt").or_else(|| v.get("updated_at")))
+            .and_then(parse_timestamp_value);
+
+        let use_status = match (stored, status_item) {
+            (None, Some(_)) => true,
+            (Some(_), Some(_)) => match (stored_ts, status_ts) {
+                (Some(a), Some(b)) => b > a,
+                (None, Some(_)) => true,
+                _ => false,
+            },
+            _ => false,
+        };
+
+        let (balance, usage_rate, active_assignments, updated_at) = if use_status {
+            let v = status_item.unwrap();
+            (
+                value_f64(v, &["balance", "paidComputeUnitsBalance"]).unwrap_or(0.0),
+                value_f64(v, &["usageRate", "rate", "consumptionRateHourly"]).unwrap_or(0.0),
+                value_u64(v, &["activeAssignments", "assignmentsCount"]).unwrap_or(0),
+                value_str(v, &["updatedAt", "updated_at"]),
+            )
+        } else if let Some(rec) = stored {
+            (
+                rec.balance,
+                rec.usage_rate,
+                rec.active_assignments,
+                rec.updated_at.clone(),
+            )
+        } else {
+            (0.0, 0.0, 0, None)
+        };
+
+        items.push(ColabAccountListItem {
+            id: alias.clone(),
+            active: active.as_deref() == Some(alias.as_str()),
+            balance,
+            usage_rate,
+            active_assignments,
+            updated_at,
+        });
+    }
+
+    (active, items)
+}
+
+/// Atomically sync `accounts: [...]`, active account marker, and multi-account totals into a
+/// `colab-status.json` document while preserving existing wrapper metadata and sessions.
+fn sync_accounts_into_doc(
+    existing: Option<Value>,
+    active: Option<&str>,
+    items: &[ColabAccountListItem],
+    now: i64,
+) -> Value {
+    let mut doc = match existing {
+        Some(Value::Object(map)) => Value::Object(map),
+        _ => json!({}),
+    };
+
+    let mut prev_by_id: HashMap<String, Value> = HashMap::new();
+    if let Some(arr) = doc.get("accounts").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = value_str(item, &["id", "name", "email", "account"]) {
+                prev_by_id.insert(id, item.clone());
+            }
+        }
+    }
+
+    let mut accounts_arr: Vec<Value> = Vec::with_capacity(items.len());
+    for item in items {
+        let mut entry = prev_by_id
+            .get(&item.id)
+            .cloned()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        entry["id"] = json!(item.id);
+        entry["balance"] = json!(item.balance);
+        entry["usageRate"] = json!(item.usage_rate);
+        entry["activeAssignments"] = json!(item.active_assignments);
+        entry["active"] = json!(item.active);
+        entry["isLocal"] = json!(item.active);
+        if !item.active {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.remove("default");
+            }
+        }
+        if let Some(ref ts) = item.updated_at {
+            entry["updatedAt"] = json!(ts);
+        }
+        if item.active_assignments == 0 {
+            entry["sessions"] = json!([]);
+        }
+        accounts_arr.push(entry);
+    }
+
+    let total_balance: f64 = items.iter().map(|i| i.balance).sum();
+    let total_rate: f64 = items.iter().map(|i| i.usage_rate).sum();
+    let total_active: u64 = items.iter().map(|i| i.active_assignments).sum();
+
+    doc["schemaVersion"] = json!(1);
+    if doc.get("updatedAt").is_none() {
+        doc["updatedAt"] = json!(format_utc_iso(now));
+    }
+    match active {
+        Some(act) => doc["account"] = json!(act),
+        None => {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.remove("account");
+            }
+        }
+    }
+    doc["accounts"] = Value::Array(accounts_arr);
+    doc["balance"] = json!(total_balance);
+    doc["usageRate"] = json!(total_rate);
+    doc["activeAssignments"] = json!(total_active);
+    if doc.get("sessions").is_none() {
+        doc["sessions"] = json!([]);
+    }
+    doc
+}
+
+#[derive(Debug)]
+pub struct LoginOutcome {
+    pub alias: String,
+    pub usage: ParsedUsage,
+    pub accounts: Vec<ColabAccountListItem>,
+    pub total_balance: f64,
+    pub snapshot_path: PathBuf,
+    pub status_file: PathBuf,
+}
+
+/// Interactive `delegate colab login <alias>`: runs `colab usage` with inherited stdio and NO
+/// timeout so interactive OAuth is never cut off, then atomically snapshots `keyring_pass.cfg`
+/// with mode `0600`, fetches usage/sessions, updates `accounts.json` and `colab-status.json`.
+pub fn run_login(
+    alias: &str,
+    accounts_dir: &Path,
+    keyring_file: &Path,
+    status_file: &Path,
+    colab_bin: Option<&Path>,
+    now: i64,
+    refresh_timeout: Duration,
+) -> Res<LoginOutcome> {
+    validate_alias(alias)?;
+    let bin = colab_bin.ok_or_else(|| {
+        "未检测到 colab 命令，无法登录（请先安装 google-colab-cli 或设置 DELEGATE_COLAB_BIN）"
+            .to_string()
+    })?;
+
+    // Interactive OAuth: inherit stdio and do NOT apply the 5s status timeout.
+    let status = Command::new(bin)
+        .arg("usage")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("启动 {} 失败：{e}", bin.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "colab usage 登录失败（exit {}）",
+            status.code().unwrap_or(-1)
+        ));
+    }
+
+    if !keyring_file.is_file() {
+        return Err(format!(
+            "登录完成但未找到 Colab 凭据文件：{}（请确认 OAuth 授权已完成）",
+            keyring_file.display()
+        ));
+    }
+    let keyring_bytes = fs::read(keyring_file)
+        .map_err(|e| format!("读取凭据文件 {} 失败：{e}", keyring_file.display()))?;
+    if keyring_bytes.is_empty() {
+        return Err(format!("Colab 凭据文件为空：{}", keyring_file.display()));
+    }
+
+    ensure_dir_0700(accounts_dir)?;
+    let slot_dir = account_slot_dir(accounts_dir, alias);
+    ensure_dir_0700(&slot_dir)?;
+    let snapshot_path = account_keyring_path(accounts_dir, alias);
+    write_secret_0600(&snapshot_path, &keyring_bytes, true)?;
+
+    // Fetch live usage (and best-effort sessions) to record the balance immediately.
+    let usage = fetch_live_usage(bin, refresh_timeout)?;
+    let sessions = fetch_live_sessions(bin, refresh_timeout).unwrap_or_default();
+
+    let now_iso = format_utc_iso(now);
+    let mut store = read_accounts_store(accounts_dir);
+    store.active = Some(alias.to_string());
+    store.records.insert(
+        alias.to_string(),
+        StoredAccountRecord {
+            balance: usage.balance,
+            usage_rate: usage.usage_rate,
+            active_assignments: usage.active_assignments,
+            updated_at: Some(now_iso),
+        },
+    );
+    write_accounts_store(accounts_dir, &store)?;
+
+    let existing = read_existing_doc(status_file);
+    let aliases = discover_stored_aliases(accounts_dir);
+    let (active, items) = build_account_list_items(&aliases, &store, existing.as_ref());
+    let synced = sync_accounts_into_doc(existing, active.as_deref(), &items, now);
+    let merged = merge_refresh_into_doc(Some(synced), &usage, &sessions, now);
+    write_json(status_file, &merged)?;
+
+    let total_balance: f64 = items.iter().map(|i| i.balance).sum();
+    Ok(LoginOutcome {
+        alias: alias.to_string(),
+        usage,
+        accounts: items,
+        total_balance,
+        snapshot_path,
+        status_file: status_file.to_path_buf(),
+    })
+}
+
+pub fn render_login_json(outcome: &LoginOutcome) -> Value {
+    json!({
+        "loggedIn": true,
+        "account": outcome.alias,
+        "active": outcome.alias,
+        "balance": outcome.usage.balance,
+        "usageRate": outcome.usage.usage_rate,
+        "activeAssignments": outcome.usage.active_assignments,
+        "totalBalance": outcome.total_balance,
+        "accounts": outcome.accounts.iter().map(ColabAccountListItem::to_json).collect::<Vec<_>>(),
+        "snapshotPath": outcome.snapshot_path.to_string_lossy(),
+        "statusFile": outcome.status_file.to_string_lossy(),
+    })
+}
+
+pub fn render_login_human(outcome: &LoginOutcome) -> String {
+    format!(
+        "Colab 账号 {} 登录并快照成功（已激活） · 余额 {:.2} CU · 速率 {:.2} CU/h · 活跃实例 {} · 多账号总余额 {:.2} CU（共 {} 个账号）",
+        outcome.alias,
+        outcome.usage.balance,
+        outcome.usage.usage_rate,
+        outcome.usage.active_assignments,
+        outcome.total_balance,
+        outcome.accounts.len()
+    )
+}
+
+#[derive(Debug)]
+pub struct ListOutcome {
+    pub colab_installed: bool,
+    pub active: Option<String>,
+    pub accounts: Vec<ColabAccountListItem>,
+    pub total_balance: f64,
+    pub total_usage_rate: f64,
+    pub total_active_assignments: u64,
+    pub status_file: PathBuf,
+}
+
+pub fn run_list(
+    accounts_dir: &Path,
+    status_file: &Path,
+    colab_installed: bool,
+    now: i64,
+) -> Res<ListOutcome> {
+    let aliases = discover_stored_aliases(accounts_dir);
+    if aliases.is_empty() {
+        return Ok(ListOutcome {
+            colab_installed,
+            active: None,
+            accounts: Vec::new(),
+            total_balance: 0.0,
+            total_usage_rate: 0.0,
+            total_active_assignments: 0,
+            status_file: status_file.to_path_buf(),
+        });
+    }
+
+    let store = read_accounts_store(accounts_dir);
+    let existing = read_existing_doc(status_file);
+    let (active, items) = build_account_list_items(&aliases, &store, existing.as_ref());
+
+    let synced = sync_accounts_into_doc(existing, active.as_deref(), &items, now);
+    write_json(status_file, &synced)?;
+
+    let total_balance: f64 = items.iter().map(|i| i.balance).sum();
+    let total_usage_rate: f64 = items.iter().map(|i| i.usage_rate).sum();
+    let total_active_assignments: u64 = items.iter().map(|i| i.active_assignments).sum();
+
+    Ok(ListOutcome {
+        colab_installed,
+        active,
+        accounts: items,
+        total_balance,
+        total_usage_rate,
+        total_active_assignments,
+        status_file: status_file.to_path_buf(),
+    })
+}
+
+pub fn render_list_json(outcome: &ListOutcome) -> Value {
+    let configured = !outcome.accounts.is_empty();
+    let mut obj = json!({
+        "configured": configured,
+        "colabInstalled": outcome.colab_installed,
+        "active": outcome.active,
+        "totalBalance": outcome.total_balance,
+        "totalUsageRate": outcome.total_usage_rate,
+        "totalActiveAssignments": outcome.total_active_assignments,
+        "accounts": outcome.accounts.iter().map(ColabAccountListItem::to_json).collect::<Vec<_>>(),
+        "statusFile": outcome.status_file.to_string_lossy(),
+    });
+    if !configured {
+        obj["message"] = json!(if outcome.colab_installed {
+            "未保存任何 Colab 账号"
+        } else {
+            "未保存任何 Colab 账号，且未检测到 colab 命令"
+        });
+    }
+    obj
+}
+
+pub fn render_list_human(outcome: &ListOutcome) -> String {
+    if outcome.accounts.is_empty() {
+        return if outcome.colab_installed {
+            "未保存任何 Colab 账号（运行 `delegate colab login <别名>` 登录并保存首个账号）"
+                .to_string()
+        } else {
+            "未保存任何 Colab 账号，且未检测到 colab 命令（安装 google-colab-cli 后可用 `delegate colab login <别名>` 登录并保存账号）"
+                .to_string()
+        };
+    }
+
+    let mut lines = vec![format!(
+        "Colab 账号列表（共 {} 个 · 总余额 {:.2} CU · 总速率 {:.2} CU/h · 活跃 {}）",
+        outcome.accounts.len(),
+        outcome.total_balance,
+        outcome.total_usage_rate,
+        outcome.total_active_assignments
+    )];
+    for acc in &outcome.accounts {
+        let marker = if acc.active { "*" } else { " " };
+        let active_tag = if acc.active { "（当前激活）" } else { "" };
+        let updated = acc
+            .updated_at
+            .as_deref()
+            .map(|ts| format!(" · 更新 {ts}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {marker} {}{active_tag}：余额 {:.2} CU · 速率 {:.2} CU/h · 活跃 {}{updated}",
+            acc.id, acc.balance, acc.usage_rate, acc.active_assignments
+        ));
+    }
+    lines.join("\n")
+}
+
+#[derive(Debug)]
+pub struct UseOutcome {
+    pub alias: String,
+    pub previous_active: Option<String>,
+    pub forced: bool,
+    pub refreshed: bool,
+    pub refresh_error: Option<String>,
+    pub usage: Option<ParsedUsage>,
+    pub accounts: Vec<ColabAccountListItem>,
+    pub total_balance: f64,
+    pub status_file: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColabAccountPaths<'a> {
+    pub accounts_dir: &'a Path,
+    pub keyring_file: &'a Path,
+    pub status_file: &'a Path,
+}
+
+/// Switch active Colab account manually (`delegate colab use <alias> [--force]`).
+/// Unless `--force` is passed, checks `Active assignments == 0` via `colab usage` before replacing
+/// `keyring_pass.cfg` (mode `0600`) so active GPUs cannot be orphaned, then immediately refreshes
+/// `colab usage` to update the new account's balance and `colab-status.json`.
+pub fn run_use(
+    alias: &str,
+    force: bool,
+    paths: ColabAccountPaths<'_>,
+    colab_bin: Option<&Path>,
+    now: i64,
+    timeout: Duration,
+) -> Res<UseOutcome> {
+    let ColabAccountPaths {
+        accounts_dir,
+        keyring_file,
+        status_file,
+    } = paths;
+    validate_alias(alias)?;
+    let slot_keyring = account_keyring_path(accounts_dir, alias);
+    if !slot_keyring.is_file() {
+        let existing_aliases = discover_stored_aliases(accounts_dir);
+        let hint = if existing_aliases.is_empty() {
+            format!("请先运行 `delegate colab login {alias}` 登录保存")
+        } else {
+            format!(
+                "已保存账号：{}；或先运行 `delegate colab login {alias}`",
+                existing_aliases.join(", ")
+            )
+        };
+        return Err(format!("Colab 账号 '{alias}' 不存在（{hint}）"));
+    }
+
+    let bin = colab_bin.ok_or_else(|| {
+        "未检测到 colab 命令，无法切换账号并刷新状态（请先安装 google-colab-cli 或设置 DELEGATE_COLAB_BIN）"
+            .to_string()
+    })?;
+
+    let mut store = read_accounts_store(accounts_dir);
+    let previous_active = store.active.clone();
+
+    if !force {
+        let pre_usage = fetch_live_usage(bin, timeout).map_err(|err| {
+            format!(
+                "切换前检查当前账号活跃实例失败（{err}）；如确认无运行中的 GPU，可加 `--force` 强制切换"
+            )
+        })?;
+        if pre_usage.active_assignments > 0 {
+            return Err(format!(
+                "拒绝切换：当前 Colab 账号仍有 {} 个活跃实例（速率 {:.2} CU/h），直接切号会导致运行中的卡变成孤儿卡。请先运行 `delegate colab stop` 停机，或确认风险后加 `--force` 强制切换。",
+                pre_usage.active_assignments, pre_usage.usage_rate
+            ));
+        }
+        // Keep the previous account's cached balance fresh before switching away.
+        if let Some(ref prev) = previous_active {
+            if prev != alias {
+                store.records.insert(
+                    prev.clone(),
+                    StoredAccountRecord {
+                        balance: pre_usage.balance,
+                        usage_rate: pre_usage.usage_rate,
+                        active_assignments: pre_usage.active_assignments,
+                        updated_at: Some(format_utc_iso(now)),
+                    },
+                );
+            }
+        }
+    }
+
+    let keyring_bytes = fs::read(&slot_keyring)
+        .map_err(|e| format!("读取账号 '{alias}' 凭据 {} 失败：{e}", slot_keyring.display()))?;
+    if keyring_bytes.is_empty() {
+        return Err(format!(
+            "账号 '{alias}' 的凭据快照为空：{}",
+            slot_keyring.display()
+        ));
+    }
+
+    // Atomically replace active keyring_pass.cfg with 0600 permissions.
+    write_secret_0600(keyring_file, &keyring_bytes, false)?;
+
+    store.active = Some(alias.to_string());
+
+    // Immediately refresh `colab usage` (and best-effort `colab sessions`) for the switched account.
+    let mut refreshed = false;
+    let mut refresh_error = None;
+    let mut live_usage = None;
+    let mut live_sessions = Vec::new();
+    match fetch_live_usage(bin, timeout) {
+        Ok(usage) => {
+            live_sessions = fetch_live_sessions(bin, timeout).unwrap_or_default();
+            store.records.insert(
+                alias.to_string(),
+                StoredAccountRecord {
+                    balance: usage.balance,
+                    usage_rate: usage.usage_rate,
+                    active_assignments: usage.active_assignments,
+                    updated_at: Some(format_utc_iso(now)),
+                },
+            );
+            refreshed = true;
+            live_usage = Some(usage);
+        }
+        Err(err) => {
+            refresh_error = Some(err);
+        }
+    }
+
+    write_accounts_store(accounts_dir, &store)?;
+
+    let existing = read_existing_doc(status_file);
+    let aliases = discover_stored_aliases(accounts_dir);
+    let (active, items) = build_account_list_items(&aliases, &store, existing.as_ref());
+    let synced = sync_accounts_into_doc(existing, active.as_deref(), &items, now);
+    let final_doc = if let Some(ref usage) = live_usage {
+        merge_refresh_into_doc(Some(synced), usage, &live_sessions, now)
+    } else {
+        synced
+    };
+    write_json(status_file, &final_doc)?;
+
+    let total_balance: f64 = items.iter().map(|i| i.balance).sum();
+    Ok(UseOutcome {
+        alias: alias.to_string(),
+        previous_active,
+        forced: force,
+        refreshed,
+        refresh_error,
+        usage: live_usage,
+        accounts: items,
+        total_balance,
+        status_file: status_file.to_path_buf(),
+    })
+}
+
+pub fn render_use_json(outcome: &UseOutcome) -> Value {
+    let mut obj = json!({
+        "switched": true,
+        "account": outcome.alias,
+        "previousAccount": outcome.previous_active,
+        "forced": outcome.forced,
+        "refreshed": outcome.refreshed,
+        "totalBalance": outcome.total_balance,
+        "accounts": outcome.accounts.iter().map(ColabAccountListItem::to_json).collect::<Vec<_>>(),
+        "statusFile": outcome.status_file.to_string_lossy(),
+    });
+    if let Some(ref usage) = outcome.usage {
+        obj["balance"] = json!(usage.balance);
+        obj["usageRate"] = json!(usage.usage_rate);
+        obj["activeAssignments"] = json!(usage.active_assignments);
+    }
+    if let Some(ref err) = outcome.refresh_error {
+        obj["refreshError"] = json!(err);
+    }
+    obj
+}
+
+pub fn render_use_human(outcome: &UseOutcome) -> String {
+    let mut lines = Vec::new();
+    let force_tag = if outcome.forced { "（--force）" } else { "" };
+    if let Some(ref usage) = outcome.usage {
+        lines.push(format!(
+            "已切换 Colab 账号至 {}{force_tag} · 余额 {:.2} CU · 速率 {:.2} CU/h · 活跃实例 {} · 多账号总余额 {:.2} CU",
+            outcome.alias,
+            usage.balance,
+            usage.usage_rate,
+            usage.active_assignments,
+            outcome.total_balance
+        ));
+    } else {
+        lines.push(format!(
+            "已切换 Colab 账号至 {}{force_tag} · 多账号总余额 {:.2} CU",
+            outcome.alias, outcome.total_balance
+        ));
+    }
+    if let Some(ref err) = outcome.refresh_error {
+        lines.push(format!("提示：切号后刷新状态失败：{err}"));
+    }
+    lines.join("\n")
+}
+
+/// CLI entrypoint for `delegate colab <status|stop|login|list|use> ...`.
 pub fn command(args: &[String]) -> Res<i32> {
     let Some((first, rest)) = args.split_first() else {
         return status_cmd(&[]);
@@ -1558,13 +2383,17 @@ pub fn command(args: &[String]) -> Res<i32> {
     match first.as_str() {
         "status" => status_cmd(rest),
         "stop" => stop_cmd(rest),
+        "login" => login_cmd(rest),
+        "list" => list_cmd(rest),
+        "use" => use_cmd(rest),
         "--json" => status_cmd(args),
         "-h" | "--help" => {
             crate::help::print(Some("colab"));
             Ok(0)
         }
         other => Err(format!(
-            "unknown colab subcommand '{other}' (expected: status, stop)"
+            "unknown colab subcommand '{other}' (expected: {})",
+            COLAB_SUBCOMMANDS.join(", ")
         )),
     }
 }
@@ -1669,10 +2498,148 @@ fn stop_cmd(args: &[String]) -> Res<i32> {
     Ok(0)
 }
 
+fn login_cmd(args: &[String]) -> Res<i32> {
+    let mut json_mode = output::json_enabled();
+    let mut alias: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                crate::help::print(Some("colab"));
+                return Ok(0);
+            }
+            _ if a.starts_with('-') => {
+                return Err(unrecognized_arg(
+                    a,
+                    &["--json"],
+                    "delegate colab login <别名> [--json]",
+                ));
+            }
+            _ => {
+                if alias.is_some() {
+                    return Err("usage: delegate colab login <别名> [--json]".into());
+                }
+                alias = Some(a.clone());
+            }
+        }
+    }
+    let Some(alias) = alias else {
+        return Err("缺少账号别名：usage: delegate colab login <别名> [--json]".into());
+    };
+
+    let accounts_dir = colab_accounts_root();
+    let keyring_file = resolve_keyring_path();
+    let status_file = resolve_status_path();
+    let bin = resolve_colab_bin();
+    let now = epoch() as i64;
+    let outcome = run_login(
+        &alias,
+        &accounts_dir,
+        &keyring_file,
+        &status_file,
+        bin.as_deref(),
+        now,
+        Duration::from_secs(STATUS_CMD_TIMEOUT_SECS),
+    )?;
+    if json_mode {
+        println!("{}", render_login_json(&outcome));
+    } else {
+        println!("{}", render_login_human(&outcome));
+    }
+    Ok(0)
+}
+
+fn list_cmd(args: &[String]) -> Res<i32> {
+    let mut json_mode = output::json_enabled();
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                crate::help::print(Some("colab"));
+                return Ok(0);
+            }
+            _ => {
+                return Err(unrecognized_arg(
+                    a,
+                    &["--json"],
+                    "delegate colab list [--json]",
+                ));
+            }
+        }
+    }
+
+    let accounts_dir = colab_accounts_root();
+    let status_file = resolve_status_path();
+    let colab_installed = resolve_colab_bin().is_some();
+    let now = epoch() as i64;
+    let outcome = run_list(&accounts_dir, &status_file, colab_installed, now)?;
+    if json_mode {
+        println!("{}", render_list_json(&outcome));
+    } else {
+        println!("{}", render_list_human(&outcome));
+    }
+    Ok(0)
+}
+
+fn use_cmd(args: &[String]) -> Res<i32> {
+    let mut json_mode = output::json_enabled();
+    let mut force = false;
+    let mut alias: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            "--force" => force = true,
+            "-h" | "--help" => {
+                crate::help::print(Some("colab"));
+                return Ok(0);
+            }
+            _ if a.starts_with('-') => {
+                return Err(unrecognized_arg(
+                    a,
+                    &["--force", "--json"],
+                    "delegate colab use <别名> [--force] [--json]",
+                ));
+            }
+            _ => {
+                if alias.is_some() {
+                    return Err("usage: delegate colab use <别名> [--force] [--json]".into());
+                }
+                alias = Some(a.clone());
+            }
+        }
+    }
+    let Some(alias) = alias else {
+        return Err("缺少账号别名：usage: delegate colab use <别名> [--force] [--json]".into());
+    };
+
+    let accounts_dir = colab_accounts_root();
+    let keyring_file = resolve_keyring_path();
+    let status_file = resolve_status_path();
+    let bin = resolve_colab_bin();
+    let now = epoch() as i64;
+    let outcome = run_use(
+        &alias,
+        force,
+        ColabAccountPaths {
+            accounts_dir: &accounts_dir,
+            keyring_file: &keyring_file,
+            status_file: &status_file,
+        },
+        bin.as_deref(),
+        now,
+        Duration::from_secs(STATUS_CMD_TIMEOUT_SECS),
+    )?;
+    if json_mode {
+        println!("{}", render_use_json(&outcome));
+    } else {
+        println!("{}", render_use_human(&outcome));
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
@@ -2103,6 +3070,430 @@ esac
         assert!(!out.refreshed);
         assert!(out.refresh_error.as_deref().unwrap_or("").contains("超时"));
         assert!((out.snapshot.as_ref().unwrap().balance - 42.0).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colab_alias_validation_rejects_traversal_and_invalid_chars() {
+        assert!(validate_alias("main").is_ok());
+        assert!(validate_alias("backup-1").is_ok());
+        assert!(validate_alias("acc_2.pro").is_ok());
+        assert!(validate_alias("user@example.com").is_ok());
+
+        assert!(validate_alias("").is_err());
+        assert!(validate_alias(".hidden").is_err());
+        assert!(validate_alias("..").is_err());
+        assert!(validate_alias("a..b").is_err());
+        assert!(validate_alias("a/b").is_err());
+        assert!(validate_alias("a\\b").is_err());
+        assert!(validate_alias("bad alias").is_err());
+    }
+
+    #[test]
+    fn colab_list_gracefully_handles_empty_without_colab_bin() {
+        let dir = temp_dir("list-empty");
+        let accounts_dir = dir.join("colab-accounts");
+        let status_file = dir.join("colab-status.json");
+        let now = iso_epoch("2026-11-30T07:00:00Z").unwrap();
+
+        let out = run_list(&accounts_dir, &status_file, false, now).unwrap();
+        assert!(out.accounts.is_empty());
+        assert!(!out.colab_installed);
+        assert!(!status_file.exists());
+
+        let human = render_list_human(&out);
+        assert!(human.contains("未保存任何 Colab 账号"), "human={human}");
+        assert!(human.contains("未检测到 colab"), "human={human}");
+
+        let js = render_list_json(&out);
+        assert_eq!(js["configured"], json!(false));
+        assert_eq!(js["colabInstalled"], json!(false));
+        assert_eq!(js["accounts"].as_array().unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colab_login_list_use_permissions_and_active_guard() {
+        let dir = temp_dir("multi-account");
+        let accounts_dir = dir.join("colab-accounts");
+        let keyring_dir = dir.join("python_keyring");
+        let keyring_file = keyring_dir.join("keyring_pass.cfg");
+        let status_file = dir.join("colab-status.json");
+        let next_token_file = dir.join("next_oauth_token.txt");
+        let main_active_flag = dir.join("main_active.flag");
+
+        // Seed status file with a wrapper field to verify preservation across list/login/use.
+        write_json(
+            &status_file,
+            &json!({
+                "customKeep": "preserve-me",
+                "sessions": []
+            }),
+        )
+        .unwrap();
+
+        let mock_bin = write_mock_script(
+            &dir,
+            "mock-colab",
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+KEYRING="{keyring}"
+NEXT_TOK="{next_tok}"
+ACTIVE_FLAG="{active_flag}"
+case "${{1:-}}" in
+  usage)
+    if [ -f "$NEXT_TOK" ]; then
+      mkdir -p "$(dirname "$KEYRING")"
+      cp "$NEXT_TOK" "$KEYRING"
+      rm -f "$NEXT_TOK"
+    fi
+    tok=""
+    if [ -f "$KEYRING" ]; then
+      tok="$(cat "$KEYRING")"
+    fi
+    case "$tok" in
+      TOKEN_MAIN)
+        if [ -f "$ACTIVE_FLAG" ]; then
+          printf 'Current balance: 100.00 compute units\nUsage rate: 1.96/hr\nActive assignments: 1\n'
+        else
+          printf 'Current balance: 100.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n'
+        fi
+        ;;
+      TOKEN_BACKUP)
+        printf 'Current balance: 55.50 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n'
+        ;;
+      *)
+        echo "not logged in" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  sessions)
+    tok=""
+    if [ -f "$KEYRING" ]; then
+      tok="$(cat "$KEYRING")"
+    fi
+    if [ "$tok" = "TOKEN_MAIN" ] && [ -f "$ACTIVE_FLAG" ]; then
+      printf '[train-a100] m-s-abc123 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n'
+    else
+      printf '[colab] No active sessions found on server.\n'
+    fi
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+                keyring = keyring_file.display(),
+                next_tok = next_token_file.display(),
+                active_flag = main_active_flag.display(),
+            ),
+        );
+
+        let now = iso_epoch("2026-11-30T07:00:00Z").unwrap();
+
+        // 1. Login `main`
+        fs::write(&next_token_file, "TOKEN_MAIN").unwrap();
+        let login_main = run_login(
+            "main",
+            &accounts_dir,
+            &keyring_file,
+            &status_file,
+            Some(&mock_bin),
+            now,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(login_main.alias, "main");
+        assert!((login_main.usage.balance - 100.0).abs() < 1e-6);
+        assert!((login_main.total_balance - 100.0).abs() < 1e-6);
+        assert_eq!(
+            fs::read_to_string(accounts_dir.join("main/keyring_pass.cfg")).unwrap(),
+            "TOKEN_MAIN"
+        );
+        // Check minimal permissions: dirs 0700, credential files 0600.
+        assert_eq!(
+            fs::metadata(&accounts_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(accounts_dir.join("main")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(accounts_dir.join("main/keyring_pass.cfg"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(accounts_dir.join("accounts.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 2. Login `backup`
+        fs::write(&next_token_file, "TOKEN_BACKUP").unwrap();
+        let login_backup = run_login(
+            "backup",
+            &accounts_dir,
+            &keyring_file,
+            &status_file,
+            Some(&mock_bin),
+            now + 10,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(login_backup.alias, "backup");
+        assert!((login_backup.usage.balance - 55.5).abs() < 1e-6);
+        assert!((login_backup.total_balance - 155.5).abs() < 1e-6);
+        assert_eq!(login_backup.accounts.len(), 2);
+        let login_human = render_login_human(&login_backup);
+        assert!(login_human.contains("backup"), "human={login_human}");
+        assert!(login_human.contains("155.50 CU"), "human={login_human}");
+
+        // 3. `colab list` reports active marker, per-account balances, total balance & writes status file.
+        let list_out = run_list(&accounts_dir, &status_file, true, now + 20).unwrap();
+        assert_eq!(list_out.active.as_deref(), Some("backup"));
+        assert!((list_out.total_balance - 155.5).abs() < 1e-6);
+        assert_eq!(list_out.accounts.len(), 2);
+        let list_human = render_list_human(&list_out);
+        assert!(list_human.contains("* backup（当前激活）"), "human={list_human}");
+        assert!(list_human.contains("main：余额 100.00 CU"), "human={list_human}");
+        assert!(list_human.contains("总余额 155.50 CU"), "human={list_human}");
+        let disk_status: Value =
+            serde_json::from_str(&fs::read_to_string(&status_file).unwrap()).unwrap();
+        assert_eq!(disk_status["customKeep"], json!("preserve-me"));
+        assert_eq!(disk_status["accounts"].as_array().unwrap().len(), 2);
+        assert!((disk_status["balance"].as_f64().unwrap() - 155.5).abs() < 1e-6);
+
+        let paths = ColabAccountPaths {
+            accounts_dir: &accounts_dir,
+            keyring_file: &keyring_file,
+            status_file: &status_file,
+        };
+
+        // 4. `colab use main` succeeds when `backup` has Active assignments == 0.
+        let use_main = run_use(
+            "main",
+            false,
+            paths,
+            Some(&mock_bin),
+            now + 30,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(use_main.alias, "main");
+        assert_eq!(use_main.previous_active.as_deref(), Some("backup"));
+        assert!(use_main.refreshed);
+        assert!(!use_main.forced);
+        assert_eq!(fs::read_to_string(&keyring_file).unwrap(), "TOKEN_MAIN");
+        assert_eq!(
+            fs::metadata(&keyring_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&keyring_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // 5. While `main` has Active assignments == 1, `colab use backup` is REJECTED without --force.
+        fs::write(&main_active_flag, "1").unwrap();
+        let err = run_use(
+            "backup",
+            false,
+            paths,
+            Some(&mock_bin),
+            now + 40,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("拒绝切换"), "err={err}");
+        assert!(err.contains("--force"), "err={err}");
+        // Keyring was NOT modified on rejection.
+        assert_eq!(fs::read_to_string(&keyring_file).unwrap(), "TOKEN_MAIN");
+
+        // 6. With `--force`, `colab use backup` overrides the guard, swaps keyring, and refreshes.
+        let use_backup_forced = run_use(
+            "backup",
+            true,
+            paths,
+            Some(&mock_bin),
+            now + 50,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(use_backup_forced.alias, "backup");
+        assert!(use_backup_forced.forced);
+        assert!(use_backup_forced.refreshed);
+        assert_eq!(fs::read_to_string(&keyring_file).unwrap(), "TOKEN_BACKUP");
+        assert_eq!(
+            fs::metadata(&keyring_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let use_human = render_use_human(&use_backup_forced);
+        assert!(use_human.contains("backup（--force）"), "human={use_human}");
+        assert!(use_human.contains("余额 55.50 CU"), "human={use_human}");
+
+        // 7. Unknown alias fails cleanly.
+        let missing_err = run_use(
+            "ghost",
+            false,
+            paths,
+            Some(&mock_bin),
+            now + 60,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("不存在"), "err={missing_err}");
+        assert!(missing_err.contains("backup"), "err={missing_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colab_use_clears_stale_default_flag_so_refresh_updates_switched_account() {
+        let dir = temp_dir("stale-default-flag");
+        let accounts_dir = dir.join("colab-accounts");
+        let keyring_dir = dir.join("python_keyring");
+        let keyring_file = keyring_dir.join("keyring_pass.cfg");
+        let status_file = dir.join("colab-status.json");
+
+        ensure_dir_0700(&accounts_dir).unwrap();
+        ensure_dir_0700(&accounts_dir.join("alpha")).unwrap();
+        ensure_dir_0700(&accounts_dir.join("beta")).unwrap();
+        write_secret_0600(&accounts_dir.join("alpha/keyring_pass.cfg"), b"TOK_ALPHA", true)
+            .unwrap();
+        write_secret_0600(&accounts_dir.join("beta/keyring_pass.cfg"), b"TOK_BETA", true).unwrap();
+        write_secret_0600(&keyring_file, b"TOK_ALPHA", false).unwrap();
+
+        let now = iso_epoch("2026-11-30T08:00:00Z").unwrap();
+        let mut store = AccountsStore {
+            active: Some("alpha".into()),
+            records: HashMap::new(),
+        };
+        store.records.insert(
+            "alpha".into(),
+            StoredAccountRecord {
+                balance: 100.0,
+                usage_rate: 0.0,
+                active_assignments: 0,
+                updated_at: Some(format_utc_iso(now - 60)),
+            },
+        );
+        store.records.insert(
+            "beta".into(),
+            StoredAccountRecord {
+                balance: 40.0,
+                usage_rate: 0.0,
+                active_assignments: 0,
+                updated_at: Some(format_utc_iso(now - 60)),
+            },
+        );
+        write_accounts_store(&accounts_dir, &store).unwrap();
+
+        // Pre-existing status file where alphabetically-earlier `alpha` carries legacy `"default": true`.
+        write_json(
+            &status_file,
+            &json!({
+                "schemaVersion": 1,
+                "account": "alpha",
+                "balance": 140.0,
+                "usageRate": 0.0,
+                "activeAssignments": 0,
+                "accounts": [
+                    {
+                        "id": "alpha",
+                        "default": true,
+                        "isLocal": true,
+                        "balance": 100.0,
+                        "usageRate": 0.0,
+                        "activeAssignments": 0,
+                        "sessions": []
+                    },
+                    {
+                        "id": "beta",
+                        "isLocal": false,
+                        "balance": 40.0,
+                        "usageRate": 0.0,
+                        "activeAssignments": 0,
+                        "sessions": []
+                    }
+                ],
+                "sessions": []
+            }),
+        )
+        .unwrap();
+
+        let mock_bin = write_mock_script(
+            &dir,
+            "mock-colab",
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+tok="$(cat "{keyring}")"
+case "${{1:-}}" in
+  usage)
+    if [ "$tok" = "TOK_ALPHA" ]; then
+      printf 'Current balance: 100.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n'
+    else
+      printf 'Current balance: 35.00 compute units\nUsage rate: 1.96/hr\nActive assignments: 1\n'
+    fi
+    ;;
+  sessions)
+    if [ "$tok" = "TOK_BETA" ]; then
+      printf '[beta-run] m-s-beta1 | Hardware: L4 | Shape: High-RAM | Variant: GPU\n'
+    else
+      printf '[colab] No active sessions found on server.\n'
+    fi
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+                keyring = keyring_file.display()
+            ),
+        );
+
+        let paths = ColabAccountPaths {
+            accounts_dir: &accounts_dir,
+            keyring_file: &keyring_file,
+            status_file: &status_file,
+        };
+        let out = run_use("beta", false, paths, Some(&mock_bin), now, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(out.alias, "beta");
+        assert!((out.total_balance - 135.0).abs() < 1e-6);
+
+        let disk: Value =
+            serde_json::from_str(&fs::read_to_string(&status_file).unwrap()).unwrap();
+        assert_eq!(disk["account"], json!("beta"));
+        assert!((disk["balance"].as_f64().unwrap() - 135.0).abs() < 1e-6);
+
+        let accounts = disk["accounts"].as_array().unwrap();
+        let alpha = accounts.iter().find(|a| a["id"] == "alpha").unwrap();
+        let beta = accounts.iter().find(|a| a["id"] == "beta").unwrap();
+
+        // Stale `"default": true` must be stripped from `alpha`, and `alpha` must keep its 100.0 balance.
+        assert!(alpha.get("default").is_none(), "alpha still has default: {alpha}");
+        assert_eq!(alpha["isLocal"], json!(false));
+        assert!((alpha["balance"].as_f64().unwrap() - 100.0).abs() < 1e-6);
+        assert_eq!(alpha["activeAssignments"], json!(0));
+
+        // Refreshed usage/sessions must land on `beta`, NOT `alpha`.
+        assert_eq!(beta["isLocal"], json!(true));
+        assert_eq!(beta["active"], json!(true));
+        assert!((beta["balance"].as_f64().unwrap() - 35.0).abs() < 1e-6);
+        assert_eq!(beta["activeAssignments"], json!(1));
+        assert_eq!(beta["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(beta["sessions"][0]["name"], json!("beta-run"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -18,7 +18,7 @@ metadata:
    <本技能目录>/scripts/handoff-snapshot.sh [--repo <dir>] [--commits <n>]
    ```
 
-   它会填入分支、HEAD、未提交文件、最近提交、要先读的项目文件（`AGENTS.md`、`docs/current.md`、`.local/plan/*.md`），以及 `.local/run/delegate/` 和旧 `.local/run/pi/` 里还在运行或结果未读取的任务，并提示尚未合并的写入型 worktree。
+   它会填入分支、HEAD、未提交文件、最近提交、要先读的项目文件（`AGENTS.md`、`docs/current.md`、`.local/plan/*.md`）；检测到 `delegate` 可用时优先采集 `delegate board --resume` 一屏推进链摘要（无 `delegate` 时优雅降级扫描本地 `.local/run/delegate/` 与旧 `.local/run/pi/` 并提示未合并 worktree 可用 `delegate land` 或 `clean`），若本地 `colab-status.json` 有活跃实例则显著标出防交接漏关机。
 
 2. 补全尖括号占位的部分：目标名称、已完成结果、验证状态、卡点、下一步、关键约束。这些需要判断，脚本给不了。
 3. 按场景输出：直接回复给用户，或写入 `.local/plan/handoff.md`。

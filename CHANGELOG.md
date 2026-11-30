@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `delegate`：新增 Colab 多账号手动切号命令 `delegate colab login <别名>`（透传 stdio 无超时完成 OAuth 后以 `700/600` 原子快照 `keyring_pass.cfg` 至 `~/.local/state/delegate/colab-accounts/<别名>/` 并记录余额，支持 `DELEGATE_COLAB_KEYRING_FILE`）、`delegate colab list [--json]`（列已存账号、激活标记、各号与多账号总余额并原子同步 `accounts` 至 `colab-status.json`，未配置退出 0）与 `delegate colab use <别名> [--force]`（切前强制校验 `Active assignments == 0` 防孤儿卡，原子替换 `keyring_pass.cfg` 后立刷 `colab usage`），同步更新帮助、bash 补全与命令参考；精简升级 `skills/delegate/SKILL.md`（压缩 frontmatter 描述近半、主体涵盖 `board --resume`/`--tier`/`--card`/`work add --after-applied`/`--map`/`land`/`colab` 并压缩至 45 行）。
+- `agent-handoff`：升级 `scripts/handoff-snapshot.sh` 与 `SKILL.md`——检测到 `delegate` 可用时优先采集 `delegate board --resume` 一屏推进链摘要（无 `delegate` 或不支持时优雅降级扫描本地 `.local/run/delegate/` 与 `.local/run/pi/`），存在本地 `colab-status.json` 且有活跃实例时显著标出防交接漏关机，并将旧 `delegate apply` 提示更新为 `delegate land`。
+- `iteration-speed`：在 `references/python.md` 补充通用「多端 GPU 算力分工与防空烧」参考（本地 GPU 排雷、云端按量 GPU 并发消融与 4 层防空烧护栏）。
+
 - `delegate`：完善 agy 驱动下的开发 Board 核心能力——新增 `start --card "<标题>"`（一步建 `Wxxx` 并挂接写任务）、`--no-card` 与配置项 `autoCard` / `work.autoCard`（`--tier write` 默认自动建卡且在 `apply`/`land` 成功后自动关闭，兼容既有 `--work`、只读与未登记单测）；修复远端 `ssh` / `remoteExec` 执行因本地 `ssh` 进程 CPU `<1%` 误报「疑似卡住·停表」的问题，改按远端输出流/心跳与放宽静默阈值判定（`DELEGATE_LANE_REMOTE_STALL_SILENT`，默认 ≥30m）；扩展 `delegate board [--resume] [--json]` 零锁只读输出一屏恢复摘要（推进中卡片及阶段、待合入交付、待所有者拍板项与 Colab 只读状态）并同步更新帮助、补全与命令文档。
 
 - `delegate`：新增 TUI 自动化真图截图工具并修复 7 项布局与状态语义问题——`delegate-tui` 新增 `--dump-html <COLS>x<ROWS> [--tab work|overview|quota|events] [--snapshot <json>] [--out <html-path>]`（基于 `ratatui::TestBackend` 零新依赖渲染真实或离线快照与 `colab-status.json`，导出保留前/背景色、粗体、反显与 CJK 双宽对齐的深色 `<pre>` HTML），配套可执行脚本 `scripts/tui-screenshot.sh` 封装 Playwright 无头 Chromium 输出多尺寸/多页签真 PNG 并打印绝对路径；同步修复历史轮亮黄 `? 写·等决定` 改为静音 `· 写·曾提问`、`RunItem::state_badge()` 对 `applied` 统一兜底 `"已合入"`、终态缺 `elapsed_seconds` 不再回退 `age_seconds`；移除运行子行冗余尾部 `已合/未合` 列使 `用量` 与表头严格对齐并把 5 列还给名称列；同页告警条去除无响应 `→ 按 1` 并支持按 `1` 直接定位告警项；窄双栏表头改短免截断且暂缓项剥离重复 `"暂缓至 "` 前缀；选中折叠组头时右栏渲染分组摘要与展开/折叠一致提示；多轮名称改用 `#N` 极短后缀且统一中文「续复」；5 列时间列跨日显示 `MM-DD` 并在已合入运行隐藏合前 `[保?]`。

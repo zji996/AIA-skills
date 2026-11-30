@@ -128,7 +128,44 @@ fn complete_agy_account_target(
     filter_prefix(cands, cur)
 }
 
+fn complete_colab_account_target(
+    sub_prev: &[String],
+    cur: &str,
+    colab_accounts_root: &Path,
+    flags: &[&str],
+) -> Vec<String> {
+    let mut has_pos = false;
+    for tok in sub_prev {
+        if tok == "--" {
+            return Vec::new();
+        }
+        if tok.starts_with('-') {
+            continue;
+        }
+        has_pos = true;
+    }
+
+    if cur.starts_with('-') {
+        return filter_prefix(flags.iter().map(|s| (*s).to_string()), cur);
+    }
+    if has_pos {
+        return Vec::new();
+    }
+    filter_prefix(
+        crate::colab::list_account_aliases_for_completion(colab_accounts_root),
+        cur,
+    )
+}
+
 pub fn complete_words(raw_words: &[String], accounts_root: &Path) -> Vec<String> {
+    complete_words_with_colab(raw_words, accounts_root, &crate::colab::colab_accounts_root())
+}
+
+pub fn complete_words_with_colab(
+    raw_words: &[String],
+    accounts_root: &Path,
+    colab_accounts_root: &Path,
+) -> Vec<String> {
     // Allow callers to pass either `delegate <args...>` or `<args...>` directly.
     let words = match raw_words.first().map(String::as_str) {
         Some(first)
@@ -197,7 +234,7 @@ pub fn complete_words(raw_words: &[String], accounts_root: &Path) -> Vec<String>
                 );
             }
             match prev[1].as_str() {
-                "status" => {
+                "status" | "list" => {
                     if cur.starts_with('-') {
                         return filter_prefix(vec!["--json".to_string()], cur);
                     }
@@ -212,6 +249,18 @@ pub fn complete_words(raw_words: &[String], accounts_root: &Path) -> Vec<String>
                     }
                     Vec::new()
                 }
+                "login" => complete_colab_account_target(
+                    &prev[2..],
+                    cur,
+                    colab_accounts_root,
+                    &["--json"],
+                ),
+                "use" => complete_colab_account_target(
+                    &prev[2..],
+                    cur,
+                    colab_accounts_root,
+                    &["--force", "--json"],
+                ),
                 _ => Vec::new(),
             }
         }
@@ -628,20 +677,74 @@ mod tests {
     }
 
     #[test]
-    fn colab_subcommand_completion_covers_status_stop_and_flags() {
+    fn colab_subcommand_completion_covers_all_subcommands_aliases_and_dispatch() {
         let missing = Path::new("/nonexistent/delegate-completion-dir");
+        let colab_root = temp_accounts_dir("colab-slots");
+        fs::create_dir_all(colab_root.join("alpha")).unwrap();
+        fs::write(colab_root.join("alpha/keyring_pass.cfg"), "tok-a").unwrap();
+        fs::create_dir_all(colab_root.join("beta")).unwrap();
+        fs::write(colab_root.join("beta/keyring_pass.cfg"), "tok-b").unwrap();
+        // Directory without keyring_pass.cfg and hidden dir must be ignored.
+        fs::create_dir_all(colab_root.join("empty-dir")).unwrap();
+        fs::create_dir_all(colab_root.join(".hidden")).unwrap();
+
+        let expected_subs: Vec<String> = crate::colab::COLAB_SUBCOMMANDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         assert_eq!(
-            complete_words(&svec(&["colab", ""]), missing),
-            svec(&["status", "stop"])
+            complete_words_with_colab(&svec(&["colab", ""]), missing, &colab_root),
+            expected_subs
         );
         assert_eq!(
-            complete_words(&svec(&["colab", "status", "-"]), missing),
+            complete_words_with_colab(&svec(&["colab", "status", "-"]), missing, &colab_root),
             svec(&["--json"])
         );
         assert_eq!(
-            complete_words(&svec(&["colab", "stop", "-"]), missing),
+            complete_words_with_colab(&svec(&["colab", "list", "-"]), missing, &colab_root),
+            svec(&["--json"])
+        );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "stop", "-"]), missing, &colab_root),
             svec(&["-s", "--session", "--json"])
         );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "login", "-"]), missing, &colab_root),
+            svec(&["--json"])
+        );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "use", "-"]), missing, &colab_root),
+            svec(&["--force", "--json"])
+        );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "use", ""]), missing, &colab_root),
+            svec(&["alpha", "beta"])
+        );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "use", "--force", "b"]), missing, &colab_root),
+            svec(&["beta"])
+        );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "use", "alpha", ""]), missing, &colab_root),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "login", "a"]), missing, &colab_root),
+            svec(&["alpha"])
+        );
+
+        // Bidirectional consistency: every subcommand in COLAB_SUBCOMMANDS is accepted by
+        // `colab::command`, while an unknown subcommand fails even with `--help`.
+        for sub in crate::colab::COLAB_SUBCOMMANDS {
+            let res = crate::colab::command(&svec(&[sub, "--help"]));
+            assert!(res.is_ok(), "colab {sub} --help failed: {res:?}");
+        }
+        assert!(
+            crate::colab::command(&svec(&["bogus", "--help"])).is_err(),
+            "unknown colab subcommand must fail even with --help"
+        );
+
+        let _ = fs::remove_dir_all(&colab_root);
     }
 
     #[test]
