@@ -155,8 +155,11 @@ pub struct RunningAgy {
     pub pid: u32,
     pub delegate_run: Option<String>,
     pub run_name: Option<String>,
-    pub role: Option<String>, // "author" | "reviewer"
+    pub role: Option<String>, // "author" | "reviewer" | "review" | "scout"
     pub round: Option<String>,
+    pub repo: Option<String>,
+    pub tier: Option<String>,
+    pub mode: Option<String>,
     pub account: Option<String>,
     pub is_overlay: bool,
     pub started_epoch: Option<i64>,
@@ -628,6 +631,9 @@ pub fn detect_running_agy_for_home(target_home: &Path) -> Vec<RunningAgy> {
         let mut run_name: Option<String> = None;
         let mut role: Option<String> = None;
         let mut round: Option<String> = None;
+        let mut repo: Option<String> = None;
+        let mut tier: Option<String> = None;
+        let mut mode: Option<String> = None;
         let mut account: Option<String> = None;
         let mut is_overlay = false;
         if let Ok(raw_env) = fs::read(proc_dir.join("environ")) {
@@ -655,11 +661,13 @@ pub fn detect_running_agy_for_home(target_home: &Path) -> Vec<RunningAgy> {
                             delegate_run = Some(id.to_string());
                         }
                     }
-                    let meta_name = s(&json(actual_run_dir.join("meta.json")), "name").to_string();
-                    if !meta_name.is_empty() {
-                        run_name = Some(meta_name);
-                    }
-                    role = detected_role;
+                    let meta = json(actual_run_dir.join("meta.json"));
+                    let extracted = extract_running_agy_meta(&meta, detected_role);
+                    run_name = extracted.run_name;
+                    role = extracted.role;
+                    repo = extracted.repo;
+                    tier = extracted.tier;
+                    mode = extracted.mode;
                     round = detected_round;
                 }
             }
@@ -686,6 +694,9 @@ pub fn detect_running_agy_for_home(target_home: &Path) -> Vec<RunningAgy> {
             run_name,
             role,
             round,
+            repo,
+            tier,
+            mode,
             account,
             is_overlay,
             started_epoch,
@@ -2001,10 +2012,7 @@ pub fn detect_running_agy_from_known_runs(state_root: &Path) -> Vec<RunningAgy> 
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let run_name = {
-            let n = s(&meta, "name");
-            (!n.is_empty()).then(|| n.to_string())
-        };
+        let extracted = extract_running_agy_meta(&meta, Some("author".to_string()));
         let account = {
             let a = s(&meta, "agyAccount").trim();
             (!a.is_empty()).then(|| a.to_string())
@@ -2032,9 +2040,12 @@ pub fn detect_running_agy_from_known_runs(state_root: &Path) -> Vec<RunningAgy> 
         found.push(RunningAgy {
             pid,
             delegate_run,
-            run_name,
-            role: Some("author".to_string()),
+            run_name: extracted.run_name,
+            role: extracted.role,
             round: None,
+            repo: extracted.repo,
+            tier: extracted.tier,
+            mode: extracted.mode,
             account,
             is_overlay: true,
             started_epoch,
@@ -3948,6 +3959,66 @@ fn find_slot_by_email(state: &Value, email: &str) -> Option<String> {
     None
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RunningAgyMeta {
+    run_name: Option<String>,
+    role: Option<String>,
+    repo: Option<String>,
+    tier: Option<String>,
+    mode: Option<String>,
+}
+
+fn non_empty_trimmed(val: &str) -> Option<String> {
+    let t = val.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn extract_repo_basename_from_meta(meta: &Value) -> Option<String> {
+    let candidates = [
+        s(meta, "worktreeSource"),
+        s(&meta["worktree"], "source"),
+        s(meta, "sourceRepo"),
+        s(meta, "repo"),
+        s(meta, "top"),
+    ];
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = path_basename(trimmed);
+        if !base.is_empty() {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+fn extract_running_agy_meta(meta: &Value, detected_role: Option<String>) -> RunningAgyMeta {
+    let run_name = non_empty_trimmed(s(meta, "name"));
+    let tier = non_empty_trimmed(s(meta, "tier"));
+    let mode = non_empty_trimmed(s(meta, "mode"));
+    let repo = extract_repo_basename_from_meta(meta);
+    let role = if detected_role.as_deref() == Some("author") {
+        if tier.as_deref() == Some("review") {
+            Some("review".to_string())
+        } else if tier.as_deref() == Some("scout") || mode.as_deref() == Some("read-only") {
+            Some("scout".to_string())
+        } else {
+            detected_role
+        }
+    } else {
+        detected_role
+    };
+    RunningAgyMeta {
+        run_name,
+        role,
+        repo,
+        tier,
+        mode,
+    }
+}
+
 fn parse_delegate_run_dir(p: &Path) -> (PathBuf, Option<String>, Option<String>) {
     let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let parent_is_review = p
@@ -3982,6 +4053,15 @@ fn running_agy_to_json(p: &RunningAgy) -> Value {
     }
     if let Some(ref round) = p.round {
         obj["round"] = json!(round);
+    }
+    if let Some(ref repo) = p.repo {
+        obj["repo"] = json!(repo);
+    }
+    if let Some(ref tier) = p.tier {
+        obj["tier"] = json!(tier);
+    }
+    if let Some(ref mode) = p.mode {
+        obj["mode"] = json!(mode);
     }
     if let Some(ref acct) = p.account {
         obj["account"] = json!(acct);
@@ -11802,6 +11882,117 @@ BadRow\tWeekly Limit Remaining\tnot-a-pct\t2026-11-30T00:00:00Z
     }
 
     #[test]
+    fn extract_running_agy_meta_resolves_role_tier_mode_and_repo() {
+        // 1. Standalone review run (`tier: "review"`) overrides default "author" to "review".
+        let review_meta = json!({
+            "name": "diff-audit",
+            "tier": "review",
+            "mode": "read-only",
+            "sourceRepo": "/home/u/ws/norvane",
+            "repo": "/home/u/ws/fallback",
+        });
+        let review = extract_running_agy_meta(&review_meta, Some("author".to_string()));
+        assert_eq!(review.run_name.as_deref(), Some("diff-audit"));
+        assert_eq!(review.role.as_deref(), Some("review"));
+        assert_eq!(review.tier.as_deref(), Some("review"));
+        assert_eq!(review.mode.as_deref(), Some("read-only"));
+        assert_eq!(review.repo.as_deref(), Some("norvane"));
+
+        // 2. Standalone scout run (`tier: "scout"`) overrides "author" to "scout"; `repo` basename extracted.
+        let scout_meta = json!({
+            "name": "map-cli",
+            "tier": "scout",
+            "mode": "read-only",
+            "repo": "/home/u/ws/pi-rust/",
+        });
+        let scout = extract_running_agy_meta(&scout_meta, Some("author".to_string()));
+        assert_eq!(scout.role.as_deref(), Some("scout"));
+        assert_eq!(scout.tier.as_deref(), Some("scout"));
+        assert_eq!(scout.mode.as_deref(), Some("read-only"));
+        assert_eq!(scout.repo.as_deref(), Some("pi-rust"));
+
+        // 3. Legacy read-only run without `tier` also maps to "scout" and falls back to `top`.
+        let ro_meta = json!({
+            "name": "legacy-ro",
+            "mode": "read-only",
+            "top": "/home/u/ws/aia-skills",
+        });
+        let ro = extract_running_agy_meta(&ro_meta, Some("author".to_string()));
+        assert_eq!(ro.role.as_deref(), Some("scout"));
+        assert_eq!(ro.tier, None);
+        assert_eq!(ro.mode.as_deref(), Some("read-only"));
+        assert_eq!(ro.repo.as_deref(), Some("aia-skills"));
+
+        // 4. Write run (`tier: "write"`) stays "author" and prefers `worktreeSource` over `sourceRepo`/`repo`.
+        let write_meta = json!({
+            "name": "fix-hook",
+            "tier": "write",
+            "mode": "write",
+            "worktreeSource": "/home/u/ws/primary-repo",
+            "sourceRepo": "/home/u/ws/secondary-repo",
+            "repo": "/home/u/ws/tertiary-repo",
+        });
+        let write = extract_running_agy_meta(&write_meta, Some("author".to_string()));
+        assert_eq!(write.role.as_deref(), Some("author"));
+        assert_eq!(write.tier.as_deref(), Some("write"));
+        assert_eq!(write.mode.as_deref(), Some("write"));
+        assert_eq!(write.repo.as_deref(), Some("primary-repo"));
+
+        // 5. Nested `worktree.source` works and built-in `reviewer` role is preserved.
+        let nested_wt_meta = json!({
+            "name": "write-with-wt",
+            "tier": "write",
+            "mode": "write",
+            "worktree": {"source": "/home/u/ws/wt-source-repo", "path": "/tmp/wt"},
+        });
+        let rev_round = extract_running_agy_meta(&nested_wt_meta, Some("reviewer".to_string()));
+        assert_eq!(rev_round.role.as_deref(), Some("reviewer"));
+        assert_eq!(rev_round.repo.as_deref(), Some("wt-source-repo"));
+        assert_eq!(rev_round.tier.as_deref(), Some("write"));
+        assert_eq!(rev_round.mode.as_deref(), Some("write"));
+
+        // 6. JSON serialization emits optional repo/tier/mode when Some and omits them when None.
+        let proc_with_meta = RunningAgy {
+            pid: 4242,
+            delegate_run: Some("20261130-230000-diff-audit".into()),
+            run_name: review.run_name,
+            role: review.role,
+            round: None,
+            repo: review.repo,
+            tier: review.tier,
+            mode: review.mode,
+            account: Some("alpha".into()),
+            is_overlay: true,
+            started_epoch: Some(1_700_000_000),
+            cmdline: "agy -p ...".into(),
+        };
+        let j = running_agy_to_json(&proc_with_meta);
+        assert_eq!(j["role"], "review");
+        assert_eq!(j["repo"], "norvane");
+        assert_eq!(j["tier"], "review");
+        assert_eq!(j["mode"], "read-only");
+
+        let bare_proc = RunningAgy {
+            pid: 4243,
+            delegate_run: None,
+            run_name: None,
+            role: None,
+            round: None,
+            repo: None,
+            tier: None,
+            mode: None,
+            account: None,
+            is_overlay: false,
+            started_epoch: None,
+            cmdline: "agy".into(),
+        };
+        let j_bare = running_agy_to_json(&bare_proc);
+        assert!(j_bare.get("repo").is_none());
+        assert!(j_bare.get("tier").is_none());
+        assert!(j_bare.get("mode").is_none());
+    }
+
+    #[test]
     fn cred_overlay_apply_env_anchors_toolchain_and_xdg_data_to_real_home() {
         let base = TempHome::create().unwrap();
         let real_home = base.path.join("home");
@@ -15153,6 +15344,9 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             run_name: None,
             role: None,
             round: None,
+            repo: None,
+            tier: None,
+            mode: None,
             account: None,
             is_overlay: false,
             started_epoch: None,

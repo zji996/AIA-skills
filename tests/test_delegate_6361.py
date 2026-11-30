@@ -22,6 +22,10 @@ import time
 import unittest
 from pathlib import Path
 
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
 import test_delegate as fixtures
 
 ROOT = Path(__file__).resolve().parent.parent

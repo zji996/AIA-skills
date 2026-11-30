@@ -338,7 +338,17 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--over-limit" if reply => o.over_limit = Some(v),
                 "--work" => o.work = Some(v),
                 "--card" if !reply => {
-                    if v.trim().is_empty() {
+                    let trimmed = v.trim();
+                    let opt_key = trimmed.split_once('=').map_or(trimmed, |(k, _)| k);
+                    if inline.is_none()
+                        && (trimmed.starts_with("--")
+                            || launch_valid_flags(reply, collect).contains(&opt_key))
+                    {
+                        return Err(format!(
+                            "--card requires a title (got option '{v}'); pass --card \"<title>\" or omit --card to auto-title"
+                        ));
+                    }
+                    if trimmed.is_empty() {
                         return Err("--card requires a non-empty title".into());
                     }
                     o.card = Some(v);
@@ -5607,6 +5617,26 @@ mod purpose_tests {
 
         // 5) Conflict & validation errors.
         assert!(parse_launch(&sv(&["--card", "   ", "task"]), false, false).is_err());
+        let err_prompt = parse_launch(&sv(&["--card", "--prompt", "task"]), false, false)
+            .err()
+            .expect("--card must reject --prompt as title");
+        assert_eq!(
+            err_prompt,
+            "--card requires a title (got option '--prompt'); pass --card \"<title>\" or omit --card to auto-title"
+        );
+        let err_prompt_file =
+            parse_launch(&sv(&["--card", "--prompt-file", "foo.md"]), false, false)
+                .err()
+                .expect("--card must reject --prompt-file as title");
+        assert_eq!(
+            err_prompt_file,
+            "--card requires a title (got option '--prompt-file'); pass --card \"<title>\" or omit --card to auto-title"
+        );
+        let err_worktree =
+            parse_launch(&sv(&["--card", "--worktree", "task"]), false, false)
+                .err()
+                .expect("--card must reject --worktree as title");
+        assert!(err_worktree.contains("--card requires a title (got option '--worktree')"));
         assert!(parse_launch(&sv(&["--card", "t", "--work", "W001", "task"]), false, false).is_err());
         assert!(parse_launch(&sv(&["--card", "t", "--no-card", "task"]), false, false).is_err());
         assert!(parse_launch(&sv(&["--card", "t", "--read-only", "task"]), false, false).is_err());

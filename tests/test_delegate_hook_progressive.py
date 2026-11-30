@@ -25,6 +25,10 @@ import time
 import unittest
 from pathlib import Path
 
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
 import test_delegate as fixtures
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -980,6 +984,108 @@ class DelegateHookProgressiveTests(unittest.TestCase):
                 extra_env={var: val},
             )
             self.assertEqual(json.loads(col_a.stdout), {}, f"agy failed colleague guard for {var}")
+
+    # ------------------------------------------------------------------
+    # H. Cross-repo non-blocking `work_ready` / `ready` isolation in `hook check`
+    # ------------------------------------------------------------------
+    def test_h_cross_repo_work_ready_does_not_block_check_but_stays_in_pending(self):
+        repo_cur = self.work / "pi-rust-sim"
+        repo_other = self.work / "norvane-sim"
+        for rp, fname in ((repo_cur, "a.txt"), (repo_other, "b.txt")):
+            rp.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(rp), "init", "-q"], check=True)
+            (rp / fname).write_text("v0\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(rp), "add", fname], check=True)
+            subprocess.run(
+                ["git", "-C", str(rp), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "init"],
+                check=True,
+            )
+        cur_sid = "agy-pi-rust"
+        other_sid = "agy-norvane"
+        dead_sid = "agy-dead"
+
+        sdir = self.state_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "sessions.json").write_text(
+            json.dumps({
+                cur_sid: {"lastSeenAt": iso_ago_mins(2), "repos": [str(repo_cur.resolve())]},
+                dead_sid: {"pid": 999999999, "lastSeenAt": iso_ago(48.0), "repos": [str(repo_other.resolve())]},
+            }),
+            encoding="utf-8",
+        )
+        (sdir / "cursors.json").write_text(
+            json.dumps({"callers": {cur_sid: {"seq": 1, "updatedAt": iso_ago_mins(2), "readRuns": {}}}}),
+            encoding="utf-8",
+        )
+        (sdir / "events.jsonl").write_text(
+            json.dumps({
+                "seq": 2,
+                "at": iso_ago_mins(2),
+                "run": "",
+                "repo": str(repo_other.resolve()),
+                "kind": "work_ready",
+                "payload": {"workId": "W346", "name": "norvane 就绪项"},
+            }, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        (sdir / "events.seq").write_text("2\n", encoding="utf-8")
+        self.write_work_jsonl([
+            {
+                "id": "W346",
+                "title": "norvane 就绪项",
+                "repo": str(repo_other.resolve()),
+                "state": "ready",
+                "brief": "docs/w346.md",
+                "caller": other_sid,
+                "createdAt": iso_ago_mins(2),
+                "updatedAt": iso_ago_mins(2),
+                "stateSince": iso_ago_mins(2),
+            },
+            {
+                "id": "W347",
+                "title": "norvane 陈旧就绪项",
+                "repo": str(repo_other.resolve()),
+                "state": "ready",
+                "brief": "docs/w347.md",
+                "caller": dead_sid,
+                "createdAt": iso_ago(48.0),
+                "updatedAt": iso_ago(48.0),
+                "stateSince": iso_ago(48.0),
+            },
+        ])
+
+        # With default cross-repo mode (`DELEGATE_STOP_HOOK_CURRENT_ONLY=0`),
+        # `hook check` in `repo_cur` must NOT block on `repo_other`'s non-blocking work_ready / ready.
+        chk = self.run_hook_check(
+            "agy",
+            {
+                "cwd": str(repo_cur),
+                "conversationId": cur_sid,
+                "continuationActive": False,
+                "terminationReason": "NO_TOOL_CALL",
+            },
+            extra_env={"DELEGATE_STOP_HOOK_CURRENT_ONLY": "0"},
+            cwd=repo_cur,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        self.assertEqual(json.loads(chk.stdout), {}, f"unexpected cross-repo block: {chk.stdout}")
+
+        # `hook pending` (global view) still surfaces both cross-repo items.
+        penv = self.clean_caller_env({
+            "DELEGATE_CALLER": cur_sid,
+            "DELEGATE_STOP_HOOK_CURRENT_ONLY": "0",
+        })
+        pend = subprocess.run(
+            [str(fixtures.DELEGATE), "hook", "pending"],
+            cwd=repo_cur,
+            capture_output=True,
+            text=True,
+            env=penv,
+            timeout=15,
+        )
+        self.assertEqual(pend.returncode, 0, pend.stderr)
+        self.assertIn("W346", pend.stdout)
+        self.assertIn("W347", pend.stdout)
 
 
 if __name__ == "__main__":

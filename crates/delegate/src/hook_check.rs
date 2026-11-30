@@ -4019,6 +4019,7 @@ fn evaluate_core(
         cwd,
         now,
         orphan_secs,
+        mode,
         current_only,
         allow_cross_session,
         &caller_id,
@@ -4250,7 +4251,12 @@ fn evaluate_core(
             let blocked_downstream =
                 work::blocked_downstream_in(&work_items, &[], std::slice::from_ref(&item.id));
             let is_blocking = !blocked_downstream.is_empty();
-            if !is_blocking && current_only && !current_repo_str.is_empty() && !item_is_current {
+            let is_own_item = !caller_id.is_empty() && item_caller == caller_id;
+            if !is_blocking
+                && !current_repo_str.is_empty()
+                && !item_is_current
+                && (current_only || (mode == EvalMode::Check && !is_own_item))
+            {
                 continue;
             }
             let caller_dead = !item_caller.is_empty() && !liveness.is_alive(item_caller);
@@ -4311,7 +4317,12 @@ fn evaluate_core(
             if age_secs < threshold_secs {
                 continue;
             }
-            if !is_blocking && current_only && !current_repo_str.is_empty() && !item_is_current {
+            let is_own_item = !caller_id.is_empty() && item_caller == caller_id;
+            if !is_blocking
+                && !current_repo_str.is_empty()
+                && !item_is_current
+                && (current_only || (mode == EvalMode::Check && !is_own_item))
+            {
                 continue;
             }
             let caller_dead = !item_caller.is_empty() && !liveness.is_alive(item_caller);
@@ -4386,7 +4397,11 @@ fn evaluate_core(
         if !idle_slot {
             continue;
         }
-        if current_only && !current_repo_str.is_empty() && !item_is_current {
+        let is_own_item = !caller_id.is_empty() && item_caller == caller_id;
+        if !current_repo_str.is_empty()
+            && !item_is_current
+            && (current_only || (mode == EvalMode::Check && !is_own_item))
+        {
             continue;
         }
         let mut is_orphan = false;
@@ -4555,6 +4570,26 @@ fn evaluate_core(
             let wait_secs = (now - primary.mtime_sec()).max(0);
             let wait_mins = (wait_secs / 60) as u64;
             let is_blocking = !blocked_downstream.is_empty();
+            let owns_drop = !caller_id.is_empty()
+                && drops.iter().any(|d| {
+                    d.matched_ids.iter().any(|qid| {
+                        work_by_id
+                            .get(qid.as_str())
+                            .is_some_and(|w| w.caller.trim() == caller_id)
+                    }) || d.sole_open_act_id.as_deref().is_some_and(|sid| {
+                        work_by_id
+                            .get(sid)
+                            .is_some_and(|w| w.caller.trim() == caller_id)
+                    })
+                });
+            if !is_blocking
+                && mode == EvalMode::Check
+                && !current_repo_str.is_empty()
+                && !drop_is_current
+                && !owns_drop
+            {
+                continue;
+            }
             let (priority_tier, category, category_label, stall_score) = if is_blocking {
                 (
                     2,
@@ -4741,6 +4776,7 @@ fn collect_unread_events(
     cwd: &str,
     now: i64,
     orphan_secs: f64,
+    mode: EvalMode,
     current_only: bool,
     allow_cross_session: bool,
     caller_id: &str,
@@ -4860,6 +4896,24 @@ fn collect_unread_events(
             .as_deref()
             .is_some_and(|cur| !ev_repo_norm.is_empty() && ev_repo_norm == cur);
         if current_only && current_repo_str.is_some() && !ev_is_current {
+            continue;
+        }
+        let is_non_run_event = run_id.is_empty()
+            || matches!(
+                kind,
+                "work_ready"
+                    | "work_defer_expired"
+                    | "work_stale"
+                    | "queue_paused"
+                    | "needs_attention"
+            );
+        if mode == EvalMode::Check
+            && current_repo_str.is_some()
+            && !ev_repo_norm.is_empty()
+            && !ev_is_current
+            && is_non_run_event
+            && !event_belongs_to_caller(&ev, caller_id, all_runs_by_id, work_by_id)
+        {
             continue;
         }
         if !run_id.is_empty() && !ev_is_current {
@@ -7223,6 +7277,278 @@ mod tests {
         assert_eq!(
             out_orphan.items[0].format_pending_line(),
             "[Colab 空转] Colab GPU 空转 6m (1.96 CU/h) · 下一步：delegate colab stop"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_hook_check_isolates_cross_repo_non_blocking_work_while_preserving_pending_own_same_repo_and_tier2() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-hook-cross-repo-isolation-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo_cur = dir.join("pi-rust");
+        let repo_other = dir.join("norvane");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(repo_cur.join(".git")).unwrap();
+        fs::create_dir_all(repo_other.join(".git")).unwrap();
+        let cur_str = fs::canonicalize(&repo_cur)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let other_str = fs::canonicalize(&repo_other)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let now = iso_epoch("2026-11-30T12:00:00Z").unwrap();
+        let two_min_ago = format_epoch(now - 120, false, "%Y-%m-%dT%H:%M:%SZ");
+        let two_days_ago = format_epoch(now - 48 * 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+        let one_hour_ago = format_epoch(now - 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        let ctrl_cur = "agy:sess-pi-rust";
+        let ctrl_other = "agy:sess-norvane";
+        let ctrl_dead = "agy:sess-dead";
+
+        // Current caller has used delegate in `repo_cur` so `allow_cross_session == true`.
+        write_json(
+            state.join("sessions.json"),
+            &json!({
+                ctrl_cur: {"lastSeenAt": two_min_ago, "repos": [cur_str]},
+                ctrl_dead: {"pid": 999999999u64, "lastSeenAt": two_days_ago, "repos": [other_str]},
+            }),
+        )
+        .unwrap();
+        write_json(
+            state.join("cursors.json"),
+            &json!({
+                "callers": {
+                    ctrl_cur: {"seq": 1, "updatedAt": two_min_ago, "readRuns": {}},
+                }
+            }),
+        )
+        .unwrap();
+
+        // Cross-repo non-blocking items in `norvane` owned by other/dead callers:
+        // - W346: unread `work_ready` event (other caller)
+        // - W347: stale ordinary `ready` item (dead caller, 48h old)
+        // - W348: non-blocking aged `verify` item (dead caller, 48h old)
+        // - W349: non-blocking `apply_conflict` item (dead caller)
+        let ev_w346 = json!({
+            "seq": 2,
+            "at": two_min_ago,
+            "run": "",
+            "repo": other_str,
+            "kind": "work_ready",
+            "payload": {"workId": "W346", "name": "norvane 就绪项"},
+        });
+        fs::write(state.join("events.jsonl"), format!("{ev_w346}\n")).unwrap();
+        fs::write(state.join("events.seq"), "2\n").unwrap();
+
+        let w346 = json!({
+            "id": "W346",
+            "title": "norvane 就绪项",
+            "repo": other_str,
+            "state": "ready",
+            "brief": "docs/w346.md",
+            "caller": ctrl_other,
+            "createdAt": two_min_ago,
+            "updatedAt": two_min_ago,
+            "stateSince": two_min_ago,
+        });
+        let w347 = json!({
+            "id": "W347",
+            "title": "norvane 陈旧就绪项",
+            "repo": other_str,
+            "state": "ready",
+            "brief": "docs/w347.md",
+            "caller": ctrl_dead,
+            "createdAt": two_days_ago,
+            "updatedAt": two_days_ago,
+            "stateSince": two_days_ago,
+        });
+        let w348 = json!({
+            "id": "W348",
+            "title": "norvane 非阻塞待闭环",
+            "repo": other_str,
+            "state": "verify",
+            "caller": ctrl_dead,
+            "createdAt": two_days_ago,
+            "updatedAt": two_days_ago,
+            "stateSince": two_days_ago,
+        });
+        let w349 = json!({
+            "id": "W349",
+            "title": "norvane 非阻塞冲突",
+            "repo": other_str,
+            "state": "attention",
+            "applyConflicts": ["lib.rs"],
+            "caller": ctrl_dead,
+            "createdAt": two_days_ago,
+            "updatedAt": two_days_ago,
+            "stateSince": two_days_ago,
+        });
+        fs::write(
+            state.join("work.jsonl"),
+            format!("{w346}\n{w347}\n{w348}\n{w349}\n"),
+        )
+        .unwrap();
+
+        let payload = json!({"cwd": cur_str, "session_id": ctrl_cur});
+
+        // 1. In EvalMode::Check (Stop hook), none of the other repo's non-blocking items block `pi-rust`.
+        let out_check = evaluate_core(&state, &cache, &payload, &cur_str, now, EvalMode::Check);
+        assert!(
+            out_check.items.is_empty(),
+            "EvalMode::Check must not block on cross-repo non-blocking items, got: {:?}",
+            out_check
+                .items
+                .iter()
+                .map(|i| (&i.category, &i.target_id))
+                .collect::<Vec<_>>()
+        );
+
+        // 2. In EvalMode::Pending (global view), all cross-repo items remain visible.
+        let out_pending = evaluate_core(&state, &cache, &payload, &cur_str, now, EvalMode::Pending);
+        assert!(
+            out_pending
+                .items
+                .iter()
+                .any(|i| i.category == "unread_event" && i.target_id == "W346"),
+            "EvalMode::Pending must keep cross-repo work_ready event visible"
+        );
+        assert!(
+            out_pending
+                .items
+                .iter()
+                .any(|i| i.category == "work_ready" && i.target_id == "W347"),
+            "EvalMode::Pending must keep cross-repo ready work item visible"
+        );
+        assert!(
+            out_pending
+                .items
+                .iter()
+                .any(|i| i.category == "work_verify" && i.target_id == "W348"),
+            "EvalMode::Pending must keep cross-repo non-blocking verify visible"
+        );
+        assert!(
+            out_pending
+                .items
+                .iter()
+                .any(|i| i.category == "work_apply_conflict" && i.target_id == "W349"),
+            "EvalMode::Pending must keep cross-repo non-blocking apply_conflict visible"
+        );
+
+        // 3. Add:
+        //    - W351: cross-repo `work_ready` created by `ctrl_cur` itself (must still surface in Check)
+        //    - W352: same-repo `work_ready` created by `ctrl_other` (must still surface in Check)
+        //    - W353 -> W354: cross-repo Tier 2 blocking `verify` (must penetrate in Check)
+        let ev_w351 = json!({
+            "seq": 3,
+            "at": two_min_ago,
+            "run": "",
+            "repo": other_str,
+            "kind": "work_ready",
+            "payload": {"workId": "W351", "name": "本会话建的跨仓项"},
+        });
+        let ev_w352 = json!({
+            "seq": 4,
+            "at": two_min_ago,
+            "run": "",
+            "repo": cur_str,
+            "kind": "work_ready",
+            "payload": {"workId": "W352", "name": "同仓另一会话就绪项"},
+        });
+        fs::write(
+            state.join("events.jsonl"),
+            format!("{ev_w346}\n{ev_w351}\n{ev_w352}\n"),
+        )
+        .unwrap();
+        fs::write(state.join("events.seq"), "4\n").unwrap();
+
+        let w351 = json!({
+            "id": "W351",
+            "title": "本会话建的跨仓项",
+            "repo": other_str,
+            "state": "ready",
+            "brief": "docs/w351.md",
+            "caller": ctrl_cur,
+            "createdAt": two_min_ago,
+            "updatedAt": two_min_ago,
+            "stateSince": two_min_ago,
+        });
+        let w352 = json!({
+            "id": "W352",
+            "title": "同仓另一会话就绪项",
+            "repo": cur_str,
+            "state": "ready",
+            "brief": "docs/w352.md",
+            "caller": ctrl_other,
+            "createdAt": two_min_ago,
+            "updatedAt": two_min_ago,
+            "stateSince": two_min_ago,
+        });
+        let w353 = json!({
+            "id": "W353",
+            "title": "norvane 卡链阻塞项",
+            "repo": other_str,
+            "state": "verify",
+            "caller": ctrl_dead,
+            "createdAt": one_hour_ago,
+            "updatedAt": one_hour_ago,
+            "stateSince": one_hour_ago,
+        });
+        let w354 = json!({
+            "id": "W354",
+            "title": "norvane 下游被挡项",
+            "repo": other_str,
+            "state": "waiting",
+            "waitOn": ["work_applied:W353"],
+            "caller": ctrl_dead,
+            "createdAt": one_hour_ago,
+            "updatedAt": one_hour_ago,
+            "stateSince": one_hour_ago,
+        });
+        fs::write(
+            state.join("work.jsonl"),
+            format!("{w346}\n{w347}\n{w348}\n{w349}\n{w351}\n{w352}\n{w353}\n{w354}\n"),
+        )
+        .unwrap();
+
+        let out_check2 = evaluate_core(&state, &cache, &payload, &cur_str, now, EvalMode::Check);
+        assert!(
+            !out_check2.items.iter().any(|i| i.target_id == "W346"),
+            "cross-repo other-caller W346 must stay filtered in Check"
+        );
+        assert!(
+            !out_check2.items.iter().any(|i| i.target_id == "W347"),
+            "cross-repo non-blocking ready W347 must stay filtered in Check"
+        );
+        assert!(
+            out_check2
+                .items
+                .iter()
+                .any(|i| i.category == "unread_event" && i.target_id == "W351"),
+            "caller's own cross-repo work_ready W351 must still surface in Check"
+        );
+        assert!(
+            out_check2
+                .items
+                .iter()
+                .any(|i| i.category == "unread_event" && i.target_id == "W352"),
+            "same-repo other-caller work_ready W352 must still surface in Check"
+        );
+        assert!(
+            out_check2
+                .items
+                .iter()
+                .any(|i| i.category == "stall_verify" && i.priority_tier == 2 && i.target_id == "W353"),
+            "cross-repo Tier 2 blocking stall_verify W353 must still penetrate in Check"
         );
 
         let _ = fs::remove_dir_all(&dir);

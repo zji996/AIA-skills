@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `delegate`：修复多仓与 CLI 三处问题——`hook check`（Stop hook）在 `EvalMode::Check` 下对非本仓非本会话的非 run 事件（`work_ready`/`work_defer_expired`/`work_stale`/`queue_paused`/`needs_attention`）与非阻塞工作项/交接投递按仓库隔离不再跨仓阻断（保持 `hook pending` 全局视野、Tier 2 卡链跨仓穿透、同仓多会话提醒与本会话跨仓任务不变）；`start --card` 无 `=` 内联值且后接 `--prompt` 等选项时 fail-closed 报错，防止把选项名误当卡片标题；`RunningAgy` 进程探测从 `meta.json` 补齐 `repo`（优先 `worktreeSource`/`worktree.source`/`sourceRepo`/`repo`/`top` 目录基名）、`tier`、`mode` 并按 `tier`/`mode` 修正只读运行的真实 `role`（`review`/`scout`）且向前兼容序列化输出。
 - `delegate`：新增 Colab 多账号手动切号命令 `delegate colab login <别名>`（透传 stdio 无超时完成 OAuth 后以 `700/600` 原子快照 `keyring_pass.cfg` 至 `~/.local/state/delegate/colab-accounts/<别名>/` 并记录余额，支持 `DELEGATE_COLAB_KEYRING_FILE`）、`delegate colab list [--json]`（列已存账号、激活标记、各号与多账号总余额并原子同步 `accounts` 至 `colab-status.json`，未配置退出 0）与 `delegate colab use <别名> [--force]`（切前强制校验 `Active assignments == 0` 防孤儿卡，原子替换 `keyring_pass.cfg` 后立刷 `colab usage`），同步更新帮助、bash 补全与命令参考；精简升级 `skills/delegate/SKILL.md`（压缩 frontmatter 描述近半、主体涵盖 `board --resume`/`--tier`/`--card`/`work add --after-applied`/`--map`/`land`/`colab` 并压缩至 45 行）。
 - `agent-handoff`：升级 `scripts/handoff-snapshot.sh` 与 `SKILL.md`——检测到 `delegate` 可用时优先采集 `delegate board --resume` 一屏推进链摘要（无 `delegate` 或不支持时优雅降级扫描本地 `.local/run/delegate/` 与 `.local/run/pi/`），存在本地 `colab-status.json` 且有活跃实例时显著标出防交接漏关机，并将旧 `delegate apply` 提示更新为 `delegate land`。
 - `iteration-speed`：在 `references/python.md` 补充通用「多端 GPU 算力分工与防空烧」参考（本地 GPU 排雷、云端按量 GPU 并发消融与 4 层防空烧护栏）。
