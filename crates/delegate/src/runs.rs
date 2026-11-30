@@ -1985,6 +1985,8 @@ pub fn index_meta(run: &Path) -> Value {
     let sum = json(run.join("summary.json"));
     let cont = continues_conversation_from(run, &meta, &st, &sum);
     json!({
+        "parent": s(&meta, "parent"),
+        "caller": s(&meta, "caller"),
         "resultReadAt": s(&meta, "resultReadAt"),
         "delivered": run.join(".delivered").exists(),
         "truncated": run.join(".truncated").exists(),

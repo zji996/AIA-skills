@@ -77,7 +77,7 @@ pub fn ahead(meta: &Value) -> usize {
 pub fn enter(run: &Path, meta: &mut Value) -> Res<()> {
     meta["queuedNs"] = json!(now_ns() as u64);
     meta["queuedAt"] = json!(iso());
-    write_json(run.join("meta.json"), meta)?;
+    write_meta_preserving_caller(run, meta)?;
     update(run, "总路数 / machine capacity", ahead(meta))
 }
 pub fn update(run: &Path, reason: &str, ahead: usize) -> Res<()> {

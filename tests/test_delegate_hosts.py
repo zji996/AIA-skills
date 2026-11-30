@@ -619,6 +619,84 @@ class DelegateHostsTests(unittest.TestCase):
             f"non-git ancestor dir in sessions.repos must not penetrate child git repo_b: {res.stdout}",
         )
 
+    def test_agy_stop_hook_prevents_infinite_consecutive_blocks_without_continuation_active(self):
+        repo = self.repo({"a.txt": "v0\n"})
+        conv_id = "agy-loop-guard-conv"
+        sdir = self.state_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        old_ts = "2020-01-01T00:00:00Z"
+        # Seed 3 aged Tier 7 work_missing_brief items belonging to `conv_id`.
+        work_lines = [
+            json.dumps({
+                "id": f"W00{i}",
+                "title": f"缺说明项{i}",
+                "repo": str(repo.resolve()),
+                "state": "ready",
+                "caller": conv_id,
+                "createdAt": old_ts,
+                "updatedAt": old_ts,
+                "stateSince": old_ts,
+            })
+            for i in (1, 2, 3)
+        ]
+        (sdir / "work.jsonl").write_text("\n".join(work_lines) + "\n", encoding="utf-8")
+        (sdir / "sessions.json").write_text(
+            json.dumps({conv_id: {"lastSeenAt": "2099-01-01T00:00:00Z", "repos": [str(repo.resolve())]}}),
+            encoding="utf-8",
+        )
+
+        hook_env = {
+            **self.clean_env(),
+            "DELEGATE_STOP_HOOK_WAITERS": "",
+            "DELEGATE_STOP_HOOK_PROCS": "",
+            "DELEGATE_STOP_HOOK_CURRENT_ONLY": "1",
+        }
+        turn1_payload = json.dumps({
+            "cwd": str(repo),
+            "conversationId": conv_id,
+            "lastUserInput": "汇报工作状态",
+            "terminationReason": "NO_TOOL_CALL",
+        })
+
+        # 1) First Stop in turn 1 blocks on W001 (even with continuationActive omitted).
+        r1 = self.run_delegate(["hook", "check", "--format", "agy"], repo, hook_env, stdin=turn1_payload)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        d1 = json.loads(r1.stdout)
+        self.assertEqual(d1["decision"], "continue")
+        self.assertIn("[W001]", d1["reason"])
+
+        # 2) Second Stop in same turn (agy omitted continuationActive & executionNum) MUST allow `{}`
+        #    and NOT burn W002's remind cooldown!
+        r2 = self.run_delegate(["hook", "check", "--format", "agy"], repo, hook_env, stdin=turn1_payload)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(json.loads(r2.stdout), {})
+        remind_doc = json.loads((sdir / "work-remind.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(remind_doc.keys()), {"W001"})
+
+        # 3) Next user turn (`lastUserInput` changed, and prior allow cleared guard) blocks on W002.
+        turn2_payload = json.dumps({
+            "cwd": str(repo),
+            "conversationId": conv_id,
+            "lastUserInput": "继续处理下一件事",
+            "terminationReason": "NO_TOOL_CALL",
+        })
+        r3 = self.run_delegate(["hook", "check", "--format", "agy"], repo, hook_env, stdin=turn2_payload)
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        d3 = json.loads(r3.stdout)
+        self.assertEqual(d3["decision"], "continue")
+        self.assertIn("[W002]", d3["reason"])
+
+        # 4) executionNum > 0 also immediately allows `{}` (even without continuationActive).
+        exec_payload = json.dumps({
+            "cwd": str(repo),
+            "conversationId": conv_id,
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+        })
+        r4 = self.run_delegate(["hook", "check", "--format", "agy"], repo, hook_env, stdin=exec_payload)
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertEqual(json.loads(r4.stdout), {})
+
 
 if __name__ == "__main__":
     unittest.main()

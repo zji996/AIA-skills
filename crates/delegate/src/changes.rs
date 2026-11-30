@@ -680,7 +680,7 @@ pub fn record(meta: &mut Value, run: &Path) -> Option<(Vec<Value>, Value)> {
             }
         }
         if meta_changed {
-            let _ = write_json(run.join("meta.json"), meta);
+            let _ = write_meta_preserving_caller(run, meta);
         }
         crate::refs::pin_slot(run, meta, "net-base", &nb.commit);
         if advanced {

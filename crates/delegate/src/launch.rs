@@ -4728,7 +4728,7 @@ pub fn launch(
         } else {
             "starting"
         };
-        let initial_status = json!({
+        let mut initial_status = json!({
             "run": meta["run"],
             "name": meta["name"],
             "state": initial_state,
@@ -4736,6 +4736,12 @@ pub fn launch(
             "mode": meta["mode"],
             "dir": run.to_string_lossy(),
         });
+        for key in ["parent", "caller", "workId"] {
+            let val = s(&meta, key).trim();
+            if !val.is_empty() {
+                initial_status[key] = json!(val);
+            }
+        }
         crate::index::upsert_run_locked(
             &slots,
             &run,

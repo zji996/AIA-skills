@@ -4849,7 +4849,7 @@ fn emit_reconcile_events_and_dispatch(
         } else {
             None
         };
-        let res = dispatch_work_auto(item, ad, &target_repo);
+        let res = dispatch_work_auto(state, item, ad, &target_repo);
         if let Some(d) = shadow_hold {
             let run_id = res.as_deref().unwrap_or("");
             let _ = events::emit_in(
@@ -4952,7 +4952,7 @@ fn emit_reconcile_events_and_dispatch(
         } else {
             None
         };
-        let res = dispatch_work_auto(item, ad, &target_repo);
+        let res = dispatch_work_auto(state, item, ad, &target_repo);
         if let Some(d) = shadow_hold {
             let run_id = res.as_deref().unwrap_or("");
             let _ = events::emit_in(
@@ -5042,7 +5042,37 @@ fn emit_reconcile_events_and_dispatch(
     dispatched
 }
 
-fn dispatch_work_auto(item: &WorkItem, ad: &AutoDispatch, target_repo: &str) -> Res<String> {
+/// Decide whether `dispatch_work_auto` should override `DELEGATE_CALLER` for the spawned
+/// `delegate start` process.
+/// - Returns `None` to let the child naturally inherit the current triggering process's
+///   caller environment (preserving `ANTIGRAVITY_CONVERSATION_ID` / `callerSource`, etc.)
+///   whenever there is an active current caller and `stored_caller` is empty, identical to
+///   the current caller, or no longer alive.
+/// - Returns `Some(stored_caller)` to preserve a distinct, still-alive initiator caller
+///   (or when the triggering process itself has no caller).
+fn resolve_auto_dispatch_caller_env_with<'a>(
+    stored_caller: &'a str,
+    current_caller: Option<&str>,
+    is_alive: impl FnOnce(&str) -> bool,
+) -> Option<&'a str> {
+    let stored = stored_caller.trim();
+    if stored.is_empty() {
+        return None;
+    }
+    if let Some(cur) = current_caller.map(str::trim).filter(|c| !c.is_empty()) {
+        if stored == cur || !is_alive(stored) {
+            return None;
+        }
+    }
+    Some(stored)
+}
+
+fn dispatch_work_auto(
+    state: &Path,
+    item: &WorkItem,
+    ad: &AutoDispatch,
+    target_repo: &str,
+) -> Res<String> {
     let mut cmd = Command::new(script());
     cmd.arg("start")
         .arg("--json")
@@ -5099,13 +5129,18 @@ fn dispatch_work_auto(item: &WorkItem, ad: &AutoDispatch, target_repo: &str) -> 
             cmd.env_remove("PI_DELEGATE_RUNS");
         }
     }
-    let effective_caller = if !ad.caller.is_empty() {
+    let stored_caller = if !ad.caller.is_empty() {
         ad.caller.as_str()
     } else {
         item.caller.as_str()
     };
-    if !effective_caller.is_empty() {
-        cmd.env("DELEGATE_CALLER", effective_caller);
+    let cur_caller = caller();
+    if let Some(override_caller) = resolve_auto_dispatch_caller_env_with(
+        stored_caller,
+        cur_caller.as_deref(),
+        |c| crate::hook_check::is_caller_alive_in(state, c),
+    ) {
+        cmd.env("DELEGATE_CALLER", override_caller);
     }
     let out = cmd.output().map_err(|e| format!("spawn delegate start: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -16487,6 +16522,76 @@ mod tests {
                 .is_some_and(|m| m.contains("crates/demo-tui/src/ui.rs") && !m.contains("等 2 处")),
             "duplicate absolute path should be deduplicated, got: {w_dup_abs:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_dispatch_caller_switches_from_dead_caller_to_current_and_preserves_live_caller() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-work-auto-caller-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        let now = iso_epoch("2026-11-30T10:00:00Z").unwrap();
+        let fresh_ts = format_epoch(now - 60, false, "%Y-%m-%dT%H:%M:%SZ");
+        let stale_ts = format_epoch(now - 12 * 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        // Dead PID, expired timestamp, superseded same-harness session, and live recent session.
+        write_json(
+            state.join("sessions.json"),
+            &json!({
+                "dead-claude-pid": { "pid": 999999999u64, "lastSeenAt": fresh_ts },
+                "expired-claude-ts": { "lastSeenAt": stale_ts },
+                "superseded-same-harness": { "pid": 4242u64, "startTicks": 7777u64, "lastSeenAt": fresh_ts },
+                "live-agy-orig": { "lastSeenAt": fresh_ts },
+            }),
+        )
+        .unwrap();
+
+        let check = |stored: &str, cur: Option<&str>, harness: Option<(u32, u64)>| {
+            let cur_str = cur.unwrap_or("");
+            resolve_auto_dispatch_caller_env_with(stored, cur, |c| {
+                crate::hook_check::is_caller_alive_in_at(&state, c, now, cur_str, harness)
+            })
+            .map(str::to_string)
+        };
+
+        // 1) Dead PID stored caller + active agy caller -> returns None (inherit agy env & callerSource).
+        assert_eq!(check("dead-claude-pid", Some("agy-new-conv"), None), None);
+
+        // 2) Expired timestamp stored caller (> orphan timeout) + active agy caller -> switches to current.
+        assert_eq!(check("expired-claude-ts", Some("agy-new-conv"), None), None);
+
+        // 3) Unknown caller not in sessions.json / cursors.json -> switches to current.
+        assert_eq!(check("never-seen-claude-9999", Some("agy-new-conv"), None), None);
+
+        // 4) Superseded in same harness (e.g. /clear or new conv in same process) -> switches to current.
+        assert_eq!(
+            check("superseded-same-harness", Some("agy-new-conv"), Some((4242, 7777))),
+            None
+        );
+
+        // 5) Live distinct initiator caller -> preserved via explicit DELEGATE_CALLER.
+        assert_eq!(
+            check("live-agy-orig", Some("other-closer"), None),
+            Some("live-agy-orig".to_string())
+        );
+
+        // 6) Stored caller matches current caller -> returns None (preserve native callerSource).
+        assert_eq!(check("live-agy-orig", Some("live-agy-orig"), None), None);
+
+        // 7) No active current caller -> falls back to stored caller.
+        assert_eq!(
+            check("dead-claude-pid", None, None),
+            Some("dead-claude-pid".to_string())
+        );
+
+        // 8) Empty stored caller -> returns None.
+        assert_eq!(check("", Some("agy-new-conv"), None), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

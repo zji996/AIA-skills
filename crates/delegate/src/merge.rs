@@ -1867,7 +1867,7 @@ pub fn command(args: &[String]) -> Res<i32> {
     } else {
         1
     };
-    write_json(merge_run.join("meta.json"), &meta)?;
+    write_meta_preserving_caller(&merge_run, &mut meta)?;
     write_json(merge_run.join("summary.json"), &sum)?;
     write(merge_run.join("exit_code"), format!("{exit_code}\n"))?;
     refs::pin_run(&merge_run, &meta);

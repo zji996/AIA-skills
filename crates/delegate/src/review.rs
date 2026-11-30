@@ -3667,7 +3667,7 @@ pub fn run_accept_and_review(
     {
         if s(meta, "reviewAgyAccount").is_empty() {
             meta["reviewAgyAccount"] = json!(acct);
-            let _ = write_json(run.join("meta.json"), meta);
+            let _ = write_meta_preserving_caller(run, meta);
         }
     }
 

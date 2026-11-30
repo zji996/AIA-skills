@@ -783,6 +783,31 @@ pub fn write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> Res<()> {
 pub fn write_json(path: impl AsRef<Path>, val: &Value) -> Res<()> {
     atomic_write(path, format!("{val}\n"))
 }
+
+/// Write `<run>/meta.json` while preserving `caller` and `callerSource` if they were
+/// updated on disk by another command (e.g. `delegate adopt` on a running run), syncing
+/// the newer on-disk values back into the in-memory `meta` before writing.
+pub fn write_meta_preserving_caller(run: &Path, meta: &mut Value) -> Res<()> {
+    let path = run.join("meta.json");
+    let disk = json(&path);
+    if disk.is_object() {
+        let disk_caller = s(&disk, "caller").trim().to_string();
+        let mem_caller = s(meta, "caller").trim().to_string();
+        let disk_source = s(&disk, "callerSource").trim().to_string();
+        let mem_source = s(meta, "callerSource").trim().to_string();
+        if !disk_caller.is_empty() && disk_caller != mem_caller {
+            meta["caller"] = serde_json::json!(disk_caller);
+            if !disk_source.is_empty() {
+                meta["callerSource"] = serde_json::json!(disk_source);
+            } else if let Some(obj) = meta.as_object_mut() {
+                obj.remove("callerSource");
+            }
+        } else if !disk_source.is_empty() && disk_source != mem_source {
+            meta["callerSource"] = serde_json::json!(disk_source);
+        }
+    }
+    write_json(&path, meta)
+}
 pub fn append(path: impl AsRef<Path>, data: &str) -> Res<()> {
     OpenOptions::new()
         .create(true)

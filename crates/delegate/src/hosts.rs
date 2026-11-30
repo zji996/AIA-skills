@@ -259,7 +259,7 @@ pub const CONTROLLERS: [HostSpec; 4] = [
         name: "Antigravity CLI (agy)",
         detect_env: &["ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID"],
         detect_env_prefixes: &["ANTIGRAVITY_"],
-        detect_payload: &["conversationId", "continuationActive", "terminationReason", "toolCall"],
+        detect_payload: &["conversationId", "continuationActive", "executionNum", "terminationReason", "toolCall"],
         caller_env: &["ANTIGRAVITY_CONVERSATION_ID"],
         caller_payload_keys: &["conversationId"],
         process_names: &["agy", "antigravity"],
@@ -507,6 +507,7 @@ pub fn detect_host_with(
     // Supported hosts (payload first, then env)
     if payload_has_present_key(payload, "conversationId")
         || payload.get("continuationActive").is_some()
+        || payload.get("executionNum").is_some()
         || payload_has_present_key(payload, "terminationReason")
         || payload.get("toolCall").is_some_and(Value::is_object)
         || is_antigravity_agent_with(&get_env)

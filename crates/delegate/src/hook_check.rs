@@ -23,6 +23,11 @@ pub const DEFAULT_STALE_READY_HOURS: f64 = 8.0;
 pub const DEFAULT_MISSING_BRIEF_GRACE_HOURS: f64 = 1.0;
 pub const DEFAULT_REMIND_COOLDOWN_HOURS: f64 = 6.0;
 pub const DEFAULT_ORPHAN_TAKEOVER_HOURS: f64 = 6.0;
+pub const NEW_CALLER_EVENT_WINDOW_SECS: i64 = 24 * 3600;
+pub const NEW_CALLER_MAX_SEQ_LAG: u64 = 500;
+pub const DEFAULT_AGY_STOP_LOOP_WINDOW_SECS: i64 = 180;
+pub const AGY_STOP_SAME_INPUT_WINDOW_SECS: i64 = 30 * 60;
+pub const DEFAULT_AGY_STOP_MAX_BLOCKS: u64 = 1;
 pub const DEFAULT_STALL_PENETRATE_MINUTES: f64 = 30.0;
 pub const DEFAULT_STALL_VERIFY_MINUTES: f64 = 30.0;
 pub const TITLE_MAX_CHARS: usize = 40;
@@ -141,7 +146,15 @@ pub fn classify_pending_runs(runs: &[Value]) -> Vec<String> {
         if rid.is_empty() {
             continue;
         }
-        let superseded = parents.contains(rid);
+        let replied_by = s(obj, "repliedBy").trim();
+        let superseded = parents.contains(rid)
+            || (!replied_by.is_empty()
+                && by_id.get(replied_by).is_none_or(|child| {
+                    !matches!(
+                        s(child, "state"),
+                        "stopped" | "crashed" | "malformed" | "launch_failed"
+                    )
+                }));
         let state = s(obj, "state");
         let mode = s(obj, "mode");
         let applied = b(obj, "applied") || !s(obj, "appliedAt").trim().is_empty();
@@ -273,10 +286,18 @@ fn bool_or_true_str(v: &Value) -> bool {
             .is_some_and(|st| st.trim().eq_ignore_ascii_case("true"))
 }
 
+fn positive_u64(v: &Value) -> bool {
+    v.as_u64().is_some_and(|n| n > 0)
+        || v.as_i64().is_some_and(|n| n > 0)
+        || v.as_str()
+            .and_then(|st| st.trim().parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+}
+
 /// Entry guards evaluated BEFORE touching disk:
 /// - Colleague env (`PI_DELEGATE_ACTIVE`, `DELEGATE_AGENT`, `DELEGATE_RUN_DIR`) -> allow
 /// - Unsupported / external host (Cursor, Kilo, or unrecognized foreign payload) -> allow
-/// - Loop guard (`stop_hook_active` or `continuationActive`) -> allow
+/// - Loop guard (`stop_hook_active`, `continuationActive`/`continuation_active`, or `executionNum`/`execution_num` > 0) -> allow
 /// - `agy` `terminationReason` non-empty and != `"NO_TOOL_CALL"` -> allow
 pub fn check_entry_guards(payload: &Value, format: HookFormat) -> Option<&'static str> {
     check_entry_guards_with(payload, format, env_nonempty)
@@ -307,6 +328,9 @@ fn check_entry_guards_with(
     }
     if bool_or_true_str(&payload["stop_hook_active"])
         || bool_or_true_str(&payload["continuationActive"])
+        || bool_or_true_str(&payload["continuation_active"])
+        || positive_u64(&payload["executionNum"])
+        || positive_u64(&payload["execution_num"])
     {
         return Some("loop");
     }
@@ -663,7 +687,16 @@ fn overlay_index_meta(cand: &mut Value, idx_meta: &Value, rdir: Option<&Path>) {
     if !idx_meta.is_object() {
         return;
     }
-    for key in ["resultReadAt", "appliedAt", "repliedAt", "repliedBy", "scoutAdoptedBy"] {
+    for key in [
+        "parent",
+        "caller",
+        "resultReadAt",
+        "appliedAt",
+        "repliedAt",
+        "repliedBy",
+        "scoutAdoptedBy",
+        "workClosedAt",
+    ] {
         let val = s(idx_meta, key).trim();
         if !val.is_empty() && s(cand, key).trim().is_empty() {
             cand[key] = json!(val);
@@ -950,13 +983,26 @@ fn fetch_status(runs_dir: &Path, index_runs: &HashMap<String, Value>, now: i64) 
                     }
                     overlay_sign_status(&rdir, &mut cand);
                     if matches!(st.as_str(), "running" | "starting" | "waiting" | "queued" | "scouting")
-                        && !b(&cand, "isMerge")
                     {
-                        let meta = json(rdir.join("meta.json"));
-                        if b(&meta, "isMerge") {
-                            cand["isMerge"] = json!(true);
-                            if meta["merge"].is_object() {
-                                cand["merge"] = meta["merge"].clone();
+                        let need_meta = !b(&cand, "isMerge")
+                            || s(&cand, "parent").trim().is_empty()
+                            || s(&cand, "caller").trim().is_empty()
+                            || s(&cand, "workId").trim().is_empty();
+                        if need_meta {
+                            let meta = json(rdir.join("meta.json"));
+                            if meta.is_object() {
+                                if !b(&cand, "isMerge") && b(&meta, "isMerge") {
+                                    cand["isMerge"] = json!(true);
+                                    if meta["merge"].is_object() {
+                                        cand["merge"] = meta["merge"].clone();
+                                    }
+                                }
+                                for key in ["parent", "caller", "workId"] {
+                                    let val = s(&meta, key).trim();
+                                    if !val.is_empty() && s(&cand, key).trim().is_empty() {
+                                        cand[key] = json!(val);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1612,6 +1658,46 @@ impl CallerLivenessChecker {
             Some(ts) => ((self.now - ts) as f64) >= self.orphan_secs,
         }
     }
+}
+
+/// Shared caller liveness check backed by `<state>/sessions.json`, `<state>/cursors.json`,
+/// `/proc`, and `DELEGATE_ORPHAN_TAKEOVER_HOURS` (same predicate used by the Stop hook).
+pub(crate) fn is_caller_alive_in_at(
+    state: &Path,
+    orig_caller: &str,
+    now: i64,
+    cur_caller: &str,
+    cur_harness: Option<(u32, u64)>,
+) -> bool {
+    if orig_caller.is_empty() {
+        return false;
+    }
+    let orphan_secs = parse_pos_f64_env(
+        "DELEGATE_ORPHAN_TAKEOVER_HOURS",
+        DEFAULT_ORPHAN_TAKEOVER_HOURS,
+    ) * 3600.0;
+    let cursors_doc = json(state.join("cursors.json"));
+    let mut checker = CallerLivenessChecker::new(
+        state,
+        cursors_doc,
+        now,
+        orphan_secs,
+        cur_caller.to_string(),
+        cur_harness,
+        String::new(),
+        String::new(),
+    );
+    checker.is_alive(orig_caller)
+}
+
+pub(crate) fn is_caller_alive_in(state: &Path, orig_caller: &str) -> bool {
+    let (cur_caller, cur_source) = caller_source()
+        .map(|(id, src)| (id, src.to_string()))
+        .unwrap_or_default();
+    let cur_harness =
+        find_session_harness_pid((!cur_source.is_empty()).then_some(cur_source.as_str()))
+            .map(|(p, t, _)| (p, t));
+    is_caller_alive_in_at(state, orig_caller, epoch() as i64, &cur_caller, cur_harness)
 }
 
 fn read_locked_inodes() -> Option<HashSet<(u32, u32, u64)>> {
@@ -3501,7 +3587,7 @@ fn evaluate_core(
         for orig_obj in items {
             let mut obj = orig_obj.clone();
             let rid = s(&obj, "run").to_string();
-            if rid.is_empty() || parents.contains(&rid) {
+            if rid.is_empty() || parents.contains(&rid) || replied_parents.contains(&rid) {
                 continue;
             }
             let st = s(&obj, "state").to_string();
@@ -3511,12 +3597,26 @@ fn evaluate_core(
             let is_adopted_scout =
                 !s(&obj, "scoutAdoptedBy").trim().is_empty() || b(&obj, "scoutAdopted");
             let is_work_closed = !s(&obj, "workClosedAt").trim().is_empty();
-            let is_replied =
-                !s(&obj, "repliedAt").trim().is_empty() || is_adopted_scout || is_work_closed;
+            let replied_by = s(&obj, "repliedBy").trim();
+            let is_replied_by_other = !replied_by.is_empty()
+                && all_runs_by_id.get(replied_by).is_none_or(|child| {
+                    !matches!(
+                        s(child, "state"),
+                        "stopped" | "crashed" | "malformed" | "launch_failed"
+                    )
+                });
+            let is_replied = !s(&obj, "repliedAt").trim().is_empty()
+                || !replied_by.is_empty()
+                || is_adopted_scout
+                || is_work_closed;
             let is_question = b(&obj, "question") && !is_replied;
             let is_active_state =
                 matches!(st.as_str(), "running" | "waiting" | "starting" | "queued" | "scouting");
-            if is_cleaned || is_applied || is_adopted_scout || (is_work_closed && !is_active_state)
+            if is_cleaned
+                || is_applied
+                || is_adopted_scout
+                || is_replied_by_other
+                || (is_work_closed && !is_active_state)
             {
                 continue;
             }
@@ -3822,6 +3922,7 @@ fn evaluate_core(
         cache,
         cwd,
         now,
+        orphan_secs,
         current_only,
         allow_cross_session,
         &caller_id,
@@ -4263,7 +4364,10 @@ fn evaluate_core(
     //     - Tier 3 otherwise (grouped per repository, 1 summary item per repo)
     // ------------------------------------------------------------------
     {
-        let cursor_entry = if !caller_id.is_empty() && cursors_doc["callers"][&caller_id].is_object() {
+        let has_caller_cursor =
+            !caller_id.is_empty() && cursors_doc["callers"][&caller_id].is_object();
+        let is_new_caller = !caller_id.is_empty() && !has_caller_cursor;
+        let cursor_entry = if has_caller_cursor {
             &cursors_doc["callers"][&caller_id]
         } else if cursors_doc["default"].is_object() {
             &cursors_doc["default"]
@@ -4271,6 +4375,13 @@ fn evaluate_core(
             &Value::Null
         };
         let cursor_seq = cursor_entry["seq"].as_u64().unwrap_or(0);
+        let new_caller_window_secs =
+            (orphan_secs as i64).saturating_add(18 * 3600).max(NEW_CALLER_EVENT_WINDOW_SECS);
+        let new_caller_alert_floor = if is_new_caller {
+            new_caller_event_floors(&cursors_doc, crate::events::latest_seq_in(state)).1
+        } else {
+            cursor_seq
+        };
         let drop_snap = crate::owner_drop::inspect_readonly(state, &work_items, current_repo.as_deref());
         let mut by_repo: BTreeMap<String, Vec<crate::owner_drop::PendingDrop>> = BTreeMap::new();
         for d in drop_snap.pending {
@@ -4278,6 +4389,13 @@ fn evaluate_core(
                 continue;
             }
             if d.seen_seq > 0 && d.seen_seq <= cursor_seq {
+                continue;
+            }
+            if is_new_caller
+                && d.seen_seq > 0
+                && d.seen_seq <= new_caller_alert_floor
+                && (now - d.mtime_sec()) >= new_caller_window_secs
+            {
                 continue;
             }
             let drop_repo_norm = norm_path_str(&d.repo);
@@ -4424,12 +4542,66 @@ fn evaluate_core(
     }
 }
 
+/// Compute `(non_own_seq_floor, non_own_alert_seq_floor)` for a caller not yet recorded in
+/// `cursors["callers"]`.
+/// - `non_own_seq_floor`: baseline floor for non-own events (`default.seq`, lifted to
+///   `latest_seq - NEW_CALLER_MAX_SEQ_LAG` when `default.seq` lags far behind `events.jsonl`).
+/// - `non_own_alert_seq_floor`: floor for non-own non-delivery alerts (`work_ready`,
+///   `queue_paused`, `needs_attention`, etc., which emit `delegate events --since`), also lifted
+///   to the highest cursor among existing callers so a new session does not inherit ancient
+///   alerts already read by prior sessions when `default` stayed frozen at an old seq.
+fn new_caller_event_floors(cursors_doc: &Value, latest_seq: u64) -> (u64, u64) {
+    let default_seq = cursors_doc["default"]["seq"].as_u64().unwrap_or(0);
+    let tail_floor = latest_seq.saturating_sub(NEW_CALLER_MAX_SEQ_LAG);
+    let non_own_seq_floor = default_seq.max(tail_floor);
+    let max_other_caller_seq = cursors_doc["callers"]
+        .as_object()
+        .map(|m| {
+            m.values()
+                .filter_map(|v| v["seq"].as_u64())
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let non_own_alert_seq_floor = non_own_seq_floor.max(max_other_caller_seq);
+    (non_own_seq_floor, non_own_alert_seq_floor)
+}
+
+fn event_belongs_to_caller(
+    ev: &Value,
+    caller_id: &str,
+    all_runs_by_id: &HashMap<String, Value>,
+    work_by_id: &HashMap<String, &WorkItem>,
+) -> bool {
+    if caller_id.is_empty() {
+        return false;
+    }
+    let rid = s(ev, "run").trim();
+    if !rid.is_empty() {
+        if let Some(ro) = all_runs_by_id.get(rid) {
+            if get_run_caller_readonly(ro) == caller_id {
+                return true;
+            }
+        }
+    }
+    let wid = s(&ev["payload"], "workId").trim();
+    if !wid.is_empty() {
+        if let Some(w) = work_by_id.get(wid) {
+            if w.caller.trim() == caller_id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_unread_events(
     state: &Path,
     cache: &Path,
     cwd: &str,
     now: i64,
+    orphan_secs: f64,
     current_only: bool,
     allow_cross_session: bool,
     caller_id: &str,
@@ -4450,7 +4622,9 @@ fn collect_unread_events(
         return;
     };
 
-    let entry = if !caller_id.is_empty() && cursors_doc["callers"][caller_id].is_object() {
+    let has_caller_cursor = !caller_id.is_empty() && cursors_doc["callers"][caller_id].is_object();
+    let is_new_caller = !caller_id.is_empty() && !has_caller_cursor;
+    let entry = if has_caller_cursor {
         &cursors_doc["callers"][caller_id]
     } else if cursors_doc["default"].is_object() {
         &cursors_doc["default"]
@@ -4458,6 +4632,14 @@ fn collect_unread_events(
         &Value::Null
     };
     let cursor_seq = entry["seq"].as_u64().unwrap_or(0);
+    let (new_caller_non_own_floor, new_caller_alert_floor) = if is_new_caller {
+        new_caller_event_floors(cursors_doc, crate::events::latest_seq_in(state))
+    } else {
+        (cursor_seq, cursor_seq)
+    };
+    let new_caller_window_secs =
+        (orphan_secs as i64).saturating_add(18 * 3600).max(NEW_CALLER_EVENT_WINDOW_SECS);
+    let new_caller_cutoff_ts = now.saturating_sub(new_caller_window_secs);
     let mut read_runs: HashMap<String, u64> = HashMap::new();
     if let Some(rr) = entry["readRuns"].as_object() {
         for (k, v) in rr {
@@ -4486,7 +4668,7 @@ fn collect_unread_events(
         let Some(seq) = ev["seq"].as_u64() else {
             continue;
         };
-        if seq <= cursor_seq {
+        if !is_new_caller && seq <= cursor_seq {
             continue;
         }
         let kind = s(&ev, "kind");
@@ -4517,6 +4699,22 @@ fn collect_unread_events(
             || (kind == "review_verdict" && s(pl, "verdict") == "NEEDS_CONTROLLER");
         if !is_alert {
             continue;
+        }
+        if is_new_caller && !event_belongs_to_caller(&ev, caller_id, all_runs_by_id, work_by_id) {
+            let is_run_delivery_or_question =
+                matches!(kind, "delivered" | "failed" | "rejected" | "question")
+                    && !run_id.is_empty();
+            let floor = if is_run_delivery_or_question {
+                new_caller_non_own_floor
+            } else {
+                new_caller_alert_floor
+            };
+            if seq <= floor {
+                continue;
+            }
+            if iso_epoch(s(&ev, "at")).is_some_and(|ts| ts < new_caller_cutoff_ts) {
+                continue;
+            }
         }
         let ev_repo_norm = norm_path_str(s(&ev, "repo"));
         let ev_is_current = current_repo_str
@@ -4831,6 +5029,129 @@ fn collect_unread_events(
     }
 }
 
+fn agy_stop_guard_path(state: &Path) -> PathBuf {
+    state.join("agy-stop-guard.json")
+}
+
+fn agy_stop_guard_key(caller_id: &str) -> String {
+    let t = caller_id.trim();
+    if t.is_empty() {
+        "default".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn agy_last_user_input_hash(payload: &Value) -> String {
+    let raw = s(payload, "lastUserInput").trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    sha1_smol::Sha1::from(raw.as_bytes()).digest().to_string()
+}
+
+fn agy_stop_loop_window_secs() -> i64 {
+    parse_pos_f64_env(
+        "DELEGATE_AGY_STOP_LOOP_WINDOW_SECS",
+        DEFAULT_AGY_STOP_LOOP_WINDOW_SECS as f64,
+    ) as i64
+}
+
+fn agy_stop_guard_clear(state: &Path, caller_id: &str) {
+    let path = agy_stop_guard_path(state);
+    if !path.is_file() {
+        return;
+    }
+    let mut doc = json(&path);
+    let Some(map) = doc.as_object_mut() else {
+        return;
+    };
+    let key = agy_stop_guard_key(caller_id);
+    if map.remove(&key).is_some() {
+        let _ = write_json(&path, &doc);
+    }
+}
+
+/// Fallback anti-loop guard for `agy` Stop hooks when `agy` omits `continuationActive: true`
+/// and `executionNum > 0` on repeated Stop invocations within the same turn / short window.
+/// Returns `true` when the stop should be allowed immediately (and clears the caller's guard
+/// entry so the next user turn or reactive wakeup starts fresh).
+fn agy_stop_guard_check_and_clear(
+    state: &Path,
+    caller_id: &str,
+    payload: &Value,
+    now: i64,
+    window_secs: i64,
+) -> bool {
+    let path = agy_stop_guard_path(state);
+    if !path.is_file() {
+        return false;
+    }
+    let mut doc = json(&path);
+    let Some(map) = doc.as_object_mut() else {
+        return false;
+    };
+    let key = agy_stop_guard_key(caller_id);
+    let Some(rec) = map.get(&key) else {
+        return false;
+    };
+    let blocks = rec["consecutiveBlocks"].as_u64().unwrap_or(0);
+    let last_at = rec["lastBlockAt"].as_i64().unwrap_or(0);
+    if blocks < DEFAULT_AGY_STOP_MAX_BLOCKS || last_at <= 0 || now < last_at {
+        return false;
+    }
+    let elapsed = now - last_at;
+    let cur_hash = agy_last_user_input_hash(payload);
+    let prev_hash = s(rec, "lastUserInputHash").trim();
+    let same_turn = if !cur_hash.is_empty() && !prev_hash.is_empty() {
+        cur_hash == prev_hash && elapsed <= AGY_STOP_SAME_INPUT_WINDOW_SECS
+    } else {
+        elapsed <= window_secs
+    };
+    if !same_turn {
+        return false;
+    }
+    map.remove(&key);
+    let _ = write_json(&path, &doc);
+    true
+}
+
+fn agy_stop_guard_record_block(state: &Path, caller_id: &str, payload: &Value, now: i64) {
+    let _ = fs::create_dir_all(state);
+    let path = agy_stop_guard_path(state);
+    let mut doc = json(&path);
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    let key = agy_stop_guard_key(caller_id);
+    let cutoff = now - 86_400;
+    let cur_hash = agy_last_user_input_hash(payload);
+    if let Some(map) = doc.as_object_mut() {
+        let prev_blocks = map
+            .get(&key)
+            .filter(|rec| {
+                let last_at = rec["lastBlockAt"].as_i64().unwrap_or(0);
+                let prev_hash = s(rec, "lastUserInputHash").trim();
+                last_at > 0
+                    && now >= last_at
+                    && (cur_hash.is_empty() || prev_hash.is_empty() || prev_hash == cur_hash)
+                    && (now - last_at) <= AGY_STOP_SAME_INPUT_WINDOW_SECS
+            })
+            .and_then(|rec| rec["consecutiveBlocks"].as_u64())
+            .unwrap_or(0);
+        map.retain(|k, v| k == &key || v["lastBlockAt"].as_i64().is_some_and(|t| t >= cutoff));
+        let mut entry = json!({
+            "lastBlockAt": now,
+            "consecutiveBlocks": prev_blocks.saturating_add(1),
+        });
+        if !cur_hash.is_empty() {
+            entry["lastUserInputHash"] = json!(cur_hash);
+        }
+        map.insert(key, entry);
+    }
+    let _ = write_json(&path, &doc);
+}
+
 fn emit_allow(format: HookFormat, guard: Option<&str>) {
     let decision = crate::hosts::StopDecision::Allow {
         guard: guard.map(str::to_string),
@@ -4907,6 +5228,10 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
     };
 
     if let Some(guard) = check_entry_guards(&payload, format) {
+        if format == HookFormat::Agy && matches!(guard, "loop" | "termination") {
+            let (caller_id, _) = resolve_caller(&payload);
+            agy_stop_guard_clear(&state_dir(), &caller_id);
+        }
         emit_allow(format, Some(guard));
         return Ok(0);
     }
@@ -4925,6 +5250,19 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
     let state = state_dir();
     let cache = cache_dir();
     let now = epoch() as i64;
+    if format == HookFormat::Agy {
+        let (caller_id, _) = resolve_caller(&payload);
+        if agy_stop_guard_check_and_clear(
+            &state,
+            &caller_id,
+            &payload,
+            now,
+            agy_stop_loop_window_secs(),
+        ) {
+            emit_allow(format, Some("loop_fallback"));
+            return Ok(0);
+        }
+    }
     let out = evaluate_core(&state, &cache, &payload, &cwd, now, EvalMode::Check);
     let auto_prune = if out.allow_cross_session {
         crate::disk::try_auto_prune_for_stop(&state, &cache, now)
@@ -4944,6 +5282,9 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
     };
 
     let Some(top) = out.items.first() else {
+        if format == HookFormat::Agy {
+            agy_stop_guard_clear(&state, &out.caller_id);
+        }
         let decision = crate::hosts::StopDecision::Allow {
             guard: None,
             disk_reminder: disk_note,
@@ -4987,6 +5328,9 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
         save_work_remind(&state, &remind_map, now);
     }
 
+    if format == HookFormat::Agy {
+        agy_stop_guard_record_block(&state, &out.caller_id, &payload, now);
+    }
     append_stop_log(&state, top.stop_log_record(format), now);
 
     let decision = crate::hosts::StopDecision::Block {
@@ -6068,6 +6412,581 @@ mod tests {
             w305_msg.contains("delegate reply 20261130-090000-w305-run --sync=agent"),
             "got: {w305_msg}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_caller_does_not_fallback_to_stale_default_cursor_while_keeping_own_and_recent_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-hook-new-caller-cursor-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo = dir.join("repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo_canon = fs::canonicalize(&repo).unwrap();
+        let repo_str = repo_canon.to_string_lossy().into_owned();
+
+        let now = iso_epoch("2026-11-30T10:00:00Z").unwrap();
+        let week_ago = format_epoch(now - 7 * 86_400, false, "%Y-%m-%dT%H:%M:%SZ");
+        let two_min_ago = format_epoch(now - 120, false, "%Y-%m-%dT%H:%M:%SZ");
+        let seven_hours_ago = format_epoch(now - 7 * 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        let new_agy = "agy-brand-new-conv";
+        let prev_claude = "claude-prev-session";
+        let dead_claude = "claude-dead-7h";
+
+        // Build 1200 historical events:
+        // - seq 28 (7 days ago): unresolved `work_ready` for W010 (ancient history!)
+        // - seq 29..1198 (7 days ago): filler applied events
+        // - seq 1199 (2 min ago): fresh `work_ready` for W900
+        let mut ev_lines = Vec::new();
+        ev_lines.push(
+            json!({
+                "seq": 28,
+                "at": week_ago,
+                "run": "",
+                "repo": repo_str,
+                "kind": "work_ready",
+                "payload": {"workId": "W010", "name": "一周前的旧工作项"},
+            })
+            .to_string(),
+        );
+        for seq in 29..=1198u64 {
+            ev_lines.push(
+                json!({
+                    "seq": seq,
+                    "at": week_ago,
+                    "run": format!("20261123-000000-hist-{seq}"),
+                    "repo": repo_str,
+                    "kind": "applied",
+                    "payload": {"name": "hist"},
+                })
+                .to_string(),
+            );
+        }
+        ev_lines.push(
+            json!({
+                "seq": 1199,
+                "at": two_min_ago,
+                "run": "",
+                "repo": repo_str,
+                "kind": "work_ready",
+                "payload": {"workId": "W900", "name": "刚解锁的新工作项"},
+            })
+            .to_string(),
+        );
+        fs::write(state.join("events.jsonl"), format!("{}\n", ev_lines.join("\n"))).unwrap();
+        fs::write(state.join("events.seq"), "1199\n").unwrap();
+
+        // Work items W010 (ancient ready) and W900 (recent ready)
+        let w10 = json!({
+            "id": "W010",
+            "title": "一周前的旧工作项",
+            "repo": repo_str,
+            "state": "ready",
+            "brief": "docs/w010.md",
+            "caller": prev_claude,
+            "createdAt": week_ago,
+            "updatedAt": week_ago,
+            "stateSince": week_ago,
+        });
+        let w900 = json!({
+            "id": "W900",
+            "title": "刚解锁的新工作项",
+            "repo": repo_str,
+            "state": "ready",
+            "brief": "docs/w900.md",
+            "caller": prev_claude,
+            "createdAt": two_min_ago,
+            "updatedAt": two_min_ago,
+            "stateSince": two_min_ago,
+        });
+        fs::write(state.join("work.jsonl"), format!("{w10}\n{w900}\n")).unwrap();
+
+        // `default` cursor is stuck at seq=27 from a week ago; `new_agy` is NOT in `callers`.
+        write_json(
+            state.join("cursors.json"),
+            &json!({
+                "default": {"seq": 27, "updatedAt": week_ago, "readRuns": {}},
+                "callers": {
+                    prev_claude: {"seq": 1100, "updatedAt": two_min_ago, "readRuns": {}},
+                }
+            }),
+        )
+        .unwrap();
+        write_json(
+            state.join("sessions.json"),
+            &json!({
+                new_agy: {"lastSeenAt": two_min_ago, "repos": [repo_str]},
+                dead_claude: {"pid": 999999999u64, "lastSeenAt": seven_hours_ago, "repos": [repo_str]},
+            }),
+        )
+        .unwrap();
+
+        // 1) New agy caller MUST NOT surface ancient seq=28 (`--since 27`); only recent W900 (`--since 1198`)!
+        let payload = json!({"cwd": repo_str, "conversationId": new_agy});
+        let out = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+        assert!(
+            !out.items.iter().any(|i| i.target_id == "W010"),
+            "ancient seq=28 must not surface for new caller: {:?}",
+            out.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+        );
+        let w900_ev = out
+            .items
+            .iter()
+            .find(|i| i.category == "unread_event" && i.target_id == "W900")
+            .expect("recent W900 event past prev_claude cursor must still surface");
+        let msg = w900_ev.format_block_reason(0, HookFormat::Agy);
+        assert!(
+            msg.contains("delegate events --since 1198"),
+            "must suggest recent seq-1=1198, never stale default 27: {msg}"
+        );
+
+        // 2) If prev_claude already read up to 1199, new_agy has zero unread alerts!
+        write_json(
+            state.join("cursors.json"),
+            &json!({
+                "default": {"seq": 27, "updatedAt": week_ago, "readRuns": {}},
+                "callers": {
+                    prev_claude: {"seq": 1199, "updatedAt": two_min_ago, "readRuns": {}},
+                }
+            }),
+        )
+        .unwrap();
+        let out_clean = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+        assert!(
+            !out_clean.items.iter().any(|i| i.category == "unread_event"),
+            "already-read non-own alert must not ambush new caller: {:?}",
+            out_clean.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+        );
+
+        // 3) New agy caller's OWN unread delivery MUST still block even when prev_claude read past its seq!
+        let own_rid = "20261130-095900-own-ro";
+        let own_dir = runs_dir.join(own_rid);
+        fs::create_dir_all(&own_dir).unwrap();
+        write_json(
+            own_dir.join("meta.json"),
+            &json!({
+                "run": own_rid,
+                "name": "own-ro",
+                "mode": "read-only",
+                "caller": new_agy,
+                "workdir": repo_str,
+                "startedAt": two_min_ago,
+            }),
+        )
+        .unwrap();
+        write_json(
+            own_dir.join("summary.json"),
+            &json!({"state": "answered", "finishedAt": two_min_ago}),
+        )
+        .unwrap();
+        fs::write(own_dir.join("exit_code"), "0\n").unwrap();
+
+        // Also add a 7h-old orphan delivery from dead_claude at seq 1201 (within 24h & 500-seq tail).
+        let orph_rid = "20261130-030000-orphan-ro";
+        let orph_dir = runs_dir.join(orph_rid);
+        fs::create_dir_all(&orph_dir).unwrap();
+        write_json(
+            orph_dir.join("meta.json"),
+            &json!({
+                "run": orph_rid,
+                "name": "orphan-ro",
+                "mode": "read-only",
+                "caller": dead_claude,
+                "workdir": repo_str,
+                "startedAt": seven_hours_ago,
+            }),
+        )
+        .unwrap();
+        write_json(
+            orph_dir.join("summary.json"),
+            &json!({"state": "answered", "finishedAt": seven_hours_ago}),
+        )
+        .unwrap();
+        fs::write(orph_dir.join("exit_code"), "0\n").unwrap();
+
+        ev_lines.push(
+            json!({
+                "seq": 1200,
+                "at": two_min_ago,
+                "run": own_rid,
+                "repo": repo_str,
+                "kind": "delivered",
+                "payload": {"name": "own-ro", "mode": "read-only", "state": "answered"},
+            })
+            .to_string(),
+        );
+        ev_lines.push(
+            json!({
+                "seq": 1201,
+                "at": seven_hours_ago,
+                "run": orph_rid,
+                "repo": repo_str,
+                "kind": "delivered",
+                "payload": {"name": "orphan-ro", "mode": "read-only", "state": "answered"},
+            })
+            .to_string(),
+        );
+        fs::write(state.join("events.jsonl"), format!("{}\n", ev_lines.join("\n"))).unwrap();
+        fs::write(state.join("events.seq"), "1201\n").unwrap();
+        write_json(
+            state.join("cursors.json"),
+            &json!({
+                "default": {"seq": 27, "updatedAt": week_ago, "readRuns": {}},
+                "callers": {
+                    prev_claude: {"seq": 1205, "updatedAt": two_min_ago, "readRuns": {}},
+                }
+            }),
+        )
+        .unwrap();
+
+        let out_own = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+        assert!(
+            out_own
+                .items
+                .iter()
+                .any(|i| i.category == "unread_delivery" && i.target_id == own_rid),
+            "new caller's own unread delivery must still block: {:?}",
+            out_own.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+        );
+        assert!(
+            out_own
+                .items
+                .iter()
+                .any(|i| i.category == "unread_delivery" && i.target_id == orph_rid && i.is_orphan),
+            "7h-old orphan delivery must still be taken over: {:?}",
+            out_own.items.iter().map(|i| (&i.category, &i.target_id, i.is_orphan)).collect::<Vec<_>>()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_reply_child_suppresses_parent_unmerged_across_index_and_repos() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-hook-reply-suppress-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        let runs_a = repo_a.join(".local/run/delegate");
+        let runs_b = repo_b.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&runs_a).unwrap();
+        fs::create_dir_all(&runs_b).unwrap();
+        fs::create_dir_all(repo_a.join(".git")).unwrap();
+        fs::create_dir_all(repo_b.join(".git")).unwrap();
+
+        let repo_a_canon = fs::canonicalize(&repo_a).unwrap();
+        let repo_b_canon = fs::canonicalize(&repo_b).unwrap();
+        let repo_a_str = repo_a_canon.to_string_lossy().into_owned();
+        let repo_b_str = repo_b_canon.to_string_lossy().into_owned();
+        let now = iso_epoch("2026-11-30T10:00:00Z").unwrap();
+        let caller = "agy-reply-test-conv";
+        let live_pid = std::process::id();
+
+        let mk_delivered_parent = |runs_dir: &Path, rid: &str, name: &str, extra_replied: Option<&str>| {
+            let rdir = runs_dir.join(rid);
+            fs::create_dir_all(&rdir).unwrap();
+            let mut m = json!({
+                "run": rid,
+                "name": name,
+                "mode": "write",
+                "caller": caller,
+                "workdir": repo_a_str,
+                "startedAt": "2026-11-30T08:00:00Z",
+            });
+            if let Some(child_id) = extra_replied {
+                m["repliedAt"] = json!("2026-11-30T09:50:00Z");
+                m["repliedBy"] = json!(child_id);
+            }
+            write_json(rdir.join("meta.json"), &m).unwrap();
+            write_json(
+                rdir.join("summary.json"),
+                &json!({
+                    "state": "delivered",
+                    "finishedAt": "2026-11-30T08:30:00Z",
+                    "files": ["src/runner.rs"],
+                    "changes": {"files": 1, "added": 20, "deleted": 2},
+                }),
+            )
+            .unwrap();
+            fs::write(rdir.join("exit_code"), "0\n").unwrap();
+            fs::canonicalize(&rdir).unwrap()
+        };
+
+        // Case 1: Same repo — parent delivered, child is active (`starting`) whose stale
+        // `index.json` `initial_status` omits `"parent"` (reproduces pre-fix launch.rs bug).
+        let p1_id = "20261130-042005-w332-colab-runner";
+        let c1_id = "20261130-095000-reply-w332-colab-runner";
+        let _p1_dir = mk_delivered_parent(&runs_a, p1_id, "w332-colab-runner", None);
+        let c1_dir = runs_a.join(c1_id);
+        fs::create_dir_all(&c1_dir).unwrap();
+        write_json(
+            c1_dir.join("meta.json"),
+            &json!({
+                "run": c1_id,
+                "name": "reply to w332-colab-runner",
+                "mode": "write",
+                "parent": p1_id,
+                "caller": caller,
+                "workdir": repo_a_str,
+                "startedAt": "2026-11-30T09:50:00Z",
+            }),
+        )
+        .unwrap();
+        fs::write(c1_dir.join("pid"), format!("{live_pid}\n")).unwrap();
+        let c1_canon = fs::canonicalize(&c1_dir).unwrap();
+
+        // Case 2: Cross-repo — parent in repo_a, active reply child only recorded in index.json under repo_b.
+        let p2_id = "20261130-043000-cross-repo-parent";
+        let c2_id = "20261130-095100-cross-repo-child";
+        let _p2_dir = mk_delivered_parent(&runs_a, p2_id, "cross-repo-parent", None);
+        let c2_dir = runs_b.join(c2_id);
+        fs::create_dir_all(&c2_dir).unwrap();
+        write_json(
+            c2_dir.join("meta.json"),
+            &json!({
+                "run": c2_id,
+                "name": "reply to cross-repo-parent",
+                "mode": "write",
+                "parent": p2_id,
+                "caller": caller,
+                "workdir": repo_b_str,
+                "startedAt": "2026-11-30T09:51:00Z",
+            }),
+        )
+        .unwrap();
+        fs::write(c2_dir.join("pid"), format!("{live_pid}\n")).unwrap();
+        let c2_canon = fs::canonicalize(&c2_dir).unwrap();
+
+        // Case 3: Parent has `repliedAt` + `repliedBy` for a child not present in scanned repos.
+        let p3_id = "20261130-044000-replied-by-only";
+        let _p3_dir = mk_delivered_parent(
+            &runs_a,
+            p3_id,
+            "replied-by-only",
+            Some("20261130-095200-remote-or-unscanned-child"),
+        );
+
+        // Case 4 (control): Unreplied delivered write run MUST still surface as `[未合入]`.
+        let p4_id = "20261130-045000-genuinely-unmerged";
+        let _p4_dir = mk_delivered_parent(&runs_a, p4_id, "genuinely-unmerged", None);
+
+        // Seed index.json with pre-fix `initial_status` (missing `parent` in status for c1,
+        // and `parent` only in `meta` for c2).
+        write_json(
+            state.join("index.json"),
+            &json!({
+                "schemaVersion": 2,
+                "runs": {
+                    c1_canon.to_string_lossy().to_string(): {
+                        "repo": repo_a_str,
+                        "runsRoot": runs_a.to_string_lossy().to_string(),
+                        "status": {
+                            "run": c1_id,
+                            "name": "reply to w332-colab-runner",
+                            "state": "starting",
+                            "mode": "write",
+                            "dir": c1_canon.to_string_lossy().to_string(),
+                        },
+                        "meta": {}
+                    },
+                    c2_canon.to_string_lossy().to_string(): {
+                        "repo": repo_b_str,
+                        "runsRoot": runs_b.to_string_lossy().to_string(),
+                        "status": {
+                            "run": c2_id,
+                            "name": "reply to cross-repo-parent",
+                            "state": "running",
+                            "mode": "write",
+                            "dir": c2_canon.to_string_lossy().to_string(),
+                        },
+                        "meta": {
+                            "parent": p2_id,
+                            "caller": caller,
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let payload = json!({"cwd": repo_a_str, "conversationId": caller});
+        for mode in [EvalMode::Check, EvalMode::Pending] {
+            let out = evaluate_core(&state, &cache, &payload, &repo_a_str, now, mode);
+            for suppressed in [p1_id, p2_id, p3_id] {
+                assert!(
+                    !out.items
+                        .iter()
+                        .any(|i| i.target_id == suppressed && i.hook_kind == "unmerged"),
+                    "mode={mode:?}: replied parent {suppressed} must NOT surface as unmerged: {:?}",
+                    out.items.iter().map(|i| (&i.category, &i.target_id)).collect::<Vec<_>>()
+                );
+                assert!(
+                    !out.pending_runs.iter().any(|r| r == suppressed),
+                    "mode={mode:?}: replied parent {suppressed} must not be in pending_runs: {:?}",
+                    out.pending_runs
+                );
+            }
+            assert!(
+                out.items
+                    .iter()
+                    .any(|i| i.target_id == p4_id && i.hook_kind == "unmerged"),
+                "mode={mode:?}: unreplied delivered write run {p4_id} must still surface as unmerged"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_loop_guards_handle_execution_num_and_stateful_fallback_without_blocking_next_turn() {
+        // 1) Payload entry guards accept executionNum > 0 (int or protojson string),
+        //    execution_num > 0, and continuation_active: true, while executionNum = 0 passes through.
+        assert_eq!(
+            check_entry_guards_with(
+                &json!({"conversationId": "c1", "executionNum": 0, "terminationReason": "NO_TOOL_CALL"}),
+                HookFormat::Agy,
+                |_| None
+            ),
+            None
+        );
+        assert_eq!(
+            check_entry_guards_with(
+                &json!({"conversationId": "c1", "executionNum": 1, "terminationReason": "NO_TOOL_CALL"}),
+                HookFormat::Agy,
+                |_| None
+            ),
+            Some("loop")
+        );
+        assert_eq!(
+            check_entry_guards_with(
+                &json!({"conversationId": "c1", "executionNum": "2", "terminationReason": "NO_TOOL_CALL"}),
+                HookFormat::Agy,
+                |_| None
+            ),
+            Some("loop")
+        );
+        assert_eq!(
+            check_entry_guards_with(
+                &json!({"conversationId": "c1", "execution_num": 1}),
+                HookFormat::Agy,
+                |_| None
+            ),
+            Some("loop")
+        );
+        assert_eq!(
+            check_entry_guards_with(
+                &json!({"conversationId": "c1", "continuation_active": true}),
+                HookFormat::Agy,
+                |_| None
+            ),
+            Some("loop")
+        );
+
+        // 2) Stateful fallback guard when agy omits continuationActive & executionNum:
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-agy-stop-guard-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        let caller = "agy-conv-loop-test";
+        let t0 = 1_800_000_000i64;
+        let turn1 = json!({
+            "conversationId": caller,
+            "lastUserInput": "汇报一下当前状态",
+            "terminationReason": "NO_TOOL_CALL"
+        });
+        let turn2 = json!({
+            "conversationId": caller,
+            "lastUserInput": "好，接着处理下一项",
+            "terminationReason": "NO_TOOL_CALL"
+        });
+        let no_input = json!({
+            "conversationId": caller,
+            "terminationReason": "NO_TOOL_CALL"
+        });
+
+        // Fresh turn: does not bypass; record 1st block.
+        assert!(!agy_stop_guard_check_and_clear(
+            &state,
+            caller,
+            &turn1,
+            t0,
+            DEFAULT_AGY_STOP_LOOP_WINDOW_SECS
+        ));
+        agy_stop_guard_record_block(&state, caller, &turn1, t0);
+
+        // Different caller is unaffected.
+        assert!(!agy_stop_guard_check_and_clear(
+            &state,
+            "other-agy-conv",
+            &turn1,
+            t0 + 5,
+            DEFAULT_AGY_STOP_LOOP_WINDOW_SECS
+        ));
+
+        // Same turn (same lastUserInput), even 5 minutes later -> fallback allows AND clears guard!
+        assert!(agy_stop_guard_check_and_clear(
+            &state,
+            caller,
+            &turn1,
+            t0 + 300,
+            DEFAULT_AGY_STOP_LOOP_WINDOW_SECS
+        ));
+        // Next Stop after allow (e.g. reactive wakeup with identical lastUserInput) starts fresh!
+        assert!(!agy_stop_guard_check_and_clear(
+            &state,
+            caller,
+            &turn1,
+            t0 + 310,
+            DEFAULT_AGY_STOP_LOOP_WINDOW_SECS
+        ));
+
+        // New user input immediately starts a new turn even 3s after a block (e.g. cancelled prior turn).
+        agy_stop_guard_record_block(&state, caller, &turn1, t0 + 400);
+        assert!(!agy_stop_guard_check_and_clear(
+            &state,
+            caller,
+            &turn2,
+            t0 + 403,
+            DEFAULT_AGY_STOP_LOOP_WINDOW_SECS
+        ));
+
+        // Without lastUserInput: triggers within short window (180s), expires after window.
+        agy_stop_guard_record_block(&state, caller, &no_input, t0 + 500);
+        assert!(agy_stop_guard_check_and_clear(
+            &state,
+            caller,
+            &no_input,
+            t0 + 510,
+            DEFAULT_AGY_STOP_LOOP_WINDOW_SECS
+        ));
+        agy_stop_guard_record_block(&state, caller, &no_input, t0 + 600);
+        assert!(!agy_stop_guard_check_and_clear(
+            &state,
+            caller,
+            &no_input,
+            t0 + 600 + DEFAULT_AGY_STOP_LOOP_WINDOW_SECS + 1,
+            DEFAULT_AGY_STOP_LOOP_WINDOW_SECS
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1257,7 +1257,7 @@ fn escalate(
         obj.remove("agyAccount");
         obj.remove("agyAccountSwitch");
     }
-    write_json(run.join("meta.json"), meta)?;
+    write_meta_preserving_caller(run, meta)?;
     Ok(true)
 }
 
@@ -2096,7 +2096,7 @@ fn prepare_run_in_supervisor(run: &Path, meta: &mut Value) -> Res<()> {
             obj.remove("pendingPrepare");
             obj.remove("newTree");
         }
-        write_json(run.join("meta.json"), meta)?;
+        write_meta_preserving_caller(run, meta)?;
         if run.join("worktree-base-commit").is_file() {
             let commit = read(run.join("worktree-base-commit"));
             let commit = commit.trim();
@@ -2473,7 +2473,7 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
                     meta["scoutNote"] = json!(&note);
                     meta["scoutMapPath"] = json!(&map_abs);
                     meta["phase"] = json!("finished");
-                    write_json(run.join("meta.json"), meta)?;
+                    write_meta_preserving_caller(run, meta)?;
                     let q_text = format!(
                         "{}\n\n回复后起写手：delegate reply {run_id} \"<修正或决定>\"\n",
                         note.trim()
@@ -2561,7 +2561,7 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
     }
 
     meta["phase"] = json!("preparing");
-    write_json(run.join("meta.json"), meta)?;
+    write_meta_preserving_caller(run, meta)?;
     crate::queue::enter(run, meta)?;
     crate::board::refresh_for_run(run);
     if !admit_waiting(run, meta)? {
@@ -2594,7 +2594,7 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
             "dropReason": reason,
             "dropDetails": [],
         });
-        let _ = write_json(run.join("meta.json"), &meta);
+        let _ = write_meta_preserving_caller(run, &mut meta);
     }
     if run.join(".waiting").exists() {
         if !run.join("queue.json").is_file() {
@@ -2620,7 +2620,7 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
             }
             meta["chainBase"] = json!(reconstructed_tree);
             meta["base"] = base;
-            write_json(run.join("meta.json"), &meta)?;
+            write_meta_preserving_caller(run, &mut meta)?;
             crate::refs::pin_run(run, &meta);
         } else {
             let in_run = Path::new(s(&meta["worktree"], "in"));
@@ -2645,7 +2645,7 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
                 changes::snapshot(source, run, &exclude).ok_or("cannot snapshot upstream worktree")?;
             meta["chainBase"] = base["tree"].clone();
             meta["base"] = base;
-            write_json(run.join("meta.json"), &meta)?;
+            write_meta_preserving_caller(run, &mut meta)?;
             crate::refs::pin_run(run, &meta);
         }
     }
@@ -2830,7 +2830,7 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
         let result = evidence(&meta, run, holder.clone());
         sum["evidence"] = result.clone();
         meta["evidence"] = result;
-        let _ = write_json(run.join("meta.json"), &meta);
+        let _ = write_meta_preserving_caller(run, &mut meta);
     }
     let evs = runs::events(run);
     let turns = evs
@@ -3019,7 +3019,7 @@ fn admit_waiting(run: &Path, meta: &mut Value) -> Res<bool> {
             }
             meta["startedEpoch"] = json!(epoch() as i64);
             meta["startedAt"] = json!(iso());
-            write_json(run.join("meta.json"), meta)?;
+            write_meta_preserving_caller(run, meta)?;
             let waiting_file = run.join(".waiting");
             fs::remove_file(&waiting_file)
                 .map_err(|e| format!("failed to remove {}: {e}", waiting_file.display()))?;
@@ -3041,7 +3041,7 @@ fn admit_waiting(run: &Path, meta: &mut Value) -> Res<bool> {
                     meta["workdirFallback"] = json!(rel);
                 }
             }
-            write_json(run.join("meta.json"), meta)?;
+            write_meta_preserving_caller(run, meta)?;
             crate::events::emit(
                 &crate::events::run_id_for(run, meta),
                 &crate::events::repo_for_meta(meta),
@@ -3083,7 +3083,7 @@ fn ensure_worktree_workdir_exists(run: &Path, meta: &mut Value) -> Res<()> {
     if !rel.is_empty() && s(meta, "workdirFallback").is_empty() {
         meta["workdirFallback"] = json!(&rel);
     }
-    write_json(run.join("meta.json"), meta)?;
+    write_meta_preserving_caller(run, meta)?;
     Ok(())
 }
 
@@ -3541,6 +3541,74 @@ mod token_tests {
         assert!(composed.contains("ROOT-BRIEF-W287"), "{composed}");
         assert!(composed.contains("FOLLOWUP-REPLY-W287"), "{composed}");
         assert!(composed.contains("新会话"), "{composed}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_meta_preserving_caller_keeps_mid_run_adopted_caller_and_syncs_memory() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-sup-preserve-caller-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let run = base.join("20261130-010000-scouting-task");
+        let wt = base.join("wt");
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+
+        // Supervisor loaded stale in-memory `meta` belonging to old dead Claude session.
+        let mut mem_meta = json!({
+            "run": "20261130-010000-scouting-task",
+            "phase": "scouting",
+            "caller": "old-dead-claude",
+            "callerSource": "CLAUDE_CODE_SESSION_ID",
+            "workdir": wt.join("missing-subdir"),
+            "worktree": { "path": wt },
+        });
+        write_json(run.join("meta.json"), &mem_meta).unwrap();
+
+        // While supervisor is running, `delegate adopt` updates `caller` & `callerSource` on disk.
+        let mut adopted_disk = json(run.join("meta.json"));
+        adopted_disk["caller"] = json!("new-agy-conv-1");
+        adopted_disk["callerSource"] = json!("ANTIGRAVITY_CONVERSATION_ID");
+        write_json(run.join("meta.json"), &adopted_disk).unwrap();
+
+        // Supervisor transitions phase and persists meta using helper.
+        mem_meta["phase"] = json!("preparing");
+        write_meta_preserving_caller(&run, &mut mem_meta).unwrap();
+
+        // Both on-disk meta.json and in-memory `mem_meta` keep the adopted caller AND new phase!
+        let disk_after = json(run.join("meta.json"));
+        assert_eq!(s(&disk_after, "caller"), "new-agy-conv-1");
+        assert_eq!(s(&disk_after, "callerSource"), "ANTIGRAVITY_CONVERSATION_ID");
+        assert_eq!(s(&disk_after, "phase"), "preparing");
+        assert_eq!(s(&mem_meta, "caller"), "new-agy-conv-1");
+        assert_eq!(s(&mem_meta, "callerSource"), "ANTIGRAVITY_CONVERSATION_ID");
+
+        // Subsequent supervisor helper (`ensure_worktree_workdir_exists`) also preserves a second adopt.
+        let mut adopted_disk2 = json(run.join("meta.json"));
+        adopted_disk2["caller"] = json!("new-agy-conv-2");
+        adopted_disk2["callerSource"] = json!("DELEGATE_CALLER");
+        write_json(run.join("meta.json"), &adopted_disk2).unwrap();
+
+        ensure_worktree_workdir_exists(&run, &mut mem_meta).unwrap();
+        let disk_after2 = json(run.join("meta.json"));
+        assert_eq!(s(&disk_after2, "caller"), "new-agy-conv-2");
+        assert_eq!(s(&disk_after2, "callerSource"), "DELEGATE_CALLER");
+        assert_eq!(s(&disk_after2, "workdir"), wt.to_string_lossy());
+        assert_eq!(s(&mem_meta, "caller"), "new-agy-conv-2");
+
+        // Same caller with updated callerSource on disk is preserved too.
+        let mut disk_src_change = json(run.join("meta.json"));
+        disk_src_change["callerSource"] = json!("ANTIGRAVITY_CONVERSATION_ID");
+        write_json(run.join("meta.json"), &disk_src_change).unwrap();
+        mem_meta["phase"] = json!("running");
+        write_meta_preserving_caller(&run, &mut mem_meta).unwrap();
+        assert_eq!(
+            s(&json(run.join("meta.json")), "callerSource"),
+            "ANTIGRAVITY_CONVERSATION_ID"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }
