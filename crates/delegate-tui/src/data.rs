@@ -234,7 +234,7 @@ impl DelegateClient {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let msg = single_line(&stderr);
             return Err(if msg.is_empty() {
-                format!("代码改动统计失败（退出码 {:?}）", output.status.code())
+                format!("代码量统计失败（退出码 {:?}）", output.status.code())
             } else {
                 msg
             });
@@ -4584,6 +4584,38 @@ fn parse_line_stats_window(v: &Value) -> LineStatsWindow {
         .and_then(|t| t.get("total"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let by_repo = v
+        .get("byRepo")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let repo = r.get("repo")?.as_str()?.to_string();
+                    let path = r
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let r_total = r
+                        .get("total")
+                        .map(parse_line_count_pair)
+                        .unwrap_or_default();
+                    let r_code = r
+                        .get("byCategory")
+                        .and_then(|c| c.get("code"))
+                        .and_then(|c| c.get("total"))
+                        .map(parse_line_count_pair)
+                        .unwrap_or_default();
+                    Some(RepoWindowLineStats {
+                        repo,
+                        path,
+                        total: r_total,
+                        code: r_code,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     LineStatsWindow {
         key,
         label,
@@ -4594,6 +4626,7 @@ fn parse_line_stats_window(v: &Value) -> LineStatsWindow {
         delegated_share_pct,
         lines_per_million_tokens,
         tokens_total,
+        by_repo,
     }
 }
 
@@ -4680,6 +4713,14 @@ pub fn parse_line_stats_json(raw: &str) -> Result<LineStatsSnapshot, String> {
                             .get("total")
                             .and_then(Value::as_u64)
                             .unwrap_or_else(|| rc.saturating_add(rt).saturating_add(rd));
+                        let size_budget = r.get("sizeBudget").and_then(|sb| {
+                            let prod_baseline = sb.get("prodBaseline")?.as_u64()?;
+                            let prod_allowance = sb.get("prodAllowance")?.as_u64()?;
+                            Some(RepoSizeBudget {
+                                prod_baseline,
+                                prod_allowance,
+                            })
+                        });
                         Some(RepoTotalLines {
                             repo,
                             path,
@@ -4690,6 +4731,7 @@ pub fn parse_line_stats_json(raw: &str) -> Result<LineStatsSnapshot, String> {
                                 test: rt,
                                 docs: rd,
                             },
+                            size_budget,
                         })
                     })
                     .collect()

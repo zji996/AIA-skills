@@ -174,7 +174,7 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
     render_running_card(frame, app, &running_entries, dag_pending_count, left_chunks[1]);
     render_work_chains_card(frame, app, &work_rows, left_chunks[2]);
 
-    // Right column dynamic height allocation: ④ 额度与消耗, ⑤ 代码改动, ⑥ 最近交付
+    // Right column dynamic height allocation: ④ 额度与消耗, ⑤ 代码量, ⑥ 最近交付
     let acct_count = app.snapshot.agy_accounts.accounts.len();
     let need_4: usize = if acct_count == 0 {
         4
@@ -182,13 +182,14 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
         acct_count * 4 + 3 + 2 // per account (1 header + 3 pool lines) + divider + 2 summary lines + borders
     };
     let need_lines: usize = if let Some(ref ls) = app.snapshot.line_stats {
-        let extra = match ls.total_lines.as_ref() {
-            Some(tl) if tl.counts.total > 0 || !tl.by_repo.is_empty() => {
-                1 + tl.by_repo.len().min(4) + usize::from(tl.by_repo.len() > 4)
+        let repo_rows = match ls.total_lines.as_ref() {
+            Some(tl) if !tl.by_repo.is_empty() => {
+                tl.by_repo.len().min(4) * 2 + usize::from(tl.by_repo.len() > 4)
             }
-            _ => 0,
+            Some(tl) if tl.counts.total > 0 => 2,
+            _ => 1,
         };
-        10 + extra // header + 4 rows + 2 ratio rows + 1 7d sparkline + total summary + per-repo rows + 2 borders
+        repo_rows + 1 + 2 // per-repo (existing + gate) + secondary change line + 2 borders
     } else {
         3 // compact loading/empty card + 2 borders
     };
@@ -1027,256 +1028,235 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
-fn format_commas_u64(n: u64) -> String {
-    let s = n.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (idx, &b) in bytes.iter().enumerate() {
-        if idx > 0 && (bytes.len() - idx).is_multiple_of(3) {
-            out.push(',');
+/// Format a line count using thousands abbreviations (`542k`, `62.3k`, `1.2M`, `850`).
+pub(crate) fn format_lines_k(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    if n >= 999_500 {
+        let tenths = (n + 50_000) / 100_000;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("{whole}M")
+        } else {
+            format!("{whole}.{frac}M")
         }
-        out.push(b as char);
-    }
-    out
-}
-
-fn pad_center_w(s: &str, width: usize) -> String {
-    let w = display_width(s);
-    if w >= width {
-        s.to_string()
+    } else if n >= 99_950 {
+        let k = (n + 500) / 1_000;
+        format!("{k}k")
     } else {
-        let total = width - w;
-        let left = total / 2;
-        let right = total - left;
-        format!("{}{s}{}", " ".repeat(left), " ".repeat(right))
-    }
-}
-
-pub(crate) fn format_lines_compact(n: u64) -> String {
-    if n >= 10_000 {
-        format!("{:.1} 万行", n as f64 / 10_000.0)
-    } else {
-        format!("{} 行", format_commas_u64(n))
+        let tenths = (n + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("{whole}k")
+        } else {
+            format!("{whole}.{frac}k")
+        }
     }
 }
 
-fn format_lines_short(n: u64) -> String {
-    if n >= 10_000 {
-        format!("{:.1}万", n as f64 / 10_000.0)
+fn build_repo_existing_line(
+    label: Option<(&str, usize)>,
+    counts: &TotalLineCounts,
+    inner_w: usize,
+    indent: &str,
+) -> Line<'static> {
+    let head_part = match label {
+        Some((name, repo_w)) => {
+            let rname = pad_right(&truncate(name, 14), repo_w);
+            format!("{indent}{rname}  现有 {}", format_lines_k(counts.code))
+        }
+        None => format!("{indent}现有 {}", format_lines_k(counts.code)),
+    };
+    let tail_part = format!(
+        "（测试 {} · 文档 {}）",
+        format_lines_k(counts.test),
+        format_lines_k(counts.docs),
+    );
+    let head_w = display_width(&head_part);
+    if head_w + display_width(&tail_part) <= inner_w {
+        Line::from(vec![
+            Span::styled(head_part, bold_primary()),
+            Span::styled(tail_part, muted()),
+        ])
+    } else if head_w < inner_w {
+        let rem_w = inner_w - head_w;
+        Line::from(vec![
+            Span::styled(head_part, bold_primary()),
+            Span::styled(truncate(&tail_part, rem_w), muted()),
+        ])
     } else {
-        format_commas_u64(n)
+        Line::from(Span::styled(truncate(&head_part, inner_w), bold_primary()))
     }
+}
+
+fn build_size_gate_line(
+    code: u64,
+    size_budget: Option<RepoSizeBudget>,
+    inner_w: usize,
+    indent: &str,
+) -> Line<'static> {
+    match size_budget {
+        Some(budget) => {
+            let limit = budget.limit();
+            if code > limit {
+                // Exceeded gate: N = current code - baseline (lines to trim back to baseline).
+                let need = code.saturating_sub(budget.prod_baseline);
+                let full = format!(
+                    "{indent}  ⚠ 需要整理 {} 行（超门禁线 {}，基线 {}）",
+                    format_lines_k(need),
+                    format_lines_k(limit),
+                    format_lines_k(budget.prod_baseline),
+                );
+                let text = if display_width(&full) <= inner_w {
+                    full
+                } else {
+                    let compact = format!(
+                        "{indent}  ⚠ 需要整理 {} 行（线 {}）",
+                        format_lines_k(need),
+                        format_lines_k(limit),
+                    );
+                    truncate(&compact, inner_w)
+                };
+                Line::from(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(STATUS_FAILED)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                let rem = limit.saturating_sub(code);
+                let prefix = format!(
+                    "{indent}  门禁 基线 {} + 余量 {} = {} · ",
+                    format_lines_k(budget.prod_baseline),
+                    format_lines_k(budget.prod_allowance),
+                    format_lines_k(limit),
+                );
+                let rem_part = format!("还剩 {}", format_lines_k(rem));
+                let rem_style = if budget.prod_allowance > 0
+                    && rem.saturating_mul(5) <= budget.prod_allowance
+                {
+                    Style::default().fg(STATUS_PENDING)
+                } else {
+                    Style::default().fg(STATUS_RUNNING)
+                };
+                if display_width(&prefix) + display_width(&rem_part) <= inner_w {
+                    Line::from(vec![
+                        Span::styled(prefix, muted()),
+                        Span::styled(rem_part, rem_style),
+                    ])
+                } else {
+                    let compact_prefix = format!(
+                        "{indent}  门禁 {}+{}={} · ",
+                        format_lines_k(budget.prod_baseline),
+                        format_lines_k(budget.prod_allowance),
+                        format_lines_k(limit),
+                    );
+                    let compact_rem = format!("剩 {}", format_lines_k(rem));
+                    if display_width(&compact_prefix) + display_width(&compact_rem) <= inner_w {
+                        Line::from(vec![
+                            Span::styled(compact_prefix, muted()),
+                            Span::styled(compact_rem, rem_style),
+                        ])
+                    } else {
+                        Line::from(Span::styled(
+                            truncate(&format!("{compact_prefix}{compact_rem}"), inner_w),
+                            muted(),
+                        ))
+                    }
+                }
+            }
+        }
+        None => {
+            let full = format!("{indent}  未设门禁 · delegate lines baseline");
+            let text = if display_width(&full) <= inner_w {
+                full
+            } else {
+                truncate(&format!("{indent}  delegate lines baseline"), inner_w)
+            };
+            Line::from(Span::styled(text, muted()))
+        }
+    }
+}
+
+fn build_change_footer_line(ls: &LineStatsSnapshot, inner_w: usize, indent: &str) -> Line<'static> {
+    const MINUS: char = '\u{2212}';
+    let net_7d = (ls.win_7d.total.added as i128) - (ls.win_7d.total.deleted as i128);
+    let avg_abs = ((net_7d.abs() + 3) / 7) as u64;
+    let avg_str = if avg_abs == 0 {
+        "0".to_string()
+    } else if net_7d > 0 {
+        format!("+{}", format_lines_k(avg_abs))
+    } else {
+        format!("{MINUS}{}", format_lines_k(avg_abs))
+    };
+    let mut text = format!("{indent}改动  近 7 天日均 {avg_str}");
+    if let Some(pct) = ls.win_7d.delegated_share_pct {
+        text.push_str(&format!(" · 委派 {pct}%"));
+    }
+    if let Some(lpm) = ls.win_7d.lines_per_million_tokens {
+        text.push_str(&format!(" · {} 行/M tok", format_lines_k(lpm)));
+    }
+    Line::from(Span::styled(truncate(&text, inner_w), muted()))
 }
 
 fn build_line_stats_lines(ls: &LineStatsSnapshot, inner_w: usize, indent: &str) -> Vec<Line<'static>> {
-    const MINUS: char = '\u{2212}';
-    let label_w = display_width("每百万 token");
-    let indent_w = display_width(indent);
-
-    let measure_col = |w: &LineStatsWindow| -> (usize, usize, usize) {
-        let pairs = [&w.code, &w.test, &w.docs, &w.total];
-        let mut plus_w = 0usize;
-        let mut minus_w = 0usize;
-        for p in pairs {
-            plus_w = plus_w.max(format!("+{}", format_commas_u64(p.added)).len());
-            minus_w = minus_w.max(display_width(&format!("{MINUS}{}", format_commas_u64(p.deleted))));
-        }
-        let pair_w = plus_w + 3 + minus_w;
-        let pct_s = w
-            .delegated_share_pct
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "—".into());
-        let lpm_s = w
-            .lines_per_million_tokens
-            .map(|v| format!("{} 行", format_commas_u64(v)))
-            .unwrap_or_else(|| "—".into());
-        let width = pair_w
-            .max(display_width(&w.label))
-            .max(display_width(&pct_s))
-            .max(display_width(&lpm_s));
-        (plus_w, minus_w, width)
-    };
-
-    let (p24, m24, w24) = measure_col(&ls.win_24h);
-    let (p7d, m7d, w7d) = measure_col(&ls.win_7d);
-    let avail_gap = inner_w.saturating_sub(indent_w + label_w + w24 + w7d);
-    let gap = if avail_gap >= 6 {
-        "   "
-    } else if avail_gap >= 4 {
-        "  "
-    } else {
-        " "
-    };
-
-    let fmt_pair = |c: &LineCountPair, pw: usize, mw: usize, cw: usize| -> String {
-        let left = pad_left(&format!("+{}", format_commas_u64(c.added)), pw);
-        let right = pad_right(&format!("{MINUS}{}", format_commas_u64(c.deleted)), mw);
-        pad_center_w(&format!("{left} / {right}"), cw)
-    };
-
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(14);
-
-    // Global total lines summary alongside 24h/7d diff counts
-    if let Some(ref tl) = ls.total_lines {
-        if tl.counts.total > 0 || !tl.by_repo.is_empty() {
-            let trend_note = match (tl.daily_totals.first(), tl.daily_totals.last()) {
-                (Some(f), Some(l)) if tl.daily_totals.len() >= 2 && f.total != l.total => {
-                    if l.total > f.total {
-                        format!(" (+{})", format_lines_short(l.total - f.total))
-                    } else {
-                        format!(" ({MINUS}{})", format_lines_short(f.total - l.total))
-                    }
-                }
-                _ => String::new(),
-            };
-            let summary = format!(
-                "{indent}总 {}{trend_note} · 24h +{}/{MINUS}{} · 7d +{}/{MINUS}{}",
-                format_lines_compact(tl.counts.total),
-                format_commas_u64(ls.win_24h.total.added),
-                format_commas_u64(ls.win_24h.total.deleted),
-                format_commas_u64(ls.win_7d.total.added),
-                format_commas_u64(ls.win_7d.total.deleted),
-            );
-            lines.push(Line::from(Span::styled(
-                truncate(&summary, inner_w),
-                bold_primary(),
-            )));
-        }
-    }
-
-    // Header row
-    let hdr = format!(
-        "{indent}{}{gap}{}{gap}{}",
-        " ".repeat(label_w),
-        pad_center_w(
-            if ls.win_24h.label.is_empty() { "24 小时" } else { &ls.win_24h.label },
-            w24
-        ),
-        pad_center_w(
-            if ls.win_7d.label.is_empty() { "7 天" } else { &ls.win_7d.label },
-            w7d
-        ),
-    );
-    lines.push(Line::from(Span::styled(truncate(&hdr, inner_w), muted())));
-
-    // Category + Total rows
-    let rows: [(&str, &LineCountPair, &LineCountPair, bool); 4] = [
-        ("代码", &ls.win_24h.code, &ls.win_7d.code, false),
-        ("测试", &ls.win_24h.test, &ls.win_7d.test, false),
-        ("文档", &ls.win_24h.docs, &ls.win_7d.docs, false),
-        ("合计", &ls.win_24h.total, &ls.win_7d.total, true),
-    ];
-    for (lbl, c24, c7d, is_total) in rows {
-        let row = format!(
-            "{indent}{}{gap}{}{gap}{}",
-            pad_right(lbl, label_w),
-            fmt_pair(c24, p24, m24, w24),
-            fmt_pair(c7d, p7d, m7d, w7d),
-        );
-        let style = if is_total { bold_primary() } else { primary() };
-        lines.push(Line::from(Span::styled(truncate(&row, inner_w), style)));
-    }
-
-    // 委派占比
-    let pct24 = ls
-        .win_24h
-        .delegated_share_pct
-        .map(|p| format!("{p}%"))
-        .unwrap_or_else(|| "—".into());
-    let pct7d = ls
-        .win_7d
-        .delegated_share_pct
-        .map(|p| format!("{p}%"))
-        .unwrap_or_else(|| "—".into());
-    let pct_row = format!(
-        "{indent}{}{gap}{}{gap}{}",
-        pad_right("委派占比", label_w),
-        pad_center_w(&pct24, w24),
-        pad_center_w(&pct7d, w7d),
-    );
-    lines.push(Line::from(Span::styled(truncate(&pct_row, inner_w), muted())));
-
-    // 每百万 token
-    let lpm24 = ls
-        .win_24h
-        .lines_per_million_tokens
-        .map(|v| format!("{} 行", format_commas_u64(v)))
-        .unwrap_or_else(|| "—".into());
-    let lpm7d = ls
-        .win_7d
-        .lines_per_million_tokens
-        .map(|v| format!("{} 行", format_commas_u64(v)))
-        .unwrap_or_else(|| "—".into());
-    let lpm_row = format!(
-        "{indent}{}{gap}{}{gap}{}",
-        pad_right("每百万 token", label_w),
-        pad_center_w(&lpm24, w24),
-        pad_center_w(&lpm7d, w7d),
-    );
-    lines.push(Line::from(Span::styled(truncate(&lpm_row, inner_w), muted())));
-
-    // 7d daily churn sparkline
-    let daily_vals: Vec<u64> = ls.daily_7d.iter().map(|d| d.churn).collect();
-    let spark = inline_spark_text(&daily_vals, daily_vals.len().clamp(1, 7));
-    let peak = daily_vals.iter().copied().max().unwrap_or(0);
-    let range_note = match (ls.daily_7d.first(), ls.daily_7d.last()) {
-        (Some(f), Some(l)) if f.date.len() >= 10 && l.date.len() >= 10 => {
-            format!(" ({}..{} · 峰 {} 行)", &f.date[5..10], &l.date[5..10], format_commas_u64(peak))
-        }
-        _ => String::new(),
-    };
-    let spark_row = format!("{indent}7 天每日  {spark}{range_note}");
-    lines.push(Line::from(Span::styled(
-        truncate(&spark_row, inner_w),
-        Style::default().fg(STATUS_RUNNING),
-    )));
-
-    // Compact per-repo total lines & category breakdown
-    if let Some(ref tl) = ls.total_lines {
-        if !tl.by_repo.is_empty() {
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(12);
+    match ls.total_lines.as_ref() {
+        Some(tl) if !tl.by_repo.is_empty() => {
             let shown: Vec<&RepoTotalLines> = tl.by_repo.iter().take(4).collect();
             let repo_w = shown
                 .iter()
                 .map(|r| display_width(&r.repo).min(14))
                 .max()
                 .unwrap_or(4);
-            let tot_w = shown
-                .iter()
-                .map(|r| display_width(&format_lines_short(r.counts.total)))
-                .max()
-                .unwrap_or(1);
             for r in &shown {
-                let rname = pad_right(&truncate(&r.repo, 14), repo_w);
-                let rtot = pad_left(&format_lines_short(r.counts.total), tot_w);
-                let row = format!(
-                    "{indent}{rname}  {rtot} · 代码 {} 测试 {} 文档 {}",
-                    format_lines_short(r.counts.code),
-                    format_lines_short(r.counts.test),
-                    format_lines_short(r.counts.docs),
-                );
-                lines.push(Line::from(Span::styled(truncate(&row, inner_w), muted())));
+                lines.push(build_repo_existing_line(
+                    Some((&r.repo, repo_w)),
+                    &r.counts,
+                    inner_w,
+                    indent,
+                ));
+                lines.push(build_size_gate_line(
+                    r.counts.code,
+                    r.size_budget,
+                    inner_w,
+                    indent,
+                ));
             }
             if tl.by_repo.len() > 4 {
                 let more = format!("{indent}… 其余 {} 仓", tl.by_repo.len() - 4);
                 lines.push(Line::from(Span::styled(truncate(&more, inner_w), muted())));
             }
         }
+        Some(tl) if tl.counts.total > 0 => {
+            lines.push(build_repo_existing_line(None, &tl.counts, inner_w, indent));
+            lines.push(build_size_gate_line(tl.counts.code, None, inner_w, indent));
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                truncate(&format!("{indent}暂无仓库代码量统计"), inner_w),
+                muted(),
+            )));
+        }
     }
-
+    lines.push(build_change_footer_line(ls, inner_w, indent));
     lines
 }
 
 fn render_line_stats_card(frame: &mut Frame, app: &App, area: Rect) {
     let title_str = if app.lines_refreshing {
-        " 代码改动 (统计中…) ".to_string()
+        " 代码量 (统计中…) ".to_string()
     } else if let Some(ref ls) = app.snapshot.line_stats {
         if ls.errors.is_empty() {
-            " 代码改动 ".to_string()
+            " 代码量 ".to_string()
         } else {
-            format!(" 代码改动 ({} 仓读取失败) ", ls.errors.len())
+            format!(" 代码量 ({} 仓读取失败) ", ls.errors.len())
         }
     } else {
-        " 代码改动 ".to_string()
+        " 代码量 ".to_string()
     };
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
@@ -1298,7 +1278,7 @@ fn render_line_stats_card(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(STATUS_FAILED),
         ))]
     } else if app.lines_refreshing {
-        vec![Line::from(Span::styled(" 统计各仓库默认分支代码改动中…", muted()))]
+        vec![Line::from(Span::styled(" 统计各仓库默认分支代码量中…", muted()))]
     } else {
         vec![Line::from(Span::styled(" 未加载（按 Q 刷新）", muted()))]
     };
@@ -1716,13 +1696,13 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     lines.push(Line::raw(""));
 
-    // ⑤ 代码改动
+    // ⑤ 代码量
     lines.push(Line::from(Span::styled(
         truncate(
             if app.lines_refreshing {
-                "▸ 代码改动 (统计中…)"
+                "▸ 代码量 (统计中…)"
             } else {
-                "▸ 代码改动"
+                "▸ 代码量"
             },
             inner_w,
         ),
@@ -1738,7 +1718,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         lines.push(Line::from(Span::styled(
             if app.lines_refreshing {
-                "  统计各仓库默认分支代码改动中…"
+                "  统计各仓库默认分支代码量中…"
             } else {
                 "  未加载（按 Q 刷新）"
             },
@@ -1849,7 +1829,9 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use super::find_entry_depletion_note;
+    use super::{
+        build_change_footer_line, build_size_gate_line, find_entry_depletion_note, format_lines_k,
+    };
     use crate::model::*;
 
     #[test]
@@ -1899,5 +1881,53 @@ mod tests {
         };
         let note = find_entry_depletion_note(&acct, &entry);
         assert_eq!(note, "  ⚠ 即将用完");
+    }
+
+    #[test]
+    fn format_lines_k_abbreviates_cleanly() {
+        assert_eq!(format_lines_k(0), "0");
+        assert_eq!(format_lines_k(850), "850");
+        assert_eq!(format_lines_k(999), "999");
+        assert_eq!(format_lines_k(1_000), "1k");
+        assert_eq!(format_lines_k(1_250), "1.3k");
+        assert_eq!(format_lines_k(60_000), "60k");
+        assert_eq!(format_lines_k(62_345), "62.3k");
+        assert_eq!(format_lines_k(99_949), "99.9k");
+        assert_eq!(format_lines_k(99_950), "100k");
+        assert_eq!(format_lines_k(542_400), "542k");
+        assert_eq!(format_lines_k(542_710), "543k");
+        assert_eq!(format_lines_k(999_499), "999k");
+        assert_eq!(format_lines_k(999_500), "1M");
+        assert_eq!(format_lines_k(1_250_000), "1.3M");
+    }
+
+    #[test]
+    fn size_gate_boundary_exact_limit_and_negative_net_change() {
+        let budget = RepoSizeBudget {
+            prod_baseline: 50_000,
+            prod_allowance: 5_000,
+        };
+        // Exact boundary (code == limit = 55,000): NOT exceeded, shows remaining 0.
+        let at_limit = build_size_gate_line(55_000, Some(budget), 64, "");
+        let at_limit_str: String = at_limit.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(at_limit_str.contains("基线 50k + 余量 5k = 55k"), "{at_limit_str}");
+        assert!(at_limit_str.contains("还剩 0"), "{at_limit_str}");
+        assert!(!at_limit_str.contains("需要整理"), "{at_limit_str}");
+
+        // 1 line over limit (55,001 > 55,000): exceeded, need trim = 55,001 - 50,000 = 5,001 -> 5k.
+        let over = build_size_gate_line(55_001, Some(budget), 64, "");
+        let over_str: String = over.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(over_str.contains("需要整理 5k 行"), "{over_str}");
+
+        // Negative 7d net change displays U+2212 minus sign.
+        let mut ls = LineStatsSnapshot::default();
+        ls.win_7d.total = LineCountPair {
+            added: 500,
+            deleted: 1_900,
+            churn: 2_400,
+        };
+        let footer = build_change_footer_line(&ls, 64, "");
+        let footer_str: String = footer.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(footer_str.contains("改动  近 7 天日均 \u{2212}200"), "{footer_str}");
     }
 }

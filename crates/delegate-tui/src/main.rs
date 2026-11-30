@@ -1116,7 +1116,7 @@ fn main() {
                                     last_quota_refresh = Some(Instant::now());
                                     let _ = tx_quota.send(QuotaCmd::RefreshForce);
                                     // Refreshes account quota via `agy -p /usage` and line stats via `delegate lines --json`.
-                                    app.set_toast("正在刷新额度与代码改动…");
+                                    app.set_toast("正在刷新额度与代码量…");
                                 } else {
                                     app.set_toast("额度已在刷新中…");
                                 }

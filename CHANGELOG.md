@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `delegate`：修复跨仓登记的工作项在 `--after-applied ... --auto` 解锁时误派到登记仓库而非任务代码所在仓库的问题——自动派发目标仓库按「显式 `--repo DIR`（`work add` 与新增 `work wait --repo DIR` 可修改）> 前置运行（`--after-applied RUN|Wxx` 对应最近一次运行）所在仓库 > 登记时仓库（旧无 `repo` 项保持原 `cwd` 兼容）」解析，并将最终选定仓库写入 `work.jsonl`、`work_dispatched` 事件及 `work show`/自动派发回显；`work add` 检测到 `--brief` 位于其它仓库或标题/说明点名路径全在另一个已登记仓库时输出非阻断提示。
+- `delegate`：TUI 总览「代码改动」卡改为「代码量」——每仓以现有代码行（`code`，附测试/文档）与 `.iteration-speed.json` 门禁线（`size.prodBaseline` / `size.prodAllowance`，未超显基线+余量=门禁线与剩余、已超醒目显「需要整理 N 行」且 `N = 现有 − 基线`、未设显「未设门禁 · `delegate lines baseline`」）为主，底部保留一行次要「改动」（近 7 天日均净增、委派占比与每百万 token 行数），数字统一采用千分位缩写（如 `542k`）；`delegate lines` 默认排除规则补齐 `**/gen/**`、`**/dist/**`、`**/build/**`、`**/target/**`、`*.min.js`、`yarn.lock`、`uv.lock`（缓存升 v3，同步修复 `glob_match` 的 `**/` 跨段误匹配），JSON `totalLines.byRepo[]` 输出 `sizeBudget`，并新增 `delegate lines baseline [--allowance <行数|百分比>]` 写入/更新仓库 `.iteration-speed.json`（保留其余字段）。
 
 - `delegate`：TUI 合并工作表与运行表并去掉独立「运行」页签（4 页签：`1 工作 / 2 总览 / 3 额度 / 4 事件`，默认打开 `1 工作`）——工作项行新增「用量」合计与展开指示，按 `→`/`Enter` 展开名下按时间顺序排列的缩进运行子行（侦察、写手、审查状态与 reply 各轮，含阶段/状态、开始时间、耗时、用量与是否已合入；正在跑的工作项默认展开、其余默认收起），未挂工作项的运行统一归入末尾可展开的「未登记」组（剔除重复的 `ephemeral` 虚拟项）；原运行页的详情审查卡、全文（`Enter`）、Diff（`d`）、命令弹窗（`a/c/s/p`）、复制（`y`）与过滤（`/`）全部可在运行子行直接使用，并新增 `u` 快捷键按「仅看在跑」筛选。
 

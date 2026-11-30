@@ -1980,6 +1980,14 @@ pub struct LineCountPair {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct RepoWindowLineStats {
+    pub repo: String,
+    pub path: String,
+    pub total: LineCountPair,
+    pub code: LineCountPair,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct LineStatsWindow {
     pub key: String,
     pub label: String,
@@ -1990,6 +1998,7 @@ pub struct LineStatsWindow {
     pub delegated_share_pct: Option<u64>,
     pub lines_per_million_tokens: Option<u64>,
     pub tokens_total: u64,
+    pub by_repo: Vec<RepoWindowLineStats>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -2008,12 +2017,25 @@ pub struct TotalLineCounts {
     pub docs: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RepoSizeBudget {
+    pub prod_baseline: u64,
+    pub prod_allowance: u64,
+}
+
+impl RepoSizeBudget {
+    pub fn limit(self) -> u64 {
+        self.prod_baseline.saturating_add(self.prod_allowance)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct RepoTotalLines {
     pub repo: String,
     pub path: String,
     pub head: String,
     pub counts: TotalLineCounts,
+    pub size_budget: Option<RepoSizeBudget>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]

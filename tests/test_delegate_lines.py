@@ -490,6 +490,88 @@ class DelegateLinesTests(unittest.TestCase):
         self.assertIn(run_id, w24["delegatedRuns"])
         self.assertEqual(w24["byAttribution"]["delegated"]["added"], 2)
 
+    def test_zero_config_generated_excludes_and_lines_baseline_closed_loop(self):
+        now = int(time.time())
+        repo = _init_repo(
+            self.work / "repo-zero-cfg",
+            now - 3600,
+            {
+                "src/lib.rs": "".join(f"fn f{i}() {{}}\n" for i in range(100)),
+                "src/codegen/emit.rs": "fn emit() {}\n" * 10,  # NOT excluded (not a `gen` segment)
+                "tests/basic.rs": "fn t() {}\n" * 20,
+                "README.md": "# Demo\n" * 5,
+                # Default-excluded generated/build/lock artifacts:
+                "gen/types.rs": "pub struct A;\n" * 50,
+                "pkg/gen/schema.ts": "export type X = number;\n" * 40,
+                "dist/bundle.js": "var x=1;\n" * 60,
+                "build/out.js": "var y=2;\n" * 30,
+                "target/debug/tmp.rs": "fn tmp() {}\n" * 25,
+                "web/app.min.js": "console.log(1);\n" * 20,
+                "uv.lock": "version = 1\n" * 15,
+                "yarn.lock": "pkg@1:\n" * 15,
+            },
+        )
+        self._register_repos([repo])
+
+        # 1. Zero-config repo: counts existing lines, excludes generated artifacts, sizeBudget is null.
+        r1 = self.cli("lines", "--json", cwd=repo)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        d1 = json.loads(r1.stdout)
+        repo_entry = d1["totalLines"]["byRepo"][0]
+        self.assertEqual(repo_entry["code"], 110)  # 100 (src/lib.rs) + 10 (src/codegen/emit.rs)
+        self.assertEqual(repo_entry["test"], 20)
+        self.assertEqual(repo_entry["docs"], 5)
+        self.assertIsNone(repo_entry["sizeBudget"])
+
+        # 2. `delegate lines baseline` creates `.iteration-speed.json` with default 10% allowance.
+        b1 = self.cli("lines", "baseline", cwd=repo)
+        self.assertEqual(b1.returncode, 0, b1.stderr)
+        self.assertIn("size.prodBaseline = 110", b1.stdout)
+        self.assertIn("size.prodAllowance = 11", b1.stdout)
+        speed_cfg = repo / ".iteration-speed.json"
+        self.assertTrue(speed_cfg.is_file())
+        cfg_doc = json.loads(speed_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_doc["size"]["prodBaseline"], 110)
+        self.assertEqual(cfg_doc["size"]["prodAllowance"], 11)
+
+        # 3. `delegate lines --json` immediately picks up sizeBudget without needing a new commit.
+        r2 = self.cli("lines", "--json", cwd=repo)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        d2 = json.loads(r2.stdout)
+        self.assertEqual(
+            d2["totalLines"]["byRepo"][0]["sizeBudget"],
+            {"prodBaseline": 110, "prodAllowance": 11},
+        )
+
+        # 4. Existing `.iteration-speed.json` with sibling `gates` field is preserved on baseline update.
+        speed_cfg.write_text(
+            json.dumps({"gates": {"full": "5m"}, "size": {"prodBaseline": 1, "prodAllowance": 1}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        b2 = self.cli("lines", "baseline", "--allowance", "25", cwd=repo)
+        self.assertEqual(b2.returncode, 0, b2.stderr)
+        cfg_doc2 = json.loads(speed_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_doc2["gates"], {"full": "5m"})
+        self.assertEqual(cfg_doc2["size"]["prodBaseline"], 110)
+        self.assertEqual(cfg_doc2["size"]["prodAllowance"], 25)
+
+        b3 = self.cli("lines", "baseline", "--allowance", "20%", "--json", cwd=repo)
+        self.assertEqual(b3.returncode, 0, b3.stderr)
+        b3_doc = json.loads(b3.stdout)
+        self.assertEqual(b3_doc["prodBaseline"], 110)
+        self.assertEqual(b3_doc["prodAllowance"], 22)
+        self.assertEqual(b3_doc["limit"], 132)
+
+        # 5. Negation `!<glob>` in `.delegate.json` re-includes a default-excluded generated file.
+        (repo / ".delegate.json").write_text(
+            json.dumps({"lineStats": {"exclude": ["!gen/types.rs"]}}),
+            encoding="utf-8",
+        )
+        r3 = self.cli("lines", "--json", cwd=repo)
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        d3 = json.loads(r3.stdout)
+        self.assertEqual(d3["totalLines"]["byRepo"][0]["code"], 160)
+
 
 if __name__ == "__main__":
     unittest.main()

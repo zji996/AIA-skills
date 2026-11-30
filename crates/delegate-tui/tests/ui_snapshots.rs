@@ -3247,19 +3247,16 @@ fn overview_renders_line_stats_card_wide_and_narrow_and_survives_snapshot_refres
     // Wide overview (right column card)
     let wide = render_to_string(&mut app, 150, 44);
     assert_lines_fit_width(&wide, 150);
-    assert!(wide.contains("代码改动"), "{wide}");
-    assert!(wide.contains("+1,204 / \u{2212}310"), "{wide}");
-    assert!(wide.contains("+14,808 / \u{2212}4,667"), "{wide}");
-    assert!(wide.contains("委派占比") && wide.contains("82%") && wide.contains("77%"), "{wide}");
-    assert!(wide.contains("每百万 token") && wide.contains("35 行") && wide.contains("41 行"), "{wide}");
-    assert!(wide.contains("7 天每日") && wide.contains('█'), "{wide}");
+    assert!(wide.contains("代码量"), "{wide}");
+    assert!(wide.contains("暂无仓库代码量统计"), "{wide}");
+    assert!(wide.contains("改动") && wide.contains("近 7 天日均 +1.4k"), "{wide}");
+    assert!(wide.contains("委派 77%") && wide.contains("41 行/M tok"), "{wide}");
 
     // Narrow overview (single-column flow)
     let narrow = render_to_string(&mut app, 80, 48);
     assert_lines_fit_width(&narrow, 80);
-    assert!(narrow.contains("▸ 代码改动"), "{narrow}");
-    assert!(narrow.contains("+1,940 / \u{2212}438"), "{narrow}");
-    assert!(narrow.contains("7 天每日") && narrow.contains('█'), "{narrow}");
+    assert!(narrow.contains("▸ 代码量"), "{narrow}");
+    assert!(narrow.contains("改动") && narrow.contains("近 7 天日均 +1.4k"), "{narrow}");
 
     // Applying a new AppSnapshot (whose line_stats is None) preserves existing line_stats.
     let mut next_snap = app.snapshot.clone();
@@ -3269,98 +3266,129 @@ fn overview_renders_line_stats_card_wide_and_narrow_and_survives_snapshot_refres
 }
 
 #[test]
-fn overview_renders_total_lines_summary_and_per_repo_breakdown() {
+fn overview_renders_code_size_card_gate_states_under_over_and_unconfigured() {
     use delegate_tui::app::ViewTab;
     use delegate_tui::data::parse_line_stats_json;
 
     let mut app = make_sample_app();
-    let sample_repo_path = app.snapshot.repos[0].path.display().to_string();
-    let sample_repo_label = app.snapshot.repos[0].label.clone();
 
-    let raw = format!(
-        r#"{{
-            "totalLines": {{
-                "total": 412345,
-                "code": 310000,
-                "test": 82000,
-                "docs": 20345,
-                "byRepo": [
-                    {{
-                        "repo": "{sample_repo_label}",
-                        "path": "{sample_repo_path}",
-                        "head": "aaa111",
-                        "total": 350000,
-                        "code": 260000,
-                        "test": 75000,
-                        "docs": 15000
-                    }},
-                    {{
-                        "repo": "aia-skills",
-                        "path": "/tmp/aia-skills",
-                        "head": "bbb222",
-                        "total": 62345,
-                        "code": 50000,
-                        "test": 7000,
-                        "docs": 5345
-                    }}
-                ],
-                "dailyTotals": [
-                    {{"date": "2026-11-26", "total": 410000, "code": 308000, "test": 81655, "docs": 20345}},
-                    {{"date": "2026-11-27", "total": 412345, "code": 310000, "test": 82000, "docs": 20345}}
-                ]
-            }},
-            "windows": [
-                {{
-                    "key": "24h",
-                    "label": "24 小时",
-                    "total": {{"added": 3120, "deleted": 870, "churn": 3990}},
-                    "byCategory": {{
-                        "code": {{"total": {{"added": 2000, "deleted": 600, "churn": 2600}}}},
-                        "test": {{"total": {{"added": 900, "deleted": 200, "churn": 1100}}}},
-                        "docs": {{"total": {{"added": 220, "deleted": 70, "churn": 290}}}}
-                    }},
-                    "delegatedSharePct": 85.0,
-                    "linesPerMillionTokens": 42.0
-                }},
-                {{
-                    "key": "7d",
-                    "label": "7 天",
-                    "total": {{"added": 14808, "deleted": 4667, "churn": 19475}},
-                    "byCategory": {{
-                        "code": {{"total": {{"added": 9876, "deleted": 3402, "churn": 13278}}}},
-                        "test": {{"total": {{"added": 4120, "deleted": 960, "churn": 5080}}}},
-                        "docs": {{"total": {{"added": 812, "deleted": 305, "churn": 1117}}}}
-                    }},
-                    "delegatedSharePct": 77.0,
-                    "linesPerMillionTokens": 41.0
-                }}
+    // Three fictional repos covering all three gate states:
+    // 1) demo-core: within budget (code 542,400 <= 540,000 + 60,000 = 600,000; remaining 57,600 -> 57.6k)
+    // 2) demo-tools: exceeded budget (code 62,345 > 50,000 + 5,000 = 55,000; need trim 62,345 - 50,000 = 12,345 -> 12.3k)
+    // 3) demo-new: unconfigured (no sizeBudget -> shows `delegate lines baseline` prompt)
+    let raw = r#"{
+        "totalLines": {
+            "total": 755445,
+            "code": 618945,
+            "test": 123500,
+            "docs": 13000,
+            "byRepo": [
+                {
+                    "repo": "demo-core",
+                    "path": "/tmp/demo-core",
+                    "head": "aaa111",
+                    "total": 664400,
+                    "code": 542400,
+                    "test": 112000,
+                    "docs": 10000,
+                    "sizeBudget": {
+                        "prodBaseline": 540000,
+                        "prodAllowance": 60000
+                    }
+                },
+                {
+                    "repo": "demo-tools",
+                    "path": "/tmp/demo-tools",
+                    "head": "bbb222",
+                    "total": 72545,
+                    "code": 62345,
+                    "test": 8400,
+                    "docs": 1800,
+                    "sizeBudget": {
+                        "prodBaseline": 50000,
+                        "prodAllowance": 5000
+                    }
+                },
+                {
+                    "repo": "demo-new",
+                    "path": "/tmp/demo-new",
+                    "head": "ccc333",
+                    "total": 18500,
+                    "code": 14200,
+                    "test": 3100,
+                    "docs": 1200,
+                    "sizeBudget": null
+                }
             ],
-            "daily7d": [
-                {{"date": "2026-11-26", "added": 1000, "deleted": 200, "churn": 1200}},
-                {{"date": "2026-11-27", "added": 3120, "deleted": 870, "churn": 3990}}
-            ],
-            "errors": []
-        }}"#
-    );
-    let ls = parse_line_stats_json(&raw).unwrap();
+            "dailyTotals": [
+                {"date": "2026-11-26", "total": 753000, "code": 617000, "test": 123000, "docs": 13000},
+                {"date": "2026-11-27", "total": 755445, "code": 618945, "test": 123500, "docs": 13000}
+            ]
+        },
+        "windows": [
+            {
+                "key": "24h",
+                "label": "24 小时",
+                "total": {"added": 3120, "deleted": 870, "churn": 3990},
+                "byCategory": {
+                    "code": {"total": {"added": 2000, "deleted": 600, "churn": 2600}},
+                    "test": {"total": {"added": 900, "deleted": 200, "churn": 1100}},
+                    "docs": {"total": {"added": 220, "deleted": 70, "churn": 290}}
+                },
+                "delegatedSharePct": 85.0,
+                "linesPerMillionTokens": 42.0
+            },
+            {
+                "key": "7d",
+                "label": "7 天",
+                "total": {"added": 14808, "deleted": 4667, "churn": 19475},
+                "byCategory": {
+                    "code": {"total": {"added": 9876, "deleted": 3402, "churn": 13278}},
+                    "test": {"total": {"added": 4120, "deleted": 960, "churn": 5080}},
+                    "docs": {"total": {"added": 812, "deleted": 305, "churn": 1117}}
+                },
+                "delegatedSharePct": 77.0,
+                "linesPerMillionTokens": 41.0
+            }
+        ],
+        "daily7d": [],
+        "errors": []
+    }"#;
+    let ls = parse_line_stats_json(raw).unwrap();
     app.snapshot.line_stats = Some(ls);
     app.last_fingerprint = app.snapshot.data_fingerprint();
 
-    // 1. Overview wide: header summary + per-repo category rows
+    // 1. Overview wide: card title + 3 gate states + secondary change footer
     app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Overview);
     let wide = render_to_string(&mut app, 150, 48);
     assert_lines_fit_width(&wide, 150);
-    assert!(wide.contains("总 41.2 万行"), "{wide}");
-    assert!(wide.contains("+3,120/\u{2212}870"), "{wide}");
-    assert!(wide.contains("35.0万") && wide.contains("代码 26.0万") && wide.contains("测试 7.5万"), "{wide}");
-    assert!(wide.contains("aia-skills") && wide.contains("6.2万"), "{wide}");
+    assert!(wide.contains("代码量"), "{wide}");
+    // Within budget
+    assert!(wide.contains("demo-core") && wide.contains("现有 542k") && wide.contains("测试 112k") && wide.contains("文档 10k"), "{wide}");
+    assert!(wide.contains("基线 540k + 余量 60k = 600k") && wide.contains("还剩 57.6k"), "{wide}");
+    // Exceeded budget (N = 62,345 - 50,000 = 12,345 -> 12.3k)
+    assert!(wide.contains("demo-tools") && wide.contains("现有 62.3k") && wide.contains("测试 8.4k") && wide.contains("文档 1.8k"), "{wide}");
+    assert!(wide.contains("⚠ 需要整理 12.3k 行（超门禁线 55k，基线 50k）"), "{wide}");
+    // Unconfigured
+    assert!(wide.contains("demo-new") && wide.contains("现有 14.2k") && wide.contains("测试 3.1k") && wide.contains("文档 1.2k"), "{wide}");
+    assert!(wide.contains("未设门禁 · delegate lines baseline"), "{wide}");
+    // Secondary change line at bottom
+    assert!(wide.contains("改动  近 7 天日均 +1.4k · 委派 77% · 41 行/M tok"), "{wide}");
 
-    // 2. Overview narrow: single-column flow also includes total lines
-    let narrow = render_to_string(&mut app, 80, 52);
+    // 2. Overview narrow: single-column flow also renders all 3 gate states cleanly
+    let narrow = render_to_string(&mut app, 80, 56);
     assert_lines_fit_width(&narrow, 80);
-    assert!(narrow.contains("总 41.2 万行"), "{narrow}");
-    assert!(narrow.contains("aia-skills"), "{narrow}");
+    assert!(narrow.contains("▸ 代码量"), "{narrow}");
+    assert!(narrow.contains("基线 540k + 余量 60k = 600k") && narrow.contains("还剩 57.6k"), "{narrow}");
+    assert!(narrow.contains("⚠ 需要整理 12.3k 行"), "{narrow}");
+    assert!(narrow.contains("未设门禁 · delegate lines baseline"), "{narrow}");
+    assert!(narrow.contains("改动  近 7 天日均 +1.4k"), "{narrow}");
+
+    // 3. Compact narrow width: unconfigured hint degrades to command only without overflow
+    let compact = render_to_string(&mut app, 36, 56);
+    assert_lines_fit_width(&compact, 36);
+    assert!(compact.contains("delegate lines baseline"), "{compact}");
 }
 
 #[test]

@@ -15,7 +15,14 @@ pub const DEFAULT_EXCLUDE_GLOBS: &[&str] = &[
     "**/Cargo.lock",
     "**/pnpm-lock.yaml",
     "**/package-lock.json",
+    "**/yarn.lock",
+    "**/uv.lock",
     "**/generated/**",
+    "**/gen/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/target/**",
+    "**/*.min.js",
     "**/__snapshots__/**",
     "**/*.snap",
     "**/*.golden.md",
@@ -34,7 +41,7 @@ const TEST_GLOBS: &[&str] = &[
 
 const DAY_SECS: i64 = 86_400;
 const SEVEN_DAYS_SECS: i64 = 7 * DAY_SECS;
-const CACHE_VERSION: u64 = 2;
+const CACHE_VERSION: u64 = 3;
 const MAX_DAILY_TOTAL_POINTS: usize = 90;
 const MINUS_SIGN: char = '\u{2212}'; // U+2212 '−'
 
@@ -1373,6 +1380,108 @@ impl ChainIndex {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeBudget {
+    pub prod_baseline: u64,
+    pub prod_allowance: u64,
+}
+
+impl SizeBudget {
+    pub fn limit(self) -> u64 {
+        self.prod_baseline.saturating_add(self.prod_allowance)
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({
+            "prodBaseline": self.prod_baseline,
+            "prodAllowance": self.prod_allowance,
+        })
+    }
+}
+
+/// Read optional `size.prodBaseline` and `size.prodAllowance` from `<repo>/.iteration-speed.json`.
+/// Missing files, malformed JSON, or absent/non-u64 fields silently yield `None`.
+pub fn load_repo_size_budget(repo: &Path) -> Option<SizeBudget> {
+    let raw = fs::read_to_string(repo.join(".iteration-speed.json")).ok()?;
+    parse_size_budget_json(&raw)
+}
+
+fn parse_size_budget_json(raw: &str) -> Option<SizeBudget> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let size = val.get("size")?;
+    Some(SizeBudget {
+        prod_baseline: size.get("prodBaseline")?.as_u64()?,
+        prod_allowance: size.get("prodAllowance")?.as_u64()?,
+    })
+}
+
+fn compute_allowance(baseline: u64, raw: Option<&str>) -> Res<u64> {
+    let Some(spec) = raw else {
+        return Ok(((baseline as f64) * 0.10).round() as u64);
+    };
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("invalid --allowance: value must not be empty".into());
+    }
+    if let Some(pct_raw) = trimmed.strip_suffix('%') {
+        let pct: f64 = pct_raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid --allowance percentage: {spec:?}"))?;
+        if !pct.is_finite() || pct < 0.0 {
+            return Err(format!(
+                "invalid --allowance percentage: {spec:?} (must be >= 0)"
+            ));
+        }
+        return Ok(((baseline as f64) * pct / 100.0).round() as u64);
+    }
+    let cleaned = trimmed.replace([',', '_'], "");
+    cleaned.parse::<u64>().map_err(|_| {
+        format!(
+            "invalid --allowance: {spec:?} (expected integer lines or percentage such as 10%)"
+        )
+    })
+}
+
+fn write_repo_size_budget(repo: &Path, budget: SizeBudget) -> Res<PathBuf> {
+    let path = repo.join(".iteration-speed.json");
+    let mut root = if path.exists() {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+        if raw.trim().is_empty() {
+            Map::new()
+        } else {
+            let val: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("解析 {} 失败：{e}", path.display()))?;
+            match val {
+                Value::Object(map) => map,
+                _ => {
+                    return Err(format!("{} 顶层必须是 JSON 对象", path.display()));
+                }
+            }
+        }
+    } else {
+        Map::new()
+    };
+
+    let size_entry = root
+        .entry("size".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if size_entry.is_null() {
+        *size_entry = Value::Object(Map::new());
+    }
+    let Some(size_obj) = size_entry.as_object_mut() else {
+        return Err(format!("{} 的 size 字段必须是对象", path.display()));
+    };
+    size_obj.insert("prodBaseline".to_string(), json!(budget.prod_baseline));
+    size_obj.insert("prodAllowance".to_string(), json!(budget.prod_allowance));
+
+    let formatted = serde_json::to_string_pretty(&Value::Object(root))
+        .map_err(|e| format!("序列化 {} 失败：{e}", path.display()))?;
+    atomic_write(&path, format!("{formatted}\n"))?;
+    Ok(path)
+}
+
 struct RepoData {
     label: String,
     path: PathBuf,
@@ -1380,6 +1489,7 @@ struct RepoData {
     commits: Vec<CommitStat>,
     total_lines: TotalLineCounts,
     daily_totals: Vec<DailyTotalPoint>,
+    size_budget: Option<SizeBudget>,
 }
 
 struct RepoTotalResult {
@@ -1387,6 +1497,7 @@ struct RepoTotalResult {
     path: PathBuf,
     head: String,
     counts: TotalLineCounts,
+    size_budget: Option<SizeBudget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1753,8 +1864,31 @@ fn render_human(
         for r in &totals.by_repo {
             let lbl = pad_right(&format!("[{}]", r.label), label_w);
             let tot = pad_left(&format_commas(r.counts.total()), total_w);
+            let budget_note = match r.size_budget {
+                Some(b) => {
+                    let limit = b.limit();
+                    if r.counts.code > limit {
+                        let need = r.counts.code.saturating_sub(b.prod_baseline);
+                        format!(
+                            "；超出门禁 {}，需整理 {} 行",
+                            format_commas(limit),
+                            format_commas(need)
+                        )
+                    } else {
+                        let rem = limit.saturating_sub(r.counts.code);
+                        format!(
+                            "；门禁 {} + {} = {}，还剩 {}",
+                            format_commas(b.prod_baseline),
+                            format_commas(b.prod_allowance),
+                            format_commas(limit),
+                            format_commas(rem)
+                        )
+                    }
+                }
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "{lbl}{col_gap}{tot} 行（代码 {} · 测试 {} · 文档 {}）\n",
+                "{lbl}{col_gap}{tot} 行（代码 {} · 测试 {} · 文档 {}{budget_note}）\n",
                 format_commas(r.counts.code),
                 format_commas(r.counts.test),
                 format_commas(r.counts.docs),
@@ -1847,6 +1981,7 @@ fn render_json(
                 "code": r.counts.code,
                 "test": r.counts.test,
                 "docs": r.counts.docs,
+                "sizeBudget": r.size_budget.map(SizeBudget::to_json),
             })
         })
         .collect();
@@ -1891,10 +2026,85 @@ fn render_json(
     })
 }
 
+fn command_baseline(args: &[String]) -> Res<i32> {
+    let (pos, flags, kv) = crate::parse_simple(
+        "lines baseline",
+        args,
+        &["--json"],
+        &["--allowance", "--repo"],
+    )?;
+    if let Some(extra) = pos.first() {
+        return Err(unrecognized_arg(
+            extra,
+            &["--allowance", "--repo", "--json"],
+            "lines baseline",
+        ));
+    }
+    let json_mode = crate::has(&flags, "--json");
+    let start_dir = match crate::value(&kv, "--repo") {
+        Some(p) => PathBuf::from(p),
+        None => std::env::current_dir().map_err(|e| format!("无法获取当前目录：{e}"))?,
+    };
+    if !start_dir.exists() {
+        return Err(format!("目录不存在：{}", start_dir.display()));
+    }
+    let top = git_text(&start_dir, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| format!("{} 不是有效的 git 仓库", start_dir.display()))?;
+    let repo_root = PathBuf::from(top.trim());
+
+    let exclude_rules = load_repo_exclude_rules(&repo_root)?;
+    let head_opt = resolve_default_branch_head(&repo_root)?;
+    let (head_sha, counts) = match head_opt {
+        Some(sha) => {
+            let c = compute_repo_total_lines(&repo_root, &sha, &exclude_rules)?;
+            (sha, c)
+        }
+        None => (String::new(), TotalLineCounts::default()),
+    };
+
+    let allowance = compute_allowance(counts.code, crate::value(&kv, "--allowance"))?;
+    let budget = SizeBudget {
+        prod_baseline: counts.code,
+        prod_allowance: allowance,
+    };
+    let config_path = write_repo_size_budget(&repo_root, budget)?;
+
+    if json_mode {
+        println!(
+            "{}",
+            json!({
+                "repo": repo_root.display().to_string(),
+                "configPath": config_path.display().to_string(),
+                "head": head_sha,
+                "prodBaseline": budget.prod_baseline,
+                "prodAllowance": budget.prod_allowance,
+                "limit": budget.limit(),
+                "counts": counts.to_json(),
+            })
+        );
+    } else {
+        println!(
+            "已写入 {}：size.prodBaseline = {}，size.prodAllowance = {}（门禁线 {}）",
+            config_path.display(),
+            format_commas(budget.prod_baseline),
+            format_commas(budget.prod_allowance),
+            format_commas(budget.limit()),
+        );
+    }
+    Ok(0)
+}
+
 pub fn command(args: &[String]) -> Res<i32> {
+    if args.first().map(String::as_str) == Some("baseline") {
+        return command_baseline(&args[1..]);
+    }
     let (pos, flags, kv) = crate::parse_simple("lines", args, &["--json"], &["--since", "--by"])?;
     if let Some(extra) = pos.first() {
-        return Err(unrecognized_arg(extra, &["--json", "--since", "--by"], "lines"));
+        return Err(unrecognized_arg(
+            extra,
+            &["baseline", "--json", "--since", "--by"],
+            "lines",
+        ));
     }
     let json_mode = crate::has(&flags, "--json");
     let by_repo = match crate::value(&kv, "--by") {
@@ -1995,6 +2205,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         };
         let Some(head_sha) = head_opt else {
             // Empty git repo with 0 commits.
+            let size_budget = load_repo_size_budget(&repo);
             repos_data.push(RepoData {
                 label,
                 path: repo,
@@ -2002,6 +2213,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                 commits: Vec::new(),
                 total_lines: TotalLineCounts::default(),
                 daily_totals: Vec::new(),
+                size_budget,
             });
             continue;
         };
@@ -2078,6 +2290,7 @@ pub fn command(args: &[String]) -> Res<i32> {
             (commits, total_lines, daily_totals)
         };
 
+        let size_budget = load_repo_size_budget(&repo);
         repos_data.push(RepoData {
             label,
             path: repo,
@@ -2085,6 +2298,7 @@ pub fn command(args: &[String]) -> Res<i32> {
             commits,
             total_lines,
             daily_totals,
+            size_budget,
         });
     }
 
@@ -2246,6 +2460,7 @@ pub fn command(args: &[String]) -> Res<i32> {
             path: rd.path.clone(),
             head: rd.head.clone(),
             counts: rd.total_lines,
+            size_budget: rd.size_budget,
         });
     }
     repo_totals.sort_by(|a, b| {
@@ -2290,23 +2505,45 @@ mod tests {
         assert!(is_excluded("pnpm-lock.yaml", &[]));
         assert!(is_excluded("package-lock.json", &[]));
         assert!(is_excluded("yarn.lock", &[]));
+        assert!(is_excluded("uv.lock", &[]));
         assert!(is_excluded("generated/schema.rs", &[]));
         assert!(is_excluded("src/generated/a/b.ts", &[]));
+        assert!(is_excluded("gen/types.rs", &[]));
+        assert!(is_excluded("src/gen/api.ts", &[]));
+        assert!(is_excluded("dist/bundle.js", &[]));
+        assert!(is_excluded("web/dist/app.js", &[]));
+        assert!(is_excluded("build/out.js", &[]));
+        assert!(is_excluded("packages/a/build/index.js", &[]));
+        assert!(is_excluded("target/debug/app.rs", &[]));
+        assert!(is_excluded("crates/a/target/foo.rs", &[]));
+        assert!(is_excluded("web/vendor.min.js", &[]));
+        assert!(is_excluded("app.min.js", &[]));
         assert!(is_excluded("ui/__snapshots__/card.snap", &[]));
         assert!(is_excluded("tests/out.snap", &[]));
         assert!(is_excluded("docs/api.golden.md", &[]));
         assert!(!is_excluded("src/main.rs", &[]));
+        // Directory-segment globs must NOT exclude lookalike directory names.
+        assert!(!is_excluded("src/codegen/emit.rs", &[]));
+        assert!(!is_excluded("src/rebuild/index.rs", &[]));
+        assert!(!is_excluded("src/redist/pack.rs", &[]));
+        assert!(!is_excluded("src/retarget/link.rs", &[]));
 
         // Negation re-includes a default-excluded file; later positive re-excludes it.
         let rules = vec![
             "vendor/**".to_string(),
             "!vendor/keep.rs".to_string(),
             "!**/generated/hand.rs".to_string(),
+            "!**/gen/hand.rs".to_string(),
+            "!web/keep.min.js".to_string(),
         ];
         assert!(is_excluded("vendor/lib.rs", &rules));
         assert!(!is_excluded("vendor/keep.rs", &rules));
         assert!(!is_excluded("src/generated/hand.rs", &rules));
         assert!(is_excluded("src/generated/auto.rs", &rules));
+        assert!(!is_excluded("pkg/gen/hand.rs", &rules));
+        assert!(is_excluded("pkg/gen/auto.rs", &rules));
+        assert!(!is_excluded("web/keep.min.js", &rules));
+        assert!(is_excluded("web/other.min.js", &rules));
 
         // Later rule overrides earlier negation.
         let rules2 = vec![
@@ -2517,5 +2754,75 @@ mod tests {
         assert_eq!(two_days[0].counts.total(), 399_000);
         assert_eq!(two_days[1].date, "2026-11-27");
         assert_eq!(two_days[1].counts.total(), 401_000);
+    }
+
+    #[test]
+    fn size_budget_parsing_allowance_and_write_preserves_other_fields() {
+        assert_eq!(
+            parse_size_budget_json(r#"{"gates":{"full":"6m"},"size":{"prodBaseline":120000,"prodAllowance":15000}}"#),
+            Some(SizeBudget {
+                prod_baseline: 120_000,
+                prod_allowance: 15_000,
+            })
+        );
+        assert_eq!(parse_size_budget_json(r#"{"gates":{"full":"6m"}}"#), None);
+        assert_eq!(parse_size_budget_json(r#"{"size":{"prodBaseline":120000}}"#), None);
+        assert_eq!(parse_size_budget_json("not json"), None);
+
+        assert_eq!(compute_allowance(100_000, None).unwrap(), 10_000);
+        assert_eq!(compute_allowance(55, None).unwrap(), 6);
+        assert_eq!(compute_allowance(100_000, Some("15%")).unwrap(), 15_000);
+        assert_eq!(compute_allowance(100_000, Some("12.5%")).unwrap(), 12_500);
+        assert_eq!(compute_allowance(100_000, Some("25000")).unwrap(), 25_000);
+        assert_eq!(compute_allowance(100_000, Some("25,000")).unwrap(), 25_000);
+        assert!(compute_allowance(100_000, Some("-5%")).is_err());
+        assert!(compute_allowance(100_000, Some("abc")).is_err());
+        assert!(compute_allowance(100_000, Some("")).is_err());
+
+        // Write creates new file when absent, then preserves sibling keys on update.
+        let tmp = std::env::temp_dir().join(format!(
+            "delegate-lines-budget-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let created = write_repo_size_budget(
+            &tmp,
+            SizeBudget {
+                prod_baseline: 42_000,
+                prod_allowance: 4_200,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_repo_size_budget(&tmp),
+            Some(SizeBudget {
+                prod_baseline: 42_000,
+                prod_allowance: 4_200,
+            })
+        );
+
+        // Seed sibling keys (`gates` + extra field in `size`) and verify update preserves them.
+        fs::write(
+            &created,
+            "{\n  \"gates\": {\n    \"full\": \"5m\"\n  },\n  \"size\": {\n    \"note\": \"keep\",\n    \"prodBaseline\": 1000,\n    \"prodAllowance\": 100\n  }\n}\n",
+        )
+        .unwrap();
+        write_repo_size_budget(
+            &tmp,
+            SizeBudget {
+                prod_baseline: 50_000,
+                prod_allowance: 5_000,
+            },
+        )
+        .unwrap();
+        let updated: Value = serde_json::from_str(&fs::read_to_string(&created).unwrap()).unwrap();
+        assert_eq!(updated["gates"]["full"], "5m");
+        assert_eq!(updated["size"]["note"], "keep");
+        assert_eq!(updated["size"]["prodBaseline"], 50_000);
+        assert_eq!(updated["size"]["prodAllowance"], 5_000);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

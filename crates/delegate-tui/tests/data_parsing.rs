@@ -536,7 +536,11 @@ fn parse_line_stats_json_reads_total_lines_by_repo_and_daily_totals() {
                     "total": 350000,
                     "code": 260000,
                     "test": 75000,
-                    "docs": 15000
+                    "docs": 15000,
+                    "sizeBudget": {
+                        "prodBaseline": 240000,
+                        "prodAllowance": 30000
+                    }
                 },
                 {
                     "repo": "repo-beta",
@@ -545,7 +549,8 @@ fn parse_line_stats_json_reads_total_lines_by_repo_and_daily_totals() {
                     "total": 62345,
                     "code": 50000,
                     "test": 7000,
-                    "docs": 5345
+                    "docs": 5345,
+                    "sizeBudget": null
                 }
             ],
             "dailyTotals": [
@@ -569,7 +574,12 @@ fn parse_line_stats_json_reads_total_lines_by_repo_and_daily_totals() {
     assert_eq!(tl.by_repo.len(), 2);
     assert_eq!(tl.by_repo[0].repo, "repo-alpha");
     assert_eq!(tl.by_repo[0].counts.total, 350000);
+    let sb = tl.by_repo[0].size_budget.expect("repo-alpha size_budget");
+    assert_eq!(sb.prod_baseline, 240000);
+    assert_eq!(sb.prod_allowance, 30000);
+    assert_eq!(sb.limit(), 270000);
     assert_eq!(tl.by_repo[1].repo, "repo-beta");
+    assert!(tl.by_repo[1].size_budget.is_none());
     assert_eq!(tl.daily_totals.len(), 2);
     assert_eq!(tl.daily_totals[0].total, 410000);
     assert_eq!(tl.daily_totals[1].total, 412345);

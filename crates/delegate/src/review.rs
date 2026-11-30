@@ -139,12 +139,13 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
         }
         let res = if pi == pb.len() {
             si == sb.len()
-        } else if pb[pi..].starts_with(b"**/") {
-            // Zero directories, or skip one segment (or one char across '/').
+        } else if pb[pi..].starts_with(b"**/") && (pi == 0 || pb[pi - 1] == b'/') {
+            // Zero full directory segments, or skip one complete directory segment (`[^/]*/`).
             dp(pb, sb, pi + 3, si, memo)
-                || (si < sb.len()
-                    && (dp(pb, sb, pi, si + 1, memo)
-                        || (sb[si] == b'/' && dp(pb, sb, pi + 3, si + 1, memo))))
+                || sb[si..]
+                    .iter()
+                    .position(|&b| b == b'/')
+                    .is_some_and(|rel| dp(pb, sb, pi, si + rel + 1, memo))
         } else if pb[pi..].starts_with(b"**") {
             // `**` matches anything including '/'.
             dp(pb, sb, pi + 2, si, memo) || (si < sb.len() && dp(pb, sb, pi, si + 1, memo))
@@ -6142,6 +6143,14 @@ mod tests {
         assert!(!glob_match("prompts/", "prompts2/a.md"));
         assert!(glob_match("a?.txt", "ab.txt"));
         assert!(!glob_match("a?.txt", "a/.txt"));
+        // `**/` must match complete directory segments only, never a suffix of a segment name.
+        assert!(glob_match("**/gen/**", "gen/schema.rs"));
+        assert!(glob_match("**/gen/**", "src/gen/schema.rs"));
+        assert!(!glob_match("**/gen/**", "src/codegen/schema.rs"));
+        assert!(!glob_match("**/dist/**", "src/redist/a.rs"));
+        assert!(!glob_match("**/build/**", "src/rebuild/a.rs"));
+        assert!(!glob_match("**/target/**", "src/retarget/a.rs"));
+        assert!(!glob_match("**/Cargo.lock", "myCargo.lock"));
     }
 
     #[test]
