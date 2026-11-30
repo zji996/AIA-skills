@@ -3316,6 +3316,92 @@ fn parse_stall_warning(val: Option<&Value>) -> Option<StallWarningInfo> {
     })
 }
 
+/// Normalize a running agy process's role using `tier`/`mode` when the backend emitted `"author"`
+/// (or omitted `role`), so standalone review (`tier=review`) and scout (`tier=scout` / `mode=read-only`)
+/// runs are never mislabeled as authors. Post-write auto-reviewers (`role="reviewer"`) stay untouched.
+pub(crate) fn refine_running_agy_role(
+    role: Option<&str>,
+    tier: Option<&str>,
+    mode: Option<&str>,
+) -> Option<String> {
+    if matches!(role, Some("author") | None) {
+        if tier == Some("review") {
+            return Some("review".to_string());
+        }
+        if tier == Some("scout") || mode == Some("read-only") {
+            return Some("scout".to_string());
+        }
+    }
+    role.map(str::to_string)
+}
+
+/// Enrich running agy processes with display name, repository lane key, and corrected role from
+/// loaded `RepoGroup` runs (fallback for snapshots emitted by older `delegate` binaries).
+pub fn enrich_agy_procs_from_groups(groups: &[RepoGroup], agy_accounts: &mut AgyAccountsState) {
+    struct RunMeta {
+        display: String,
+        repo: String,
+        tier: Option<String>,
+        mode: String,
+    }
+    let mut id_to_meta: HashMap<&str, RunMeta> = HashMap::new();
+    for g in groups {
+        for r in &g.runs {
+            let label = if !r.display_name.is_empty() {
+                r.display_name.clone()
+            } else if !r.name.is_empty() {
+                r.name.clone()
+            } else {
+                strip_run_id_timestamp(&r.run).to_string()
+            };
+            let repo_key = crate::app::App::repo_lane_key(&r.display_repo_name());
+            id_to_meta.insert(
+                r.run.as_str(),
+                RunMeta {
+                    display: label.clone(),
+                    repo: repo_key.clone(),
+                    tier: r.tier.clone(),
+                    mode: r.mode.clone(),
+                },
+            );
+            for cid in &r.chain_ids {
+                id_to_meta.entry(cid.as_str()).or_insert_with(|| RunMeta {
+                    display: label.clone(),
+                    repo: repo_key.clone(),
+                    tier: r.tier.clone(),
+                    mode: r.mode.clone(),
+                });
+            }
+        }
+    }
+    for proc in &mut agy_accounts.running_agy {
+        if let Some(ref rid) = proc.run {
+            if let Some(meta) = id_to_meta.get(rid.as_str()) {
+                proc.run_name = Some(meta.display.clone());
+                if proc.repo.is_none() && !meta.repo.is_empty() {
+                    proc.repo = Some(meta.repo.clone());
+                }
+                if proc.tier.is_none() {
+                    proc.tier = meta.tier.clone();
+                }
+                if proc.mode.is_none() && !meta.mode.is_empty() {
+                    proc.mode = Some(meta.mode.clone());
+                }
+            } else if proc.run_name.is_none() {
+                let stripped = strip_run_id_timestamp(rid);
+                if stripped != rid && !is_short_hex_hash(stripped) {
+                    proc.run_name = Some(stripped.to_string());
+                }
+            }
+        }
+        proc.role = refine_running_agy_role(
+            proc.role.as_deref(),
+            proc.tier.as_deref(),
+            proc.mode.as_deref(),
+        );
+    }
+}
+
 /// Replace raw run IDs in event summaries and running agy processes with human-readable
 /// run/chain display names (resolving reply runs like `20261125-115816-7ddc` to their chain
 /// name or `reply to <name>`).
@@ -3363,18 +3449,7 @@ fn enrich_run_names_from_groups(
             }
         }
     }
-    for proc in &mut agy_accounts.running_agy {
-        if let Some(ref rid) = proc.run {
-            if let Some(disp) = id_to_display.get(rid.as_str()) {
-                proc.run_name = Some(disp.clone());
-            } else if proc.run_name.is_none() {
-                let stripped = strip_run_id_timestamp(rid);
-                if stripped != rid && !is_short_hex_hash(stripped) {
-                    proc.run_name = Some(stripped.to_string());
-                }
-            }
-        }
-    }
+    enrich_agy_procs_from_groups(groups, agy_accounts);
 }
 
 fn is_short_hex_hash(s: &str) -> bool {
@@ -4369,11 +4444,26 @@ pub fn parse_agy_accounts_value(v: &Value) -> AgyAccountsState {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let role = p
-                .get("role")
+            let repo = p
+                .get("repo")
+                .and_then(Value::as_str)
+                .map(crate::app::App::repo_lane_key)
+                .filter(|s| !s.is_empty());
+            let tier = p
+                .get("tier")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let mode = p
+                .get("mode")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let raw_role = p
+                .get("role")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let role = refine_running_agy_role(raw_role, tier.as_deref(), mode.as_deref());
             let round = p
                 .get("round")
                 .and_then(Value::as_str)
@@ -4389,6 +4479,9 @@ pub fn parse_agy_accounts_value(v: &Value) -> AgyAccountsState {
                 pid,
                 run,
                 run_name,
+                repo,
+                tier,
+                mode,
                 role,
                 round,
                 account,

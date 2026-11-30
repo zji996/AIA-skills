@@ -305,7 +305,7 @@ pub struct App {
     pub selected_work_row: Option<usize>,
     pub work_scroll_line: usize,
     pub work_filter_mode: WorkFilterMode,
-    pub work_repo_filter: Option<String>,
+    pub repo_scope: Option<String>,
     pub work_item_expanded: HashMap<String, bool>,
     pub work_unregistered_expanded: Option<bool>,
     pub work_unregistered_history_expanded: bool,
@@ -389,7 +389,7 @@ impl App {
             selected_work_row: None,
             work_scroll_line: 0,
             work_filter_mode: WorkFilterMode::All,
-            work_repo_filter: None,
+            repo_scope: None,
             work_item_expanded: HashMap::new(),
             work_unregistered_expanded: None,
             work_unregistered_history_expanded: false,
@@ -464,6 +464,9 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, ev)| {
+                if !self.matches_repo_scope(&ev.repo) {
+                    return false;
+                }
                 let is_lane = matches!(ev.kind.as_str(), "lane_acquired" | "lane_released");
                 if is_lane && !include_lane {
                     hidden_lane += 1;
@@ -870,14 +873,60 @@ impl App {
             .to_string()
     }
 
-    fn matches_work_repo_lane(&self, raw_label: &str) -> bool {
-        let Some(ref target) = self.work_repo_filter else {
-            return true;
-        };
-        Self::repo_lane_key(raw_label) == *target
+    /// Resolve the repository lane key for `self.cwd` (following linked worktrees back to their
+    /// primary repository root, with a fallback to matching a known `snapshot.repos` path).
+    pub fn cwd_repo_key(&self) -> Option<String> {
+        if let Some(root) = crate::data::find_primary_repo_root(&self.cwd) {
+            let key = Self::repo_lane_key(&root.to_string_lossy());
+            if !key.is_empty() {
+                return Some(key);
+            }
+        }
+        // Fallback for synthetic test paths or non-existent cwd matching a snapshot repo path.
+        let mut best: Option<(usize, String)> = None;
+        for repo in &self.snapshot.repos {
+            if repo.path.as_os_str().is_empty() || repo.path == Path::new(".") {
+                continue;
+            }
+            if self.cwd == repo.path || self.cwd.starts_with(&repo.path) {
+                let len = repo.path.as_os_str().len();
+                let key = Self::repo_lane_key(&repo.path.to_string_lossy());
+                let key = if key.is_empty() {
+                    Self::repo_lane_key(&repo.label)
+                } else {
+                    key
+                };
+                if !key.is_empty() && best.as_ref().is_none_or(|(b, _)| len > *b) {
+                    best = Some((len, key));
+                }
+            }
+        }
+        best.map(|(_, k)| k)
     }
 
-    /// Sorted, deduplicated repository lane keys available for quick filtering on `2 工作`.
+    pub fn matches_repo_scope(&self, raw_label: &str) -> bool {
+        let Some(ref target) = self.repo_scope else {
+            return true;
+        };
+        let key = Self::repo_lane_key(raw_label);
+        !key.is_empty() && key == *target
+    }
+
+    fn matches_work_repo_lane(&self, raw_label: &str) -> bool {
+        self.matches_repo_scope(raw_label)
+    }
+
+    fn matches_delivery_scope(&self, d: &RecentDeliveryItem) -> bool {
+        if self.repo_scope.is_none() {
+            return true;
+        }
+        self.matches_repo_scope(&d.repo)
+            || (!d.source_root.is_empty() && self.matches_repo_scope(&d.source_root))
+    }
+
+    /// Deduplicated repository keys across work, runs, candidates, queue, merges, events, and
+    /// recent deliveries. Sorted alphabetically with `cwd_repo_key()` promoted to index 0 when
+    /// present so the first `L` press lands on the current repo.
     pub fn available_work_repos(&self) -> Vec<String> {
         let mut set: Vec<String> = Vec::new();
         let mut push = |raw: &str| {
@@ -908,39 +957,226 @@ impl App {
         for m in &self.snapshot.merges {
             push(&m.repo_label);
         }
+        for ev in &self.snapshot.events {
+            if !ev.repo.is_empty() {
+                push(&ev.repo);
+            }
+        }
+        for d in &self.snapshot.recent_deliveries {
+            if !d.repo.is_empty() {
+                push(&d.repo);
+            } else if !d.source_root.is_empty() {
+                push(&d.source_root);
+            }
+        }
         set.sort();
+        if let Some(cwd_key) = self.cwd_repo_key() {
+            if let Some(pos) = set.iter().position(|r| r == &cwd_key) {
+                if pos > 0 {
+                    let key = set.remove(pos);
+                    set.insert(0, key);
+                }
+            }
+        }
         set
     }
 
-    /// Cycle `work_repo_filter`: `None (全部) -> repo[0] -> repo[1] -> ... -> None`.
-    pub fn cycle_work_repo_filter(&mut self) -> Option<String> {
+    /// True if `key` matches any active repo in `available_work_repos()` or any configured
+    /// repository in `snapshot.repos`.
+    pub fn is_known_repo_key(&self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if self.available_work_repos().iter().any(|r| r == key) {
+            return true;
+        }
+        self.snapshot.repos.iter().any(|repo| {
+            Self::repo_lane_key(&repo.label) == key
+                || Self::repo_lane_key(&repo.path.to_string_lossy()) == key
+        })
+    }
+
+    /// Set the global repository scope (across Top Bar, Overview, Work, and Events) and rebuild
+    /// scoped views with reset scroll offsets.
+    pub fn set_repo_scope(&mut self, scope: Option<String>) {
+        self.repo_scope = scope.and_then(|raw| {
+            let key = Self::repo_lane_key(&raw);
+            (!key.is_empty()).then_some(key)
+        });
+        self.work_scroll_line = 0;
+        self.detail_scroll = 0;
+        self.events_scroll = 0;
+        self.overview_attention_sel = 0;
+        self.overview_attention_scroll = 0;
+        self.overview_running_sel = 0;
+        self.overview_running_scroll = 0;
+        self.overview_work_sel = 0;
+        self.overview_work_scroll = 0;
+        self.overview_deliveries_sel = 0;
+        self.overview_deliveries_scroll = 0;
+        self.overview_scroll = 0;
+        self.rebuild_rows(None);
+        self.dirty = true;
+    }
+
+    /// Cycle `repo_scope`: `None (全部) -> repo[0] -> repo[1] -> ... -> None`.
+    pub fn cycle_repo_scope(&mut self) -> Option<String> {
         let repos = self.available_work_repos();
-        if repos.is_empty() {
-            self.work_repo_filter = None;
+        let next = if repos.is_empty() {
+            None
         } else {
-            self.work_repo_filter = match &self.work_repo_filter {
+            match &self.repo_scope {
                 None => Some(repos[0].clone()),
                 Some(cur) => repos
                     .iter()
                     .position(|r| r == cur)
                     .and_then(|pos| repos.get(pos + 1).cloned()),
-            };
-        }
-        self.work_scroll_line = 0;
-        self.detail_scroll = 0;
-        self.rebuild_work_rows(None);
-        self.dirty = true;
-        self.work_repo_filter.clone()
+            }
+        };
+        self.set_repo_scope(next);
+        self.repo_scope.clone()
     }
 
-    /// Work counts scoped to the active repository lane filter (or global when `work_repo_filter` is `None`).
+    /// Alias kept for compatibility; cycles global `repo_scope`.
+    pub fn cycle_work_repo_filter(&mut self) -> Option<String> {
+        self.cycle_repo_scope()
+    }
+
+    /// Toggle between the current working directory's repository and `None (全部)`.
+    /// Returns `Err` when `cwd` is not inside any known repository.
+    pub fn toggle_cwd_repo_scope(&mut self) -> Result<Option<String>, &'static str> {
+        let Some(cwd_key) = self.cwd_repo_key() else {
+            return Err("当前目录不在已知仓库内");
+        };
+        if !self.is_known_repo_key(&cwd_key) {
+            return Err("当前目录不在已知仓库内");
+        }
+        if self.repo_scope.as_deref() == Some(cwd_key.as_str()) {
+            self.set_repo_scope(None);
+            Ok(None)
+        } else {
+            self.set_repo_scope(Some(cwd_key.clone()));
+            Ok(Some(cwd_key))
+        }
+    }
+
+    /// Pulse counters scoped to the active `repo_scope` (or global `snapshot.effective_pulse()`
+    /// when `repo_scope` is `None`). Physical-resource alerts (`quota_alert`) remain host-wide.
+    pub fn scoped_pulse(&self) -> SnapshotPulse {
+        let base = self.snapshot.effective_pulse();
+        if self.repo_scope.is_none() {
+            return base;
+        }
+        let wc = self.filtered_work_counts();
+        let open_work_ids: HashSet<&str> = self
+            .snapshot
+            .work
+            .iter()
+            .filter(|w| !w.ephemeral && w.state != "done" && self.matches_repo_scope(&w.repo_label))
+            .map(|w| w.id.as_str())
+            .collect();
+        let open_work_runs: HashSet<&str> = self
+            .snapshot
+            .work
+            .iter()
+            .filter(|w| !w.ephemeral && w.state != "done" && self.matches_repo_scope(&w.repo_label))
+            .flat_map(|w| w.runs.iter().map(String::as_str))
+            .collect();
+
+        let mut controller_pending = 0usize;
+        let mut stale_pending = 0usize;
+        let mut running_runs = 0usize;
+        let mut queued_runs = 0usize;
+        let mut pending_has_urgent = false;
+
+        for repo in &self.snapshot.repos {
+            for r in &repo.runs {
+                if !self.matches_repo_scope(&r.display_repo_name()) {
+                    continue;
+                }
+                match r.group {
+                    GroupKind::Running => running_runs += 1,
+                    GroupKind::Queued => queued_runs += 1,
+                    GroupKind::Pending => {
+                        if r.claim_label.is_some() || r.defer_label.is_some() {
+                            continue;
+                        }
+                        let attached = open_work_runs.contains(r.run.as_str())
+                            || r.work_id
+                                .as_deref()
+                                .is_some_and(|wid| open_work_ids.contains(wid));
+                        if r.is_stale_pending() && !attached {
+                            stale_pending += 1;
+                        } else {
+                            controller_pending += 1;
+                            if r.is_urgent_pending() {
+                                pending_has_urgent = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let merged_today = if !self.snapshot.today_ymd.is_empty() {
+            self.overview_delivery_entries()
+                .iter()
+                .filter(|d| {
+                    iso_to_local_ymd(&d.applied_at)
+                        .is_some_and(|ymd| ymd == self.snapshot.today_ymd)
+                })
+                .count()
+        } else {
+            0
+        };
+
+        let p0_alert = self
+            .snapshot
+            .effective_alerts()
+            .into_iter()
+            .filter(|a| a.level == AlertLevel::P0)
+            .any(|a| {
+                if a.target_tab == 3 {
+                    return true;
+                }
+                if a.target_tab == 2 {
+                    if let Some(ref tid) = a.target_id {
+                        if let Some((_, _, run)) = self.snapshot.find_run_by_id(tid) {
+                            return self.matches_repo_scope(&run.display_repo_name());
+                        }
+                        if let Some(work) = self.snapshot.work_item_by_id(tid) {
+                            return self.matches_repo_scope(&work.repo_label);
+                        }
+                    }
+                }
+                true
+            });
+
+        SnapshotPulse {
+            owner_open: wc.owner,
+            controller_pending,
+            stale_pending,
+            running_runs,
+            queued_runs,
+            work_active_pool: wc.active_pool(),
+            work_deferred: wc.deferred,
+            work_timed: wc.timed,
+            merged_today,
+            pending_has_urgent,
+            quota_alert: base.quota_alert,
+            p0_alert,
+        }
+    }
+
+    /// Work counts scoped to the active repository scope (or global when `repo_scope` is `None`).
     pub fn filtered_work_counts(&self) -> WorkCounts {
-        if self.work_repo_filter.is_none() {
+        if self.repo_scope.is_none() {
             return self.snapshot.work_counts();
         }
         let mut c = WorkCounts::default();
         for w in &self.snapshot.work {
-            if w.ephemeral || !self.matches_work_repo_lane(&w.repo_label) {
+            if w.ephemeral || !self.matches_repo_scope(&w.repo_label) {
                 continue;
             }
             if self.snapshot.work_item_stale_info(w).is_some() {
@@ -1679,15 +1915,15 @@ impl App {
         if !self.filter.is_empty() && !run_ref.matches_filter(&self.filter.trim().to_lowercase()) {
             self.filter.clear();
         }
-        if !self.matches_work_repo_lane(&run_ref.display_repo_name()) {
-            self.work_repo_filter = None;
+        if !self.matches_repo_scope(&run_ref.display_repo_name()) {
+            self.repo_scope = None;
         }
         self.work_filter_mode = WorkFilterMode::All;
 
         if let Some(wid) = owner_wid {
             if let Some(w) = self.snapshot.work_item_by_id(&wid).cloned() {
-                if !self.matches_work_repo_lane(&w.repo_label) {
-                    self.work_repo_filter = None;
+                if !self.matches_repo_scope(&w.repo_label) {
+                    self.repo_scope = None;
                 }
                 if w.state == "deferred" {
                     self.work_deferred_expanded = true;
@@ -1758,10 +1994,15 @@ impl App {
                 self.work_done_expanded = true;
             }
         }
-        if !self.matches_work_repo_lane(&item.repo_label) {
-            self.work_repo_filter = None;
+        let mut cleared_scope = false;
+        if !self.matches_repo_scope(&item.repo_label) {
+            self.repo_scope = None;
+            cleared_scope = true;
         }
         self.work_filter_mode = WorkFilterMode::All;
+        if cleared_scope {
+            self.rebuild_side_lists();
+        }
         self.rebuild_work_rows(Some(work_id.to_string()));
         self.tab = ViewTab::Work;
         self.focus = FocusPane::List;
@@ -1839,7 +2080,12 @@ impl App {
             .work
             .iter()
             .enumerate()
-            .filter(|(_, w)| !w.ephemeral && w.state != "done" && w.owner.is_some())
+            .filter(|(_, w)| {
+                !w.ephemeral
+                    && w.state != "done"
+                    && w.owner.is_some()
+                    && self.matches_repo_scope(&w.repo_label)
+            })
             .map(|(i, _)| i)
             .collect();
         owners.sort_by(|&a, &b| {
@@ -1860,14 +2106,14 @@ impl App {
             .snapshot
             .work
             .iter()
-            .filter(|w| !w.ephemeral && w.state != "done")
+            .filter(|w| !w.ephemeral && w.state != "done" && self.matches_repo_scope(&w.repo_label))
             .map(|w| w.id.as_str())
             .collect();
         let open_work_runs: HashSet<&str> = self
             .snapshot
             .work
             .iter()
-            .filter(|w| !w.ephemeral && w.state != "done")
+            .filter(|w| !w.ephemeral && w.state != "done" && self.matches_repo_scope(&w.repo_label))
             .flat_map(|w| w.runs.iter().map(String::as_str))
             .collect();
 
@@ -1875,6 +2121,9 @@ impl App {
         let mut stale: Vec<(usize, usize)> = Vec::new();
         for (ri, repo) in self.snapshot.repos.iter().enumerate() {
             for (rj, r) in repo.runs.iter().enumerate() {
+                if !self.matches_repo_scope(&r.display_repo_name()) {
+                    continue;
+                }
                 if r.group != GroupKind::Pending
                     || r.claim_label.is_some()
                     || r.defer_label.is_some()
@@ -1923,6 +2172,9 @@ impl App {
         let mut out = Vec::new();
         for (ri, repo) in self.snapshot.repos.iter().enumerate() {
             for (rj, r) in repo.runs.iter().enumerate() {
+                if !self.matches_repo_scope(&r.display_repo_name()) {
+                    continue;
+                }
                 if matches!(r.group, GroupKind::Running | GroupKind::Queued) {
                     out.push((ri, rj));
                 }
@@ -1963,7 +2215,11 @@ impl App {
 
     /// Recent deliveries for `1 总览` card ⑤ (最近交付).
     pub fn overview_delivery_entries(&self) -> Vec<RecentDeliveryItem> {
-        self.snapshot.effective_recent_deliveries()
+        self.snapshot
+            .effective_recent_deliveries()
+            .into_iter()
+            .filter(|d| self.matches_delivery_scope(d))
+            .collect()
     }
 
     pub fn selected_dag_queue(&self) -> Option<&DagQueueItem> {
@@ -2573,6 +2829,48 @@ impl App {
         }
     }
 
+    fn handle_cycle_repo_scope(&mut self) -> AppAction {
+        let repos = self.available_work_repos();
+        if repos.len() <= 1 && self.repo_scope.is_none() {
+            self.set_toast("当前仅单个仓库，无需切换作用域");
+        } else {
+            match self.cycle_repo_scope() {
+                Some(repo) => {
+                    self.set_toast(format!(
+                        "仓库作用域：{repo}（L 切下一仓 · . 当前仓 · Esc 恢复全部）"
+                    ));
+                }
+                None => {
+                    self.set_toast("仓库作用域：全部仓库");
+                }
+            }
+        }
+        if self.tab == ViewTab::Work && self.needs_selected_result() {
+            AppAction::LoadSelectedResult
+        } else {
+            AppAction::Redraw
+        }
+    }
+
+    fn handle_toggle_cwd_repo_scope(&mut self) -> AppAction {
+        match self.toggle_cwd_repo_scope() {
+            Ok(Some(repo)) => {
+                self.set_toast(format!("仓库作用域：当前目录仓 {repo}（再按 . 恢复全部）"));
+            }
+            Ok(None) => {
+                self.set_toast("仓库作用域：全部仓库");
+            }
+            Err(msg) => {
+                self.set_toast(msg);
+            }
+        }
+        if self.tab == ViewTab::Work && self.needs_selected_result() {
+            AppAction::LoadSelectedResult
+        } else {
+            AppAction::Redraw
+        }
+    }
+
     fn handle_main_key(&mut self, key: KeyEvent) -> AppAction {
         // Unified 4-tab navigation: `1`..=`4` (`总览 / 工作 / 额度 / 事件`) and `[` / `]`.
         let switch_tab = |app: &mut App, next: ViewTab| -> AppAction {
@@ -2612,6 +2910,8 @@ impl App {
                 let next = self.tab.next();
                 return switch_tab(self, next);
             }
+            KeyCode::Char('L') => return self.handle_cycle_repo_scope(),
+            KeyCode::Char('.') => return self.handle_toggle_cwd_repo_scope(),
             KeyCode::Char('X') => {
                 return self.open_colab_stop_confirm();
             }
@@ -2839,8 +3139,13 @@ impl App {
                     let mut changed = false;
                     if !self.filter.is_empty() {
                         self.filter.clear();
-                        self.rebuild_rows(None);
                         changed = true;
+                    }
+                    if self.repo_scope.is_some() {
+                        self.set_repo_scope(None);
+                        changed = true;
+                    } else if changed {
+                        self.rebuild_rows(None);
                     }
                     if self.account_switch_error.is_some() {
                         self.account_switch_error = None;
@@ -3166,28 +3471,7 @@ impl App {
                         AppAction::None
                     }
                 }
-                KeyCode::Char('l') => {
-                    let repos = self.available_work_repos();
-                    if repos.len() <= 1 && self.work_repo_filter.is_none() {
-                        self.set_toast("当前仅单个仓库，无需切换泳道");
-                    } else {
-                        match self.cycle_work_repo_filter() {
-                            Some(repo) => {
-                                self.set_toast(format!(
-                                    "泳道筛选：{repo}（再按 l 切下一仓 · Esc 恢复全部）"
-                                ));
-                            }
-                            None => {
-                                self.set_toast("泳道筛选：全部仓库");
-                            }
-                        }
-                    }
-                    if self.needs_selected_result() {
-                        AppAction::LoadSelectedResult
-                    } else {
-                        AppAction::Redraw
-                    }
-                }
+                KeyCode::Char('l') => self.handle_cycle_repo_scope(),
                 KeyCode::Char('u') => {
                     self.work_filter_mode =
                         if self.work_filter_mode == WorkFilterMode::RunningOnly {
@@ -3350,13 +3634,11 @@ impl App {
                 KeyCode::Esc => {
                     if !self.filter.is_empty()
                         || self.work_filter_mode != WorkFilterMode::All
-                        || self.work_repo_filter.is_some()
+                        || self.repo_scope.is_some()
                     {
                         self.filter.clear();
                         self.work_filter_mode = WorkFilterMode::All;
-                        self.work_repo_filter = None;
-                        self.rebuild_rows(None);
-                        self.dirty = true;
+                        self.set_repo_scope(None);
                         AppAction::Redraw
                     } else if self.focus == FocusPane::Detail {
                         self.focus = FocusPane::List;
@@ -3545,10 +3827,9 @@ impl App {
                     AppAction::Redraw
                 }
                 KeyCode::Esc => {
-                    if !self.filter.is_empty() {
+                    if !self.filter.is_empty() || self.repo_scope.is_some() {
                         self.filter.clear();
-                        self.rebuild_rows(None);
-                        self.dirty = true;
+                        self.set_repo_scope(None);
                         AppAction::Redraw
                     } else {
                         AppAction::None
@@ -3948,16 +4229,16 @@ impl App {
                     AppAction::None
                 }
             },
+            KeyCode::Char('l') => self.handle_cycle_repo_scope(),
             KeyCode::Char('/') => {
                 self.filter_mode = true;
                 self.dirty = true;
                 AppAction::Redraw
             }
             KeyCode::Esc => {
-                if !self.filter.is_empty() {
+                if !self.filter.is_empty() || self.repo_scope.is_some() {
                     self.filter.clear();
-                    self.rebuild_rows(None);
-                    self.dirty = true;
+                    self.set_repo_scope(None);
                     AppAction::Redraw
                 } else {
                     AppAction::None

@@ -25,6 +25,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Sparkline};
 use ratatui::Frame;
 
+fn quota_procs_per_row(inner_w: usize) -> usize {
+    if inner_w >= 96 {
+        2
+    } else {
+        1
+    }
+}
+
 pub(crate) fn render_quota_tab(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.width >= NARROW_BREAKPOINT {
         let cols = Layout::default()
@@ -33,13 +41,21 @@ pub(crate) fn render_quota_tab(frame: &mut Frame, app: &mut App, area: Rect) {
             .split(area);
 
         let left_h = cols[0].height as usize;
+        let left_iw = cols[0].width.saturating_sub(2) as usize;
+        let procs_per_row = quota_procs_per_row(left_iw);
         let acct_rows = app.filtered_accounts.len().max(2);
-        let proc_rows = if app.snapshot.agy_accounts.running_agy.is_empty() {
+        let proc_n = app.snapshot.agy_accounts.running_agy.len();
+        let proc_rows = if proc_n == 0 {
             0
         } else {
-            2 + app.snapshot.agy_accounts.running_agy.len().div_ceil(2).min(3)
+            // 1 blank + 1 header + actual wrapped process rows (up to 9 rows when space allows)
+            2 + proc_n.div_ceil(procs_per_row).min(9)
         };
-        let top_left_need = (acct_rows + proc_rows + 4).clamp(7, (left_h * 48 / 100).max(7));
+        let max_top = left_h
+            .saturating_sub(8)
+            .min((left_h * 58 / 100).max(7))
+            .max(7);
+        let top_left_need = (acct_rows + proc_rows + 3).clamp(7, max_top);
         let left_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -231,17 +247,31 @@ fn render_quota_accounts_pane(
     }
 
     let procs = &app.snapshot.agy_accounts.running_agy;
-    let procs_per_row = if iw >= 96 { 2 } else { 1 };
-    let proc_reserve = if show_procs && !procs.is_empty() && inner.height >= 7 {
-        (2 + procs.len().div_ceil(procs_per_row)).min(6)
+    let procs_per_row = quota_procs_per_row(iw);
+    let show_header = inner.height >= 4;
+    let header_h = usize::from(show_header);
+    let total_body = (inner.height as usize).saturating_sub(header_h);
+    let proc_reserve = if show_procs && !procs.is_empty() && total_body >= 4 {
+        let desired_proc_rows = 2 + procs.len().div_ceil(procs_per_row);
+        // Keep at least `min(acct_count, 4)` account rows visible (or up to half the pane when
+        // there are many accounts), and donate remaining vertical budget to running agy procs.
+        let acct_count = app.filtered_accounts.len();
+        let max_acct_keep = total_body.saturating_sub(3).max(1);
+        let acct_keep = if acct_count + desired_proc_rows <= total_body {
+            acct_count
+        } else {
+            acct_count.min((total_body / 2).max(4)).min(max_acct_keep)
+        };
+        let avail_for_procs = total_body.saturating_sub(acct_keep);
+        if avail_for_procs >= 3 {
+            desired_proc_rows.min(avail_for_procs).min(11)
+        } else {
+            0
+        }
     } else {
         0
     };
-    let show_header = inner.height >= 4;
-    let header_h = usize::from(show_header);
-    let view_h = (inner.height as usize)
-        .saturating_sub(header_h + proc_reserve)
-        .max(1);
+    let view_h = total_body.saturating_sub(proc_reserve).max(1);
 
     if let Some(sel) = app.selected_account {
         if sel < app.accounts_scroll {
@@ -439,17 +469,38 @@ fn render_quota_accounts_pane(
     if proc_reserve > 0 {
         lines.push(Line::raw(""));
         lines.push(section_header(&format!("本机在跑 agy 进程 ({})", procs.len())));
-        for pair in procs.chunks(procs_per_row) {
-            if lines.len() >= inner.height as usize {
-                break;
+        let avail_rows = (inner.height as usize).saturating_sub(lines.len());
+        let capacity = avail_rows.saturating_mul(procs_per_row);
+        if procs.len() <= capacity {
+            for pair in procs.chunks(procs_per_row) {
+                let txt = pair
+                    .iter()
+                    .map(format_running_agy_proc)
+                    .collect::<Vec<_>>()
+                    .join("   ");
+                lines.push(Line::from(Span::styled(
+                    truncate(&format!("  {txt}"), iw),
+                    muted(),
+                )));
             }
-            let txt = pair
-                .iter()
-                .map(format_running_agy_proc)
-                .collect::<Vec<_>>()
-                .join("   ");
+        } else if avail_rows > 0 {
+            let show_rows = avail_rows.saturating_sub(1);
+            let shown_procs = show_rows.saturating_mul(procs_per_row).min(procs.len());
+            for pair in procs[..shown_procs].chunks(procs_per_row) {
+                let txt = pair
+                    .iter()
+                    .map(format_running_agy_proc)
+                    .collect::<Vec<_>>()
+                    .join("   ");
+                lines.push(Line::from(Span::styled(
+                    truncate(&format!("  {txt}"), iw),
+                    muted(),
+                )));
+            }
+            let hidden = procs.len().saturating_sub(shown_procs);
+            let overflow_msg = format!("  … +{hidden} 更多（完整列表见 2 工作）");
             lines.push(Line::from(Span::styled(
-                truncate(&format!("  {txt}"), iw),
+                truncate(&overflow_msg, iw),
                 muted(),
             )));
         }

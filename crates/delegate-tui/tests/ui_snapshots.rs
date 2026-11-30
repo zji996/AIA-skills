@@ -2186,11 +2186,17 @@ fn tui_polish_1125_fixes_collected_time_narrow_names_tier_dedup_local_time_lane_
     assert!(ev_with_lane.contains("事件时间线 (显示 3 条 · 含槽位"), "{ev_with_lane}");
     assert!(ev_with_lane.contains("占槽"), "{ev_with_lane}");
 
-    // Tab 3 (Quota): Item 9 shows run name + role (`审查 round-1`, `作者`)
+    // Tab 3 (Quota): Item 9 shows repo + run name + role (`审稿 round-1`, `作者`)
     app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
     let acct_screen = render_to_string(&mut app, 150, 35);
-    assert!(acct_screen.contains("2119879 · org-step3-switcher（审查 round-1）"), "{acct_screen}");
-    assert!(acct_screen.contains("539385 · gate-fix-1125（作者）"), "{acct_screen}");
+    assert!(
+        acct_screen.contains("2119879 · [norvane] org-step3-switcher（审稿 round-1）"),
+        "{acct_screen}"
+    );
+    assert!(
+        acct_screen.contains("539385 · [norvane] gate-fix-1125（作者）"),
+        "{acct_screen}"
+    );
 }
 
 #[test]
@@ -4562,10 +4568,11 @@ fn unregistered_runs_prioritize_active_and_fold_converged_history_with_space_and
     // historical runs collapsed under `▸ 历史已收敛 12 条（Space 展开）` (not crowding first screen).
     let screen = render_to_string(&mut app, 120, 24);
     assert_lines_fit_width(&screen, 120);
-    let pos_run_a = screen.find("正在跑任务A").expect("running-a must be visible on first screen");
-    let pos_run_b = screen.find("正在跑任务B").expect("running-b must be visible on first screen");
-    let pos_pend = screen.find("待合入修复").expect("pending run must be visible on first screen");
-    let pos_hist = screen
+    let body = &screen[screen.find("未登记").expect("unregistered header")..];
+    let pos_run_a = body.find("正在跑任务A").expect("running-a must be visible on first screen");
+    let pos_run_b = body.find("正在跑任务B").expect("running-b must be visible on first screen");
+    let pos_pend = body.find("待合入修复").expect("pending run must be visible on first screen");
+    let pos_hist = body
         .find("▸ 历史已收敛 12 条（Space 展开）")
         .expect("history fold must be visible and collapsed by default");
     assert!(
@@ -5205,7 +5212,7 @@ fn board_ux_owner_pinned_section_repo_lane_filter_and_stage_tags() {
         vec!["demo-app".to_string(), "demo-skills".to_string()]
     );
     app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
-    assert_eq!(app.work_repo_filter.as_deref(), Some("demo-app"));
+    assert_eq!(app.repo_scope.as_deref(), Some("demo-app"));
     let s_app = render_to_string(&mut app, 120, 30);
     assert_lines_fit_width(&s_app, 120);
     assert!(s_app.contains("泳道:demo-app"), "{s_app}");
@@ -5219,7 +5226,7 @@ fn board_ux_owner_pinned_section_repo_lane_filter_and_stage_tags() {
 
     // Switch to demo-skills lane: only Q01 visible
     app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
-    assert_eq!(app.work_repo_filter.as_deref(), Some("demo-skills"));
+    assert_eq!(app.repo_scope.as_deref(), Some("demo-skills"));
     let s_skills = render_to_string(&mut app, 120, 30);
     assert_lines_fit_width(&s_skills, 120);
     assert!(s_skills.contains("泳道:demo-skills"), "{s_skills}");
@@ -5232,16 +5239,16 @@ fn board_ux_owner_pinned_section_repo_lane_filter_and_stage_tags() {
     // demo-skills; jumping to that run while filtered to demo-skills must clear the lane filter
     // so parent work item W6 is not filtered out and the run is actually selected.
     assert!(app.jump_to_run_by_id("20261130-100006-deliv"));
-    assert_eq!(app.work_repo_filter, None);
+    assert_eq!(app.repo_scope, None);
     assert_eq!(
         app.selected_run().map(|r| r.run.as_str()),
         Some("20261130-100006-deliv")
     );
 
     // Esc resets lane filter back to All
-    app.work_repo_filter = Some("demo-skills".to_string());
+    app.set_repo_scope(Some("demo-skills".to_string()));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert_eq!(app.work_repo_filter, None);
+    assert_eq!(app.repo_scope, None);
     let s_reset = render_to_string(&mut app, 120, 30);
     assert!(s_reset.contains("Q01") && s_reset.contains("W2"), "{s_reset}");
 }
@@ -5541,4 +5548,445 @@ fn overview_4_quadrant_cross_repo_zero_contradiction_quota_titles_and_events_hin
     let ev120 = render_to_string(&mut app, 120, 38);
     assert_lines_fit_width(&ev120, 120);
     assert!(ev120.contains("跳到「2 工作」"), "events jump hint must point to 2 工作:\n{ev120}");
+}
+
+#[test]
+fn global_repo_scope_decouples_overview_work_events_and_keeps_resources_shared() {
+    let raw = r#"{
+        "version": 1,
+        "generatedAt": "2026-11-30T10:00:00Z",
+        "todayYmd": "2026-11-30",
+        "repos": [
+            {
+                "path": "/home/dev/demo-app",
+                "label": "demo-app",
+                "runs": [
+                    {
+                        "run": "20261130-090001-app-run",
+                        "name": "app-live-task",
+                        "state": "running",
+                        "mode": "write",
+                        "tier": "write",
+                        "model": "m",
+                        "elapsedSeconds": 120,
+                        "workId": "W1"
+                    },
+                    {
+                        "run": "20261130-090002-app-unreg",
+                        "name": "app-loose-run",
+                        "state": "running",
+                        "mode": "read-only",
+                        "tier": "scout",
+                        "model": "m",
+                        "elapsedSeconds": 45
+                    },
+                    {
+                        "run": "20261130-085000-app-pend",
+                        "name": "app-pending-fix",
+                        "state": "delivered",
+                        "mode": "write",
+                        "tier": "write",
+                        "model": "m",
+                        "ageSeconds": 180,
+                        "changes": {"files": 2, "added": 20, "deleted": 5}
+                    }
+                ]
+            },
+            {
+                "path": "/home/dev/pi-rust",
+                "label": "pi-rust",
+                "runs": [
+                    {
+                        "run": "20261130-091000-pi-run",
+                        "name": "pi-kernel-opt",
+                        "state": "running",
+                        "mode": "write",
+                        "tier": "write",
+                        "model": "m",
+                        "elapsedSeconds": 90,
+                        "workId": "W2"
+                    },
+                    {
+                        "run": "20261130-091100-pi-unreg",
+                        "name": "pi-loose-scout",
+                        "state": "queued",
+                        "mode": "read-only",
+                        "tier": "scout",
+                        "model": "m",
+                        "queuedSeconds": 30
+                    }
+                ]
+            }
+        ],
+        "work": [
+            {
+                "id": "Q1",
+                "title": "决定缓存方案",
+                "repo": "/home/dev/demo-app",
+                "repoLabel": "demo-app",
+                "state": "ready",
+                "owner": {"kind": "nod", "ask": "是否启用 LRU"},
+                "createdAt": "2026-11-30T01:00:00Z",
+                "updatedAt": "2026-11-30T01:00:00Z"
+            },
+            {
+                "id": "W1",
+                "title": "优化应用主循环",
+                "repo": "/home/dev/demo-app",
+                "repoLabel": "demo-app",
+                "state": "active",
+                "runs": ["20261130-090001-app-run"],
+                "createdAt": "2026-11-30T01:00:00Z",
+                "updatedAt": "2026-11-30T01:00:00Z"
+            },
+            {
+                "id": "W2",
+                "title": "重构内核调度器",
+                "repo": "/home/dev/pi-rust",
+                "repoLabel": "pi-rust",
+                "state": "active",
+                "runs": ["20261130-091000-pi-run"],
+                "createdAt": "2026-11-30T01:00:00Z",
+                "updatedAt": "2026-11-30T01:00:00Z"
+            }
+        ],
+        "recentDeliveries": [
+            {
+                "run": "20261130-070000-app-land",
+                "name": "app-today-ship",
+                "repo": "demo-app",
+                "sourceRoot": "/home/dev/demo-app",
+                "appliedAt": "2026-11-30T07:00:00Z",
+                "appliedEpoch": 1796022000,
+                "changesFiles": 3,
+                "added": 40,
+                "deleted": 10,
+                "elapsedSeconds": 300,
+                "rounds": 1,
+                "conclusion": "demo-app delivered"
+            },
+            {
+                "run": "20261130-073000-pi-land",
+                "name": "pi-today-ship",
+                "repo": "pi-rust",
+                "sourceRoot": "/home/dev/pi-rust",
+                "appliedAt": "2026-11-30T07:30:00Z",
+                "appliedEpoch": 1796023800,
+                "changesFiles": 2,
+                "added": 25,
+                "deleted": 5,
+                "elapsedSeconds": 240,
+                "rounds": 1,
+                "conclusion": "pi-rust delivered"
+            }
+        ],
+        "events": [
+            {"seq": 1, "at": "2026-11-30T09:00:00Z", "kind": "delivered", "repo": "demo-app", "run": "20261130-085000-app-pend", "payload": {}},
+            {"seq": 2, "at": "2026-11-30T09:10:00Z", "kind": "lane_acquired", "repo": "pi-rust", "run": "20261130-091000-pi-run", "payload": {"label": "cargo test"}},
+            {"seq": 3, "at": "2026-11-30T09:11:00Z", "kind": "started", "repo": "pi-rust", "run": "20261130-091000-pi-run", "payload": {}},
+            {"seq": 4, "at": "2026-11-30T09:12:00Z", "kind": "account_switched", "repo": "", "run": "", "payload": {"to": "alpha"}}
+        ],
+        "eta": {
+            "wave": {"earliestP50Clock": "18:10", "waveP50Clock": "18:25", "waveP75Clock": "18:40"},
+            "work": {"writeChains": 2, "devWallRange": "20m", "earliestFinishP50Clock": "18:30"}
+        },
+        "agyAccounts": {
+            "active": "alpha",
+            "accounts": [
+                {
+                    "id": "alpha",
+                    "email": "alpha@example.test",
+                    "active": true,
+                    "quota": {
+                        "fetchedAt": "2026-11-30T09:58:00Z",
+                        "ok": true,
+                        "ageSeconds": 120,
+                        "entries": [
+                            {"pool": "Gemini Models", "window": "weekly", "remainingPct": 68.0, "resetInSeconds": 300000}
+                        ]
+                    }
+                }
+            ]
+        },
+        "diskHealth": {
+            "level": "warn",
+            "primary": {"usedPct": 85.0, "availBytes": 21474836480}
+        },
+        "dagQueue": [
+            {"id": "q-app", "repo": "demo-app", "name": "app-next", "status": "pending"},
+            {"id": "q-pi", "repo": "pi-rust", "name": "pi-next", "status": "pending"}
+        ],
+        "merges": []
+    }"#;
+
+    let snap =
+        delegate_tui::data::parse_snapshot_json(raw, None, None).expect("parse multi-repo snapshot");
+    // cwd inside `pi-rust` so `cwd_repo_key()` == Some("pi-rust") and it is sorted first!
+    let mut app = App::new(
+        snap,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/pi-rust/src"),
+        5,
+    );
+    assert_eq!(app.cwd_repo_key().as_deref(), Some("pi-rust"));
+    assert_eq!(
+        app.available_work_repos(),
+        vec!["pi-rust".to_string(), "demo-app".to_string()]
+    );
+
+    // 1. Unscoped (`全部`): top bar has muted `[全部]`, global pulse & global wave clock
+    let p_all = app.scoped_pulse();
+    assert_eq!(p_all.owner_open, 1);
+    assert_eq!(p_all.controller_pending, 1);
+    assert_eq!(p_all.running_runs, 3);
+    assert_eq!(p_all.queued_runs, 1);
+    assert_eq!(p_all.merged_today, 2);
+
+    let ov_all_120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&ov_all_120, 120);
+    let top_all = ov_all_120.lines().next().expect("top bar");
+    assert!(top_all.contains("[全部]"), "multi-repo top bar missing [全部]:\n{top_all}");
+    assert!(top_all.contains("本波 18:25"), "unscoped top bar missing wave clock:\n{top_all}");
+    assert!(ov_all_120.contains("是否启用 LRU") && ov_all_120.contains("重构内核调度器"), "{ov_all_120}");
+    assert!(ov_all_120.contains("主盘 85%"), "disk health must show:\n{ov_all_120}");
+
+    // Narrow (<92) unscoped omits `[全部]` to save width
+    let ov_all_80 = render_to_string(&mut app, 80, 24);
+    assert_lines_fit_width(&ov_all_80, 80);
+    let top_all_80 = ov_all_80.lines().next().expect("top bar 80");
+    assert!(!top_all_80.contains("[全部]"), "narrow <92 should omit [全部]:\n{top_all_80}");
+
+    // 2. `2 工作` in multi-repo `全部` at 120x38 (dual-pane left width < 82 => cols.repo_w == 0):
+    //    both work cards AND unregistered runs must display inline `[repo]` tags.
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    let work_all_120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&work_all_120, 120);
+    assert!(
+        work_all_120.contains("[demo-app]") && work_all_120.contains("[pi-rust]"),
+        "dual-pane All view must show inline [repo] tags:\n{work_all_120}"
+    );
+    let unreg_line = work_all_120
+        .lines()
+        .find(|l| l.contains("app-loose-run"))
+        .expect("unregistered app-loose-run row");
+    assert!(
+        unreg_line.contains("[demo-app]"),
+        "unregistered run must show inline [repo] tag in multi-repo All view:\n{unreg_line}"
+    );
+
+    // 3. Press `.` to toggle to cwd repo (`pi-rust`):
+    app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+    assert_eq!(app.repo_scope.as_deref(), Some("pi-rust"));
+    let p_pi = app.scoped_pulse();
+    assert_eq!(p_pi.owner_open, 0);
+    assert_eq!(p_pi.controller_pending, 0);
+    assert_eq!(p_pi.running_runs, 1);
+    assert_eq!(p_pi.queued_runs, 1);
+    assert_eq!(p_pi.merged_today, 1);
+
+    // In `2 工作` single-repo mode: redundant inline `[pi-rust]` is hidden on rows, `demo-app` excluded
+    let work_pi_120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&work_pi_120, 120);
+    let top_pi = work_pi_120.lines().next().expect("top bar pi");
+    assert!(top_pi.contains("[pi-rust]"), "top bar missing [pi-rust] pill:\n{top_pi}");
+    assert!(!top_pi.contains("本波 18:25"), "single-repo top bar must hide global wave clock:\n{top_pi}");
+    let pi_unreg_line = work_pi_120
+        .lines()
+        .find(|l| l.contains("pi-loose-scout"))
+        .expect("pi-loose-scout row");
+    assert!(
+        !pi_unreg_line.contains("[pi-rust]"),
+        "single-repo unregistered run should hide redundant [pi-rust]:\n{pi_unreg_line}"
+    );
+    assert!(!work_pi_120.contains("优化应用主循环"), "demo-app leaked into pi-rust work:\n{work_pi_120}");
+
+    // 4. `1 总览` in single-repo mode (wide + narrow): filtered logical panels, hidden global wave/ETA,
+    //    shared physical resources (quota & disk health) preserved!
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    let ov_pi_120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&ov_pi_120, 120);
+    assert!(ov_pi_120.contains("重构内核调度器") && !ov_pi_120.contains("优化应用主循环"), "{ov_pi_120}");
+    assert!(ov_pi_120.contains("pi-today-ship") && !ov_pi_120.contains("app-today-ship"), "{ov_pi_120}");
+    assert!(!ov_pi_120.contains("本波 18:25") && !ov_pi_120.contains("活跃链预计 18:30"), "{ov_pi_120}");
+    assert!(ov_pi_120.contains("主盘 85%") && ov_pi_120.contains("68%"), "physical resources must stay shared:\n{ov_pi_120}");
+
+    // Narrow 80x24 keeps `[pi-rust]` pill on top bar
+    let ov_pi_80 = render_to_string(&mut app, 80, 24);
+    assert_lines_fit_width(&ov_pi_80, 80);
+    let top_pi_80 = ov_pi_80.lines().next().expect("top bar pi 80");
+    assert!(top_pi_80.contains("[pi-rust]"), "narrow <92 must preserve single-repo pill:\n{top_pi_80}");
+
+    // 5. `4 事件`: scoped to `pi-rust`, omits `[pi-rust]` on rows, `l` still toggles lane events, `L` cycles scope!
+    app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    assert_eq!(app.filtered_events.len(), 1); // only seq 3 (seq 2 is hidden lane event; seq 1 demo-app & seq 4 empty repo excluded)
+    let ev_pi = render_to_string(&mut app, 120, 30);
+    assert_lines_fit_width(&ev_pi, 120);
+    assert!(ev_pi.contains("仓:pi-rust"), "events title missing scope:\n{ev_pi}");
+    let ev_row = ev_pi.lines().find(|l| l.contains("#3")).expect("seq 3 row");
+    assert!(!ev_row.contains("[pi-rust]"), "single-repo event row must omit [pi-rust]:\n{ev_row}");
+
+    // `l` on Events toggles lane events without changing repo_scope
+    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    assert_eq!(app.repo_scope.as_deref(), Some("pi-rust"));
+    assert!(app.show_lane_events);
+    assert_eq!(app.filtered_events.len(), 2);
+
+    // Global `L` cycles scope from `pi-rust` -> `demo-app` -> `None` even from Events tab!
+    app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+    assert_eq!(app.repo_scope.as_deref(), Some("demo-app"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+    assert_eq!(app.repo_scope, None);
+
+    // Pressing `.` when cwd is outside any known repo keeps scope unchanged and shows toast
+    app.cwd = PathBuf::from("/tmp/not-a-known-repo-at-all");
+    app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+    assert_eq!(app.repo_scope, None);
+    assert!(
+        app.toast.as_ref().is_some_and(|(m, _)| m.contains("不在已知仓库")),
+        "expected unknown cwd toast, got {:?}",
+        app.toast
+    );
+}
+
+#[test]
+fn quota_running_agy_procs_enriches_repo_corrects_roles_and_shows_overflow_hint() {
+    let raw = r#"{
+        "version": 1,
+        "generatedAt": "2026-11-30T10:00:00Z",
+        "todayYmd": "2026-11-30",
+        "repos": [
+            {
+                "path": "/home/dev/pi-rust",
+                "label": "pi-rust",
+                "runs": [
+                    {"run": "20261130-090001-vis-rev-home-main", "name": "vis-rev-home-main", "state": "running", "mode": "read-only", "tier": "review", "model": "m"},
+                    {"run": "20261130-090002-map-scope", "name": "map-scope", "state": "running", "mode": "read-only", "tier": "scout", "model": "m"},
+                    {"run": "20261130-090003-impl-core", "name": "impl-core", "state": "running", "mode": "write", "tier": "write", "model": "m"},
+                    {"run": "20261130-090004-auto-rev", "name": "auto-rev", "state": "running", "mode": "write", "tier": "write", "model": "m"}
+                ]
+            }
+        ],
+        "work": [],
+        "events": [],
+        "agyAccounts": {
+            "active": "alpha",
+            "runningAgy": [
+                {"pid": 1001, "run": "20261130-090001-vis-rev-home-main", "runName": "vis-rev-home-main", "role": "author", "cmdline": "agy"},
+                {"pid": 1002, "run": "20261130-090002-map-scope", "runName": "map-scope", "role": "author", "cmdline": "agy"},
+                {"pid": 1003, "run": "20261130-090003-impl-core", "runName": "impl-core", "role": "author", "cmdline": "agy"},
+                {"pid": 1004, "run": "20261130-090004-auto-rev", "runName": "auto-rev", "role": "reviewer", "round": "r1", "cmdline": "agy"},
+                {"pid": 1005, "run": "20261130-090005-backend-review", "runName": "backend-review", "repo": "demo-app", "tier": "review", "role": "author", "cmdline": "agy"},
+                {"pid": 1006, "run": "20261130-090006-no-repo", "runName": "no-repo-job", "role": "author", "cmdline": "agy"},
+                {"pid": 1007, "run": "20261130-090007-extra-a", "runName": "extra-a", "repo": "demo-app", "role": "author", "cmdline": "agy"},
+                {"pid": 1008, "run": "20261130-090008-extra-b", "runName": "extra-b", "repo": "demo-app", "role": "author", "cmdline": "agy"},
+                {"pid": 1009, "run": "20261130-090009-extra-c", "runName": "extra-c", "repo": "demo-app", "role": "author", "cmdline": "agy"},
+                {"pid": 1010, "run": "20261130-090010-extra-d", "runName": "extra-d", "repo": "demo-app", "role": "author", "cmdline": "agy"},
+                {"pid": 1011, "run": "20261130-090011-extra-e", "runName": "extra-e", "repo": "demo-app", "role": "author", "cmdline": "agy"}
+            ],
+            "accounts": [
+                {
+                    "id": "alpha",
+                    "email": "alpha@example.test",
+                    "active": true,
+                    "quota": {
+                        "fetchedAt": "2026-11-30T09:58:00Z",
+                        "ok": true,
+                        "ageSeconds": 120,
+                        "entries": [
+                            {"pool": "Gemini Models", "window": "weekly", "remainingPct": 72.0, "resetInSeconds": 300000}
+                        ]
+                    }
+                },
+                {
+                    "id": "beta",
+                    "email": "beta@example.test",
+                    "active": false,
+                    "quota": {
+                        "fetchedAt": "2026-11-30T09:58:00Z",
+                        "ok": true,
+                        "ageSeconds": 120,
+                        "entries": [
+                            {"pool": "Gemini Models", "window": "weekly", "remainingPct": 45.0, "resetInSeconds": 300000}
+                        ]
+                    }
+                }
+            ]
+        },
+        "lane": {},
+        "dagQueue": [],
+        "merges": []
+    }"#;
+
+    let snap = delegate_tui::data::parse_snapshot_json(raw, None, None)
+        .expect("parse quota procs snapshot");
+    // Dual-layer enrichment verification on model data
+    let procs = &snap.agy_accounts.running_agy;
+    assert_eq!(procs[0].repo.as_deref(), Some("pi-rust"));
+    assert_eq!(procs[0].role.as_deref(), Some("review"));
+    assert_eq!(procs[1].repo.as_deref(), Some("pi-rust"));
+    assert_eq!(procs[1].role.as_deref(), Some("scout"));
+    assert_eq!(procs[2].repo.as_deref(), Some("pi-rust"));
+    assert_eq!(procs[2].role.as_deref(), Some("author"));
+    assert_eq!(procs[3].repo.as_deref(), Some("pi-rust"));
+    assert_eq!(procs[3].role.as_deref(), Some("reviewer"));
+    assert_eq!(procs[4].repo.as_deref(), Some("demo-app"));
+    assert_eq!(procs[4].role.as_deref(), Some("review"));
+    assert_eq!(procs[5].repo, None);
+
+    let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/pi-rust"), 5);
+    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+
+    // Wide 160x45: enough vertical height for roles/repos + exact overflow line (11 procs > 9 max rows)
+    let q160 = render_to_string(&mut app, 160, 45);
+    assert_lines_fit_width(&q160, 160);
+    assert!(q160.contains("本机在跑 agy 进程 (11)"), "{q160}");
+    assert!(
+        q160.contains("1001 · [pi-rust] vis-rev-home-main（审稿）"),
+        "tier=review must render as （审稿） with [pi-rust]:\n{q160}"
+    );
+    assert!(
+        q160.contains("1002 · [pi-rust] map-scope（侦察）"),
+        "tier=scout must render as （侦察） with [pi-rust]:\n{q160}"
+    );
+    assert!(
+        q160.contains("1003 · [pi-rust] impl-core（作者）"),
+        "write run must render as （作者） with [pi-rust]:\n{q160}"
+    );
+    assert!(
+        q160.contains("1004 · [pi-rust] auto-rev（审稿 r1）"),
+        "reviewer run must render as （审稿 r1）:\n{q160}"
+    );
+    assert!(
+        q160.contains("1005 · [demo-app] backend-review（审稿）"),
+        "backend-supplied repo & tier must be consumed:\n{q160}"
+    );
+    assert!(
+        q160.contains("1006 · no-repo-job（作者）"),
+        "empty repo must omit [repo] prefix:\n{q160}"
+    );
+    // Overflow line must appear with exact hidden count (never silently dropped)
+    let shown_count = (1001..=1011)
+        .filter(|pid| q160.contains(&format!("{pid} · ")))
+        .count();
+    assert!(
+        (6..11).contains(&shown_count),
+        "expected 6..10 shown, got {shown_count}:\n{q160}"
+    );
+    let expected_hidden = 11 - shown_count;
+    assert!(
+        q160.contains(&format!("… +{expected_hidden} 更多（完整列表见 2 工作）")),
+        "missing exact overflow hint (+{expected_hidden}):\n{q160}"
+    );
+
+    // Compact wide 120x28: tighter height still shows overflow hint with exact count
+    let q120 = render_to_string(&mut app, 120, 28);
+    assert_lines_fit_width(&q120, 120);
+    let shown_120 = (1001..=1011)
+        .filter(|pid| q120.contains(&format!("{pid} · ")))
+        .count();
+    let hidden_120 = 11 - shown_120;
+    assert!(
+        q120.contains(&format!("… +{hidden_120} 更多（完整列表见 2 工作）")),
+        "tight height must show exact overflow hint (+{hidden_120}):\n{q120}"
+    );
 }

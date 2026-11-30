@@ -10,7 +10,8 @@ use delegate_tui::colab::{
     COLAB_IDLE_POLL_SECS,
 };
 use delegate_tui::data::{
-    discover_repos, home_dir, local_hms, parse_snapshot_json, state_dir, DelegateClient,
+    discover_repos, enrich_agy_procs_from_groups, home_dir, local_hms, parse_snapshot_json,
+    state_dir, DelegateClient,
 };
 use delegate_tui::dump_html;
 use delegate_tui::gpu::{
@@ -34,12 +35,15 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     repos: Vec<PathBuf>,
     root: Option<PathBuf>,
     delegate: Option<PathBuf>,
     interval: u64,
     show_all: bool,
+    here: bool,
+    scope: Option<String>,
     dump_html: Option<(u16, u16)>,
     tab: Option<ViewTab>,
     snapshot: Option<PathBuf>,
@@ -58,6 +62,8 @@ fn print_help() {
          \x20 --delegate <PATH>       Path to delegate binary\n\
          \x20 --interval <SECS>       Auto-refresh interval in seconds (default: 5)\n\
          \x20 --all                   Show stale repos (>7d inactive) and dispatched queue entries expanded\n\
+         \x20 --here                  Scope initial view to the primary repository containing cwd\n\
+         \x20 --scope <REPO>          Scope initial view to the named repository (useful with --dump-html)\n\
          \x20 --dump-html <COLSxROWS> Render non-interactively via TestBackend to self-contained dark HTML and exit 0\n\
          \x20 --tab <TAB>             Initial tab for --dump-html (work|overview|quota|events)\n\
          \x20 --snapshot <JSON>       Read snapshot JSON from file instead of live delegate snapshot\n\
@@ -65,24 +71,30 @@ fn print_help() {
          \x20 --version               Print version\n\
          \x20 -h, --help              Show this help\n\n\
          Keys:\n\
-         \x20 ↑↓/jk select/scroll  1-4/[/] tabs  Tab switch pane  Enter full result / confirm switch\n\
-         \x20 d diff --stat  / filter  r refresh  Q refresh quota  v toggle chart  a/c/s/p write cmd  y copy  ? help  q quit",
+         \x20 ↑↓/jk select/scroll  1-4/[/] tabs  L/. repo scope  Tab switch pane  Enter full result / confirm switch\n\
+         \x20 d diff --stat  / filter  r refresh  Q refresh quota  a/c/s/p write cmd  y copy  ? help  q quit",
         env!("CARGO_PKG_VERSION")
     );
 }
 
 fn parse_args() -> Result<Option<CliArgs>, String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    parse_args_from(&args)
+}
+
+fn parse_args_from(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut repos = Vec::new();
     let mut root = None;
     let mut delegate = None;
     let mut interval: u64 = 5;
     let mut show_all = false;
+    let mut here = false;
+    let mut scope = None;
     let mut dump_html = None;
     let mut tab = None;
     let mut snapshot = None;
     let mut out = None;
 
-    let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -96,6 +108,17 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "--all" => {
                 show_all = true;
+            }
+            "--here" => {
+                here = true;
+            }
+            "--scope" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("--scope expects a repository name")?;
+                scope = Some(App::repo_lane_key(val));
             }
             "--repo" => {
                 i += 1;
@@ -157,11 +180,23 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         delegate,
         interval,
         show_all,
+        here,
+        scope,
         dump_html,
         tab,
         snapshot,
         out,
     }))
+}
+
+fn apply_initial_repo_scope(app: &mut App, cli: &CliArgs) {
+    if let Some(ref scope) = cli.scope {
+        app.set_repo_scope(Some(scope.clone()));
+    } else if cli.here {
+        if let Some(key) = app.cwd_repo_key() {
+            app.set_repo_scope(Some(key));
+        }
+    }
 }
 
 struct TerminalGuard;
@@ -1016,6 +1051,7 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
     if let Some(tab) = cli.tab {
         app.tab = tab;
     }
+    apply_initial_repo_scope(&mut app, cli);
 
     let html = dump_html::render_app_to_html(&mut app, cols, rows)?;
     if let Some(out_path) = &cli.out {
@@ -1092,6 +1128,10 @@ fn main() {
     };
     let mut app = App::new(initial, delegate_bin, cwd, cli.interval);
     app.show_all = cli.show_all;
+    if let Some(tab) = cli.tab {
+        app.tab = tab;
+    }
+    apply_initial_repo_scope(&mut app, &cli);
     app.loading = true;
 
     let mut refresh_in_flight = true;
@@ -1209,8 +1249,9 @@ fn main() {
                     app.quota_refreshing = false;
                     last_quota_refresh = Some(Instant::now());
                     match qres {
-                        Ok(agy_state) => {
+                        Ok(mut agy_state) => {
                             app.quota_last_error = None;
+                            enrich_agy_procs_from_groups(&app.snapshot.repos, &mut agy_state);
                             app.snapshot.agy_accounts = agy_state;
                             app.last_fingerprint = app.snapshot.data_fingerprint();
                             app.rebuild_rows(None);
@@ -1922,5 +1963,59 @@ mod tests {
                 other_watched: true,
             }
         );
+    }
+
+    #[test]
+    fn cli_parses_here_and_scope_flags_and_applies_initial_scope() {
+        let parsed = parse_args_from(&[
+            "--here".to_string(),
+            "--tab".to_string(),
+            "work".to_string(),
+        ])
+        .expect("parse --here")
+        .expect("cli args");
+        assert!(parsed.here);
+        assert_eq!(parsed.scope, None);
+        assert_eq!(parsed.tab, Some(ViewTab::Work));
+
+        let scoped = parse_args_from(&[
+            "--scope".to_string(),
+            "/home/dev/pi-rust/".to_string(),
+            "--here".to_string(),
+        ])
+        .expect("parse --scope")
+        .expect("cli args");
+        assert!(scoped.here);
+        assert_eq!(scoped.scope.as_deref(), Some("pi-rust"));
+
+        let missing = parse_args_from(&["--scope".to_string()]);
+        assert!(missing.is_err(), "--scope without value must fail");
+
+        // Apply --here in a synthetic repo cwd
+        let mut snap = AppSnapshot::default();
+        snap.repos.push(delegate_tui::model::RepoGroup {
+            path: PathBuf::from("/tmp/fake-workspace/pi-rust"),
+            runs_dir: PathBuf::new(),
+            label: "pi-rust".to_string(),
+            runs: Vec::new(),
+        });
+        let mut app = App::new(
+            snap.clone(),
+            PathBuf::from("delegate"),
+            PathBuf::from("/tmp/fake-workspace/pi-rust/crates/core"),
+            5,
+        );
+        apply_initial_repo_scope(&mut app, &parsed);
+        assert_eq!(app.repo_scope.as_deref(), Some("pi-rust"));
+
+        // Explicit --scope takes precedence over --here
+        let mut app2 = App::new(
+            snap,
+            PathBuf::from("delegate"),
+            PathBuf::from("/tmp/fake-workspace/other-repo"),
+            5,
+        );
+        apply_initial_repo_scope(&mut app2, &scoped);
+        assert_eq!(app2.repo_scope.as_deref(), Some("pi-rust"));
     }
 }

@@ -142,11 +142,13 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
         .snapshot
         .dag_queue
         .iter()
-        .filter(|q| matches!(q.status.as_str(), "pending" | "paused"))
+        .filter(|q| {
+            matches!(q.status.as_str(), "pending" | "paused") && app.matches_repo_scope(&q.repo)
+        })
         .count();
     let work_rows = app.overview_work_chain_rows();
     let deliveries = app.overview_delivery_entries();
-    let pulse = app.snapshot.effective_pulse();
+    let pulse = app.scoped_pulse();
 
     // Left column 4-quadrant adaptive layout:
     //   1. 需要关注 (1-line compact green strip when empty; bordered card when blocking items exist)
@@ -214,14 +216,13 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
     let need_lines: usize = if let Some(ref ls) = app.snapshot.line_stats {
         let repo_rows = match ls.total_lines.as_ref() {
             Some(tl) if !tl.by_repo.is_empty() => {
-                let shown = tl.by_repo.len().min(6);
-                let over_cnt = tl
-                    .by_repo
+                let visible =
+                    select_visible_line_stats_repos(&tl.by_repo, app.repo_scope.as_deref());
+                let over_cnt = visible
                     .iter()
-                    .take(6)
                     .filter(|r| r.size_budget.is_some_and(|b| r.counts.code > b.limit()))
                     .count();
-                shown + over_cnt + usize::from(tl.by_repo.len() > 6)
+                visible.len() + over_cnt + usize::from(tl.by_repo.len() > visible.len())
             }
             Some(tl) if tl.counts.total > 0 => 1,
             _ => 1,
@@ -310,7 +311,7 @@ fn render_attention_card(
 ) {
     let focused =
         app.overview_focus == OverviewFocus::Attention && matches!(app.overlay, Overlay::None);
-    let pulse = app.snapshot.effective_pulse();
+    let pulse = app.scoped_pulse();
 
     // Compact 1-line green strip when there are zero blocking attention items.
     if entries.is_empty() && area.height <= 2 {
@@ -497,22 +498,24 @@ fn render_running_card(
 ) {
     let focused =
         app.overview_focus == OverviewFocus::Running && matches!(app.overlay, Overlay::None);
-    let pulse = app.snapshot.effective_pulse();
+    let pulse = app.scoped_pulse();
     let wave = &app.snapshot.eta.wave;
     let mut title_parts = vec![
         format!("在跑 {}", pulse.running_runs),
         format!("排队 {}", pulse.queued_runs),
     ];
-    if let Some(ref early) = wave.earliest_p50_clock {
-        title_parts.push(format!("最快 {early}"));
-    }
-    if let Some(ref p50) = wave.wave_p50_clock {
-        let p75 = wave
-            .wave_p75_clock
-            .as_deref()
-            .map(|c| format!(" / p75 {c}"))
-            .unwrap_or_default();
-        title_parts.push(format!("本波 {p50}{p75}"));
+    if app.repo_scope.is_none() {
+        if let Some(ref early) = wave.earliest_p50_clock {
+            title_parts.push(format!("最快 {early}"));
+        }
+        if let Some(ref p50) = wave.wave_p50_clock {
+            let p75 = wave
+                .wave_p75_clock
+                .as_deref()
+                .map(|c| format!(" / p75 {c}"))
+                .unwrap_or_default();
+            title_parts.push(format!("本波 {p50}{p75}"));
+        }
     }
     let title_str = format!(" 正在运行与波次预估 ({}) ", title_parts.join(" · "));
     let inner_w = area.width.saturating_sub(2) as usize;
@@ -741,8 +744,8 @@ fn render_work_chains_card(
 ) {
     let focused =
         app.overview_focus == OverviewFocus::WorkChains && matches!(app.overlay, Overlay::None);
-    let pulse = app.snapshot.effective_pulse();
-    let wc = app.snapshot.work_counts();
+    let pulse = app.scoped_pulse();
+    let wc = app.filtered_work_counts();
     let we = &app.snapshot.eta.work;
 
     let active_pool = wc.active_pool();
@@ -750,14 +753,16 @@ fn render_work_chains_card(
         " 工作表推进链 (推进 0 项 · 空闲) ".to_string()
     } else {
         let mut tparts = vec![format!("推进 {active_pool} 项")];
-        if we.write_chains > 0 {
-            tparts.push(format!("{} 条活跃链", we.write_chains));
-        }
-        if !we.dev_wall_range.is_empty() {
-            tparts.push(format!("剩余 {}", we.dev_wall_range));
-        }
-        if let Some(ref cl) = we.earliest_finish_p50_clock {
-            tparts.push(format!("活跃链预计 {cl}"));
+        if app.repo_scope.is_none() {
+            if we.write_chains > 0 {
+                tparts.push(format!("{} 条活跃链", we.write_chains));
+            }
+            if !we.dev_wall_range.is_empty() {
+                tparts.push(format!("剩余 {}", we.dev_wall_range));
+            }
+            if let Some(ref cl) = we.earliest_finish_p50_clock {
+                tparts.push(format!("活跃链预计 {cl}"));
+            }
         }
         format!(" 工作表推进链 ({}) ", tparts.join(" · "))
     };
@@ -897,17 +902,18 @@ fn render_work_chains_card(
 }
 
 fn build_timed_deferred_footnote(app: &App, inner_w: usize) -> Line<'static> {
-    let pulse = app.snapshot.effective_pulse();
+    let pulse = app.scoped_pulse();
     let we = &app.snapshot.eta.work;
+    let unscoped = app.repo_scope.is_none();
     let mut parts = Vec::new();
     if pulse.work_timed > 0 {
-        match we.earliest_date_wait_clock.as_deref() {
+        match we.earliest_date_wait_clock.as_deref().filter(|_| unscoped) {
             Some(c) => parts.push(format!("定时等待 {} 项（最早 {c}）", pulse.work_timed)),
             None => parts.push(format!("定时等待 {} 项", pulse.work_timed)),
         }
     }
     if pulse.work_deferred > 0 {
-        match we.earliest_deferred_clock.as_deref() {
+        match we.earliest_deferred_clock.as_deref().filter(|_| unscoped) {
             Some(c) => parts.push(format!("暂缓 {} 项（最早 {c}）", pulse.work_deferred)),
             None => parts.push(format!("暂缓 {} 项", pulse.work_deferred)),
         }
@@ -1190,19 +1196,42 @@ pub(crate) fn format_lines_k(n: u64) -> String {
     }
 }
 
+fn select_visible_line_stats_repos<'a>(
+    by_repo: &'a [RepoTotalLines],
+    active_scope: Option<&str>,
+) -> Vec<&'a RepoTotalLines> {
+    const MAX_VISIBLE: usize = 6;
+    let mut shown: Vec<&RepoTotalLines> = by_repo.iter().take(MAX_VISIBLE).collect();
+    if let Some(scope) = active_scope {
+        let in_top = shown.iter().any(|r| App::repo_lane_key(&r.repo) == scope);
+        if !in_top {
+            if let Some(matched) = by_repo.iter().find(|r| App::repo_lane_key(&r.repo) == scope) {
+                if shown.len() >= MAX_VISIBLE {
+                    shown[MAX_VISIBLE - 1] = matched;
+                } else {
+                    shown.push(matched);
+                }
+            }
+        }
+    }
+    shown
+}
+
 fn build_compact_repo_line(
     label: Option<(&str, usize)>,
     counts: &TotalLineCounts,
     size_budget: Option<RepoSizeBudget>,
     inner_w: usize,
     indent: &str,
+    prefix_mark: &str,
+    highlighted: bool,
 ) -> Line<'static> {
     let head_part = match label {
         Some((name, repo_w)) => {
             let rname = pad_right(&truncate(name, 14), repo_w);
-            format!("{indent}{rname}  {}", format_lines_k(counts.code))
+            format!("{indent}{prefix_mark}{rname}  {}", format_lines_k(counts.code))
         }
-        None => format!("{indent}现有 {}", format_lines_k(counts.code)),
+        None => format!("{indent}{prefix_mark}现有 {}", format_lines_k(counts.code)),
     };
     let tail_part = format!(
         " (测{} 文{})",
@@ -1225,12 +1254,16 @@ fn build_compact_repo_line(
         _ => None,
     };
 
+    let head_style = if highlighted {
+        Style::default()
+            .fg(STATUS_QUEUED)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        bold_primary()
+    };
     let head_w = display_width(&head_part);
     let tail_w = display_width(&tail_part);
-    let mut spans = vec![Span::styled(
-        truncate(&head_part, inner_w),
-        bold_primary(),
-    )];
+    let mut spans = vec![Span::styled(truncate(&head_part, inner_w), head_style)];
     let used = head_w.min(inner_w);
     if used < inner_w {
         let gate_w = gate_inline
@@ -1322,23 +1355,40 @@ fn build_change_footer_line(ls: &LineStatsSnapshot, inner_w: usize, indent: &str
     Line::from(Span::styled(truncate(&text, inner_w), muted()))
 }
 
-fn build_line_stats_lines(ls: &LineStatsSnapshot, inner_w: usize, indent: &str) -> Vec<Line<'static>> {
+fn build_line_stats_lines(
+    ls: &LineStatsSnapshot,
+    inner_w: usize,
+    indent: &str,
+    active_scope: Option<&str>,
+) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(12);
     match ls.total_lines.as_ref() {
         Some(tl) if !tl.by_repo.is_empty() => {
-            let shown: Vec<&RepoTotalLines> = tl.by_repo.iter().take(6).collect();
+            let shown = select_visible_line_stats_repos(&tl.by_repo, active_scope);
+            let has_highlight = active_scope
+                .is_some_and(|sc| shown.iter().any(|r| App::repo_lane_key(&r.repo) == sc));
             let repo_w = shown
                 .iter()
                 .map(|r| display_width(&r.repo).min(14))
                 .max()
                 .unwrap_or(4);
             for r in &shown {
+                let is_active = active_scope.is_some_and(|sc| App::repo_lane_key(&r.repo) == sc);
+                let prefix_mark = if is_active {
+                    "▸ "
+                } else if has_highlight {
+                    "  "
+                } else {
+                    ""
+                };
                 lines.push(build_compact_repo_line(
                     Some((&r.repo, repo_w)),
                     &r.counts,
                     r.size_budget,
                     inner_w,
                     indent,
+                    prefix_mark,
+                    is_active,
                 ));
                 if let Some(alert_line) = build_size_gate_line(
                     r.counts.code,
@@ -1349,13 +1399,21 @@ fn build_line_stats_lines(ls: &LineStatsSnapshot, inner_w: usize, indent: &str) 
                     lines.push(alert_line);
                 }
             }
-            if tl.by_repo.len() > 6 {
-                let more = format!("{indent}… 其余 {} 仓", tl.by_repo.len() - 6);
+            if tl.by_repo.len() > shown.len() {
+                let more = format!("{indent}… 其余 {} 仓", tl.by_repo.len() - shown.len());
                 lines.push(Line::from(Span::styled(truncate(&more, inner_w), muted())));
             }
         }
         Some(tl) if tl.counts.total > 0 => {
-            lines.push(build_compact_repo_line(None, &tl.counts, None, inner_w, indent));
+            lines.push(build_compact_repo_line(
+                None,
+                &tl.counts,
+                None,
+                inner_w,
+                indent,
+                "",
+                false,
+            ));
         }
         _ => {
             lines.push(Line::from(Span::styled(
@@ -1393,7 +1451,7 @@ fn render_line_stats_card(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let lines = if let Some(ref ls) = app.snapshot.line_stats {
-        build_line_stats_lines(ls, inner_w, "")
+        build_line_stats_lines(ls, inner_w, "", app.repo_scope.as_deref())
     } else if let Some(ref err) = app.line_stats_error {
         vec![Line::from(Span::styled(
             truncate(&format!(" 统计失败：{err}"), inner_w),
@@ -1484,7 +1542,7 @@ fn render_recent_deliveries_card(
 ) {
     let focused =
         app.overview_focus == OverviewFocus::Deliveries && matches!(app.overlay, Overlay::None);
-    let pulse = app.snapshot.effective_pulse();
+    let pulse = app.scoped_pulse();
     let title_str = format!(
         " 最近交付 (今日合入 {} · 近7d {}) ",
         pulse.merged_today,
@@ -1651,7 +1709,7 @@ fn style_overview_row(text: &str, accent_color: Color, selected: bool, width: us
 /// Narrow-screen (`< 110` cols) single-column scrollable flow for `1 总览`:
 /// ① 需要关注 → ② 正在运行与波次 → ④ 额度紧凑行 → ③ 工作表推进链 → ⑤ 最近交付
 fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
-    let pulse = app.snapshot.effective_pulse();
+    let pulse = app.scoped_pulse();
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
 
@@ -1707,11 +1765,14 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // ② 正在运行与波次
     let wave = &app.snapshot.eta.wave;
-    let wave_clock = wave
-        .wave_p50_clock
-        .as_deref()
-        .map(|c| format!(" · 本波 {c}"))
-        .unwrap_or_default();
+    let wave_clock = if app.repo_scope.is_none() {
+        wave.wave_p50_clock
+            .as_deref()
+            .map(|c| format!(" · 本波 {c}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     lines.push(Line::from(Span::styled(
         truncate(
             &format!(
@@ -1895,7 +1956,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
         bold_primary(),
     )));
     if let Some(ref ls) = app.snapshot.line_stats {
-        lines.extend(build_line_stats_lines(ls, inner_w, "  "));
+        lines.extend(build_line_stats_lines(ls, inner_w, "  ", app.repo_scope.as_deref()));
     } else if let Some(ref err) = app.line_stats_error {
         lines.push(Line::from(Span::styled(
             truncate(&format!("  统计失败：{err}"), inner_w),
@@ -1914,7 +1975,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     lines.push(Line::raw(""));
 
     // ③ 工作表推进链
-    let wc = app.snapshot.work_counts();
+    let wc = app.filtered_work_counts();
     lines.push(Line::from(Span::styled(
         truncate(
             &format!(
@@ -2016,8 +2077,8 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_change_footer_line, build_compact_repo_line, build_size_gate_line,
-        find_entry_depletion_note, format_lines_k,
+        build_change_footer_line, build_compact_repo_line, build_line_stats_lines,
+        build_size_gate_line, find_entry_depletion_note, format_lines_k,
     };
     use crate::model::*;
 
@@ -2107,6 +2168,8 @@ mod tests {
             Some(budget),
             64,
             "",
+            "",
+            false,
         );
         let at_limit_str: String = at_limit.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(at_limit_str.contains("剩0"), "{at_limit_str}");
@@ -2130,5 +2193,53 @@ mod tests {
         let footer = build_change_footer_line(&ls, 64, "");
         let footer_str: String = footer.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(footer_str.contains("改动  近 7 天日均 \u{2212}200"), "{footer_str}");
+    }
+
+    #[test]
+    fn line_stats_highlights_active_scope_and_promotes_repo_past_top_six() {
+        let mut by_repo = Vec::new();
+        for idx in 1..=8 {
+            by_repo.push(RepoTotalLines {
+                repo: format!("repo-{idx}"),
+                counts: TotalLineCounts {
+                    code: (9 - idx as u64) * 10_000,
+                    test: 1_000,
+                    docs: 500,
+                    total: (9 - idx as u64) * 10_000 + 1_500,
+                },
+                ..RepoTotalLines::default()
+            });
+        }
+        let ls = LineStatsSnapshot {
+            total_lines: Some(TotalLinesSnapshot {
+                counts: TotalLineCounts::default(),
+                by_repo,
+                ..TotalLinesSnapshot::default()
+            }),
+            ..LineStatsSnapshot::default()
+        };
+
+        // Unscoped: top 6 repos only, no highlight marker, `… 其余 2 仓`
+        let unscoped = build_line_stats_lines(&ls, 64, "", None);
+        let unscoped_txt: String = unscoped
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(unscoped_txt.contains("repo-1") && unscoped_txt.contains("repo-6"), "{unscoped_txt}");
+        assert!(!unscoped_txt.contains("repo-7"), "{unscoped_txt}");
+        assert!(!unscoped_txt.contains("▸ "), "{unscoped_txt}");
+        assert!(unscoped_txt.contains("… 其余 2 仓"), "{unscoped_txt}");
+
+        // Scoped to repo-7 (originally outside top 6): pulled into visible 6 with `▸ ` highlight
+        let scoped = build_line_stats_lines(&ls, 64, "", Some("repo-7"));
+        let scoped_txt: String = scoped
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(scoped_txt.contains("▸ repo-7"), "repo-7 must be visible and highlighted:\n{scoped_txt}");
+        assert!(scoped_txt.contains("repo-1"), "host-wide comparison must remain:\n{scoped_txt}");
+        assert!(scoped_txt.contains("… 其余 2 仓"), "{scoped_txt}");
     }
 }

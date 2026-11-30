@@ -322,7 +322,7 @@ pub(crate) fn rounded_block<'a>(title: Line<'a>, focused: bool) -> Block<'a> {
 fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<'static>> {
     let wide = width >= NARROW_BREAKPOINT;
     let active_style = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-    let work_active = app.snapshot.work_counts().active_pool();
+    let work_active = pulse.work_active_pool;
 
     let overview_label = {
         let base = if wide { "1 总览" } else { "1总览" };
@@ -401,7 +401,7 @@ fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<
         muted()
     };
 
-    let mut spans = Vec::with_capacity(7);
+    let mut spans = Vec::with_capacity(9);
     if wide {
         spans.push(Span::styled(" delegate ", active_style));
         spans.push(Span::raw(" "));
@@ -410,6 +410,20 @@ fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<
     spans.push(Span::styled(work_label, work_style));
     spans.push(Span::styled(quota_label, quota_style));
     spans.push(Span::styled(events_label, events_style));
+    let ultra_compact = width < 92;
+    if let Some(ref scope) = app.repo_scope {
+        let max_scope_w = if ultra_compact { 10 } else { 14 };
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            format!("[{}]", truncate(scope, max_scope_w)),
+            Style::default()
+                .fg(STATUS_QUEUED)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        ));
+    } else if !ultra_compact && app.available_work_repos().len() > 1 {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled("[全部]", muted()));
+    }
     spans
 }
 
@@ -683,7 +697,7 @@ fn counts_prefix_width(items: &[(String, Style)], sep_w: usize) -> usize {
 }
 
 fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let pulse = app.snapshot.effective_pulse();
+    let pulse = app.scoped_pulse();
     let mut spans = build_top_bar_tabs(app, &pulse, area.width);
     let ultra_compact = area.width < 92;
     let colab_capsule = top_bar_colab_capsule(app);
@@ -800,10 +814,14 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
             },
         ));
         let after_queue_idx = counts.len();
-        let wave_idx = if let Some(ref clock) = app.snapshot.eta.wave.wave_p50_clock {
-            let idx = counts.len();
-            counts.push((format!("本波 {clock}"), Style::default().fg(STATUS_QUEUED)));
-            Some(idx)
+        let wave_idx = if app.repo_scope.is_none() {
+            if let Some(ref clock) = app.snapshot.eta.wave.wave_p50_clock {
+                let idx = counts.len();
+                counts.push((format!("本波 {clock}"), Style::default().fg(STATUS_QUEUED)));
+                Some(idx)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2016,21 +2034,21 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             ViewTab::Work => {
                 if area.width >= NARROW_BREAKPOINT {
                     if app.selected_run().is_some() {
-                        " 1-4 切页  jk 选  ← 回工作  Enter 全文  d diff  a/c/s/p 命令  y 复制  l 泳道  u 在跑  / 过滤  ? 帮助  q 退出".to_string()
+                        " 1-4 切页  jk 选  ← 回工作  Enter 全文  d diff  a/c/s/p 命令  y 复制  L/. 切仓  u 在跑  / 过滤  ? 帮助  q 退出".to_string()
                     } else {
-                        " 1-4 切页  jk 选  →/Enter 展开/详情  ← 收起  l 泳道  u 在跑  o 等你  x 已否  / 过滤  y 复制  ? 帮助  q 退出".to_string()
+                        " 1-4 切页  jk 选  →/Enter 展开/详情  ← 收起  L/. 切仓  u 在跑  o 等你  x 已否  / 过滤  y 复制  ? 帮助  q 退出".to_string()
                     }
                 } else if area.width >= COMPACT_BREAKPOINT {
-                    " 1-4切页 jk选 →/Enter展 ←收 d diff l泳道 u在跑 o等你 x已否 /滤 ?助 q退".to_string()
+                    " 1-4切页 jk选 →/Enter展 ←收 d diff L/.仓 u在跑 o等你 x已否 /滤 ?助 q退".to_string()
                 } else {
-                    " ↑↓选 Enter展 i卡 l泳 u跑 o等 x否 1-4页 q退".to_string()
+                    " ↑↓选 Enter展 i卡 L/.仓 u跑 o等 x否 1-4页 q退".to_string()
                 }
             }
             ViewTab::Overview => {
                 if area.width >= NARROW_BREAKPOINT {
-                    " 1-4/[] 切页  jk 选择  Tab 切区  Enter 跳详情/看结论  Space 折叠  Q 刷额度  r 刷新  ? 帮助  q 退出".to_string()
+                    " 1-4/[] 切页  jk 选择  Tab 切区  Enter 跳详情/看结论  L/. 切仓  Space 折叠  Q 刷额度  r 刷新  ? 帮助  q 退出".to_string()
                 } else {
-                    " 1-4切页 jk滚 Tab切区 Enter下钻 Q刷额度 r刷 ?助 q退".to_string()
+                    " 1-4切页 jk滚 Tab切区 Enter下钻 L/.仓 Q刷额度 r刷 ?助 q退".to_string()
                 }
             }
             ViewTab::Quota => {
@@ -2047,7 +2065,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                             s.push_str("  e 展开已确认");
                         }
                     }
-                    s.push_str("  y 复制  Tab 切栏  ? 帮助  q 退出");
+                    s.push_str("  L/. 切仓  y 复制  Tab 切栏  ? 帮助  q 退出");
                     s
                 } else {
                     let mut s = " 1-4切页 jk选 u切号 i全称 Space模型 Q刷额度".to_string();
@@ -2057,15 +2075,15 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                     if acked_cnt > 0 || app.quota_acked_shifts_expanded {
                         s.push_str(" e已确认");
                     }
-                    s.push_str(" Tab栏 ?助 q退");
+                    s.push_str(" L/.仓 Tab栏 ?助 q退");
                     s
                 }
             }
             ViewTab::Events => {
                 if area.width >= NARROW_BREAKPOINT {
-                    " 1-4 切页  jk 选  f 跟随  l 显隐槽位  t/Enter 跳运行  Tab 切栏  / 过滤  r 刷新  ? 帮助  q 退出".to_string()
+                    " 1-4 切页  jk 选  f 跟随  l 显隐槽位  L/. 切仓  t/Enter 跳运行  Tab 切栏  / 过滤  r 刷新  ? 帮助  q 退出".to_string()
                 } else {
-                    " 1-4切页 jk选 f跟随 l槽位 t/Enter运行 Tab栏 /滤 ?助 q退".to_string()
+                    " 1-4切页 jk选 f跟随 l槽位 L/.仓 t/Enter运行 Tab栏 /滤 ?助 q退".to_string()
                 }
             }
         };
@@ -2231,8 +2249,8 @@ fn render_command_modal(
 }
 
 fn render_help_modal(frame: &mut Frame, area: Rect) {
-    let w = area.width.saturating_sub(6).clamp(44, 78);
-    let h = 20u16.min(area.height.saturating_sub(2));
+    let w = area.width.saturating_sub(6).clamp(44, 80);
+    let h = 21u16.min(area.height.saturating_sub(2));
     let modal = centered_rect(area, w, h);
     frame.render_widget(Clear, modal);
 
@@ -2246,13 +2264,14 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
 
     let rows = [
         ("1–4 / [ ]", "切换 4 个标签页（总览 / 工作 / 额度 / 事件）"),
+        ("L / .", "全局仓库作用域：循环切仓 / 当前目录仓↔全部（总览/工作页 l 同 L）"),
         ("↑↓ / j k / g G", "移动选择 / 滚动焦点区 / 跳顶跳底"),
         ("Tab / Shift+Tab", "切换焦点栏（总览在 4 张交互卡间循环）"),
         ("→ / ← / Space", "展开 / 收起工作项运行子行或折叠组（额度页展模型）"),
         ("Enter", "工作项展开运行 / 运行子行看全文 / 总览下钻（绝不写盘）"),
-        ("/ / Esc", "过滤 / 清除过滤或关闭浮层"),
+        ("/ / Esc", "过滤 / 清除过滤与作用域或关闭浮层"),
         ("y / r / Q", "复制推荐命令 / 刷新快照 / 刷新额度"),
-        ("l / u / o / x", "工作页筛选：切仓库泳道 / 仅看在跑 / 仅看等你 / 仅看已否"),
+        ("u / o / x", "工作页筛选：仅看在跑 / 仅看等你 / 仅看已否"),
         ("d / t / w / i", "运行子行 Diff / 跳运行子行 / 回父工作项 / 窄屏工作卡"),
         ("a / c / s / p", "运行子行：apply / clean / stop / reply（候选行 p 挑草稿）"),
         ("u / i / a / e", "额度页：手动切号 / 显隐全称 / 确认费率变化 / 展收已确认"),
@@ -2496,6 +2515,11 @@ fn render_events_tab(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == FocusPane::List && matches!(app.overlay, Overlay::None);
+    let scope_tag = app
+        .repo_scope
+        .as_deref()
+        .map(|sc| format!(" · 仓:{}", truncate(sc, 14)))
+        .unwrap_or_default();
     let follow_tag = if app.events_follow { " · 跟随最新" } else { " · 暂停跟随" };
     let lane_tag = if app.hidden_lane_events > 0 {
         format!(" · 已隐{}槽位", app.hidden_lane_events)
@@ -2508,8 +2532,9 @@ fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let title = Line::from(Span::styled(
         truncate(
             &format!(
-                " 事件时间线 (显示 {} 条{}{}{}) ",
+                " 事件时间线 (显示 {} 条{}{}{}{}) ",
                 app.filtered_events.len(),
+                scope_tag,
                 lane_tag,
                 follow_tag,
                 filter_tag
@@ -2525,7 +2550,16 @@ fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     if app.filtered_events.is_empty() {
-        let msg = if app.filter.is_empty() {
+        let msg = if let Some(ref sc) = app.repo_scope {
+            if app.filter.is_empty() {
+                format!("仓库「{sc}」下暂无事件记录（按 L/. 切换或 Esc 恢复全部）")
+            } else {
+                format!(
+                    "仓库「{sc}」下无匹配“{}”的事件（Esc 清除过滤，l 显示槽位事件）",
+                    app.filter
+                )
+            }
+        } else if app.filter.is_empty() {
             "暂无事件记录".to_string()
         } else {
             format!(
@@ -2578,7 +2612,7 @@ fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
             ev_time,
             pad_right(ev.kind_badge(), 4)
         );
-        let repo_part = if ev.repo.is_empty() {
+        let repo_part = if app.repo_scope.is_some() || ev.repo.is_empty() {
             String::new()
         } else {
             format!("[{}] ", ev.repo)
@@ -3238,7 +3272,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
     let focused = (!dual_pane || app.focus == FocusPane::List) && matches!(app.overlay, Overlay::None);
     let compact = !dual_pane && area.width < COMPACT_BREAKPOINT;
     let c = app.filtered_work_counts();
-    let pulse = app.snapshot.effective_pulse();
+    let pulse = app.scoped_pulse();
     let active_pool = c.active_pool();
     let timed_or_def = c.timed + c.deferred;
     let stale_suffix = if c.stale > 0 {
@@ -3248,7 +3282,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
     };
     let work_eta_suffix = if !compact {
         let we = &app.snapshot.eta.work;
-        let clock = if active_pool > 0 && app.work_repo_filter.is_none() {
+        let clock = if active_pool > 0 && app.repo_scope.is_none() {
             we.earliest_finish_p50_clock
                 .as_deref()
                 .map(|cl| format!(" · 活跃链预计 {cl}"))
@@ -3293,9 +3327,10 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
     let inner_h = area.height.saturating_sub(2) as usize;
 
     let multi_repo = app.available_work_repos().len() > 1;
+    let show_inline_repo = app.repo_scope.is_none() && multi_repo;
     let build_title_line = || -> Line<'static> {
         let title_style = if focused { bold_primary() } else { muted() };
-        if let Some(ref lane) = app.work_repo_filter {
+        if let Some(ref lane) = app.repo_scope {
             let pill = format!(" 泳道:{} ", truncate(lane, 14));
             let pill_w = display_width(&pill);
             let rem = inner_w.saturating_sub(pill_w + 1).max(6);
@@ -3336,8 +3371,8 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
         frame.render_widget(block, area);
         let msg = if app.loading {
             "加载中…".to_string()
-        } else if let Some(ref lane) = app.work_repo_filter {
-            format!("泳道「{lane}」下暂无匹配工作项（按 l 切换泳道或 Esc 恢复全部）")
+        } else if let Some(ref lane) = app.repo_scope {
+            format!("泳道「{lane}」下暂无匹配工作项（按 L/. 切换或 Esc 恢复全部）")
         } else if app.work_filter_mode == WorkFilterMode::RunningOnly {
             "当前没有正在运行的工作项或运行（按 u 或 Esc 恢复全部）".to_string()
         } else if app.work_filter_mode == WorkFilterMode::DroppedOnly {
@@ -3425,7 +3460,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
         })
         .max()
         .unwrap_or(4);
-    let cols = WorkColWidths::compute(inner_w, max_id_w);
+    let cols = WorkColWidths::compute(inner_w, max_id_w, app.repo_scope.is_some());
     if show_col_header {
         lines.push(render_work_col_header(cols, inner_w));
     }
@@ -3511,6 +3546,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                         *run_count,
                         *runs_expanded,
                         selected,
+                        app.repo_scope.is_none(),
                         inner_w,
                     )
                 } else {
@@ -3528,6 +3564,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                         *runs_expanded,
                         selected,
                         cols,
+                        show_inline_repo,
                         inner_w,
                     )]
                 }
@@ -3551,6 +3588,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                     selected,
                     &app.snapshot.today_ymd,
                     cols.tokens_w,
+                    show_inline_repo,
                     inner_w,
                 )]
             }
@@ -3623,13 +3661,15 @@ struct WorkColWidths {
 }
 
 impl WorkColWidths {
-    fn compute(width: usize, max_id_w: usize) -> Self {
+    fn compute(width: usize, max_id_w: usize, hide_repo_col: bool) -> Self {
         let id_w = if width >= 86 {
             max_id_w.clamp(4, 12)
         } else {
             max_id_w.clamp(4, 8)
         };
-        let repo_w = if width >= 96 {
+        let repo_w = if hide_repo_col {
+            0
+        } else if width >= 96 {
             10
         } else if width >= 82 {
             8
@@ -3965,6 +4005,30 @@ fn dedup_stale_live_status(live_status: &str, has_stale_tag: bool) -> &str {
     live_status
 }
 
+fn compact_inline_repo_tag(raw_repo: &str, avail_w: usize) -> Option<String> {
+    if avail_w < 14 {
+        return None;
+    }
+    let key = App::repo_lane_key(raw_repo);
+    if key.is_empty() {
+        return None;
+    }
+    let max_key = if avail_w >= 26 {
+        10
+    } else if avail_w >= 20 {
+        8
+    } else {
+        6
+    };
+    let tag = format!("[{}] ", truncate(&key, max_key));
+    let tag_w = display_width(&tag);
+    if avail_w > tag_w + 5 {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_work_item_wide(
     item: &WorkItem,
@@ -3980,6 +4044,7 @@ fn render_work_item_wide(
     runs_expanded: bool,
     selected: bool,
     cols: WorkColWidths,
+    show_inline_repo: bool,
     width: usize,
 ) -> Line<'static> {
     let (glyph, status_color) = work_item_glyph_color(item);
@@ -3998,7 +4063,16 @@ fn render_work_item_wide(
 
     // Indent sits before ID and borrows width from the title column so state & live status stay aligned
     let title_w = cols.title_w.saturating_sub(tree_w).max(6);
-    let title_col = pad_right(item.display_title(), title_w);
+    let inline_repo_tag = if show_inline_repo && cols.repo_w == 0 {
+        compact_inline_repo_tag(&item.repo_label, title_w)
+    } else {
+        None
+    };
+    let title_inner_w = match &inline_repo_tag {
+        Some(tag) => title_w.saturating_sub(display_width(tag)),
+        None => title_w,
+    };
+    let title_col = pad_right(item.display_title(), title_inner_w);
     let state_label = stage_tag
         .map(RunStage::bracketed)
         .unwrap_or_else(|| item.state_badge());
@@ -4063,6 +4137,9 @@ fn render_work_item_wide(
             spans.push(Span::styled(repo_col, rev));
             spans.push(Span::styled(" ", rev));
         }
+        if let Some(tag) = inline_repo_tag {
+            spans.push(Span::styled(tag, rev));
+        }
         spans.push(Span::styled(title_col, rev_bold));
         spans.push(Span::styled(" ", rev));
         spans.push(Span::styled(state_col, rev_bold));
@@ -4126,6 +4203,9 @@ fn render_work_item_wide(
         spans.push(Span::styled(repo_col, muted()));
         spans.push(Span::raw(" "));
     }
+    if let Some(tag) = inline_repo_tag {
+        spans.push(Span::styled(tag, muted()));
+    }
     spans.push(Span::styled(title_col, title_style));
     spans.push(Span::raw(" "));
     spans.push(Span::styled(state_col, state_style));
@@ -4169,6 +4249,7 @@ fn render_work_run_sub_row(
     selected: bool,
     today_ymd: &str,
     tokens_w: usize,
+    show_inline_repo: bool,
     width: usize,
 ) -> Line<'static> {
     let round_info = round_idx.and_then(|i| run.chain_rounds.get(i));
@@ -4331,7 +4412,12 @@ fn render_work_run_sub_row(
     tree_prefix.push_str(if is_last { "└─ " } else { "├─ " });
 
     let stage_w = if width >= 54 { 10 } else { 8 };
-    let start_w = if width >= 58 { 5 } else { 0 };
+    let show_unreg_repo = show_inline_repo && parent_depth == 0;
+    let start_w = if width >= 58 && !(show_unreg_repo && width < 72) {
+        5
+    } else {
+        0
+    };
     let dur_w = if width >= 50 { 5 } else { 0 };
     let tok_w = tokens_w;
 
@@ -4347,34 +4433,46 @@ fn render_work_run_sub_row(
         + if dur_w > 0 { 1 + dur_w } else { 0 }
         + if tok_w > 0 { 1 + tok_w } else { 0 };
     let raw_name_w = width.saturating_sub(left_w + right_w).max(6);
+    let inline_repo_tag = if show_unreg_repo {
+        let dname = run.display_repo_name();
+        compact_inline_repo_tag(&dname, raw_name_w)
+    } else {
+        None
+    };
+    let repo_tag_w = inline_repo_tag
+        .as_deref()
+        .map(display_width)
+        .unwrap_or(0);
     let est_tags_w = if extra_tags.is_empty() {
         0
     } else {
         display_width(&format!(" [{}]", extra_tags.join(" ")))
     };
     let show_stage_pill = run_stage.is_some()
-        && (raw_name_w >= 32 || raw_name_w >= display_width(&name_base) + est_tags_w + 7);
+        && (raw_name_w >= 32 + repo_tag_w
+            || raw_name_w >= display_width(&name_base) + est_tags_w + repo_tag_w + 7);
     let name_w = if show_stage_pill {
         raw_name_w.saturating_sub(7).max(6)
     } else {
         raw_name_w
     };
+    let name_inner_w = name_w.saturating_sub(repo_tag_w).max(6);
 
     let name_with_tags = if extra_tags.is_empty() {
-        truncate(&name_base, name_w)
+        truncate(&name_base, name_inner_w)
     } else {
         let tag_str = format!(" [{}]", extra_tags.join(" "));
         let tag_w = display_width(&tag_str);
-        if display_width(&name_base) + tag_w <= name_w {
+        if display_width(&name_base) + tag_w <= name_inner_w {
             format!("{name_base}{tag_str}")
-        } else if name_w > tag_w + 8 {
-            let trimmed = truncate(&name_base, name_w - tag_w);
+        } else if name_inner_w > tag_w + 8 {
+            let trimmed = truncate(&name_base, name_inner_w - tag_w);
             format!("{trimmed}{tag_str}")
         } else {
-            truncate(&format!("{name_base}{tag_str}"), name_w)
+            truncate(&format!("{name_base}{tag_str}"), name_inner_w)
         }
     };
-    let name_col = pad_right(&name_with_tags, name_w);
+    let name_col = pad_right(&name_with_tags, name_inner_w);
     let stage_col = pad_right(&truncate(&stage_status, stage_w), stage_w);
     let start_col = pad_left(&truncate(&start_clock, start_w), start_w);
     let dur_col = pad_left(&truncate(&dur_text, dur_w), dur_w);
@@ -4401,6 +4499,9 @@ fn render_work_run_sub_row(
             if let Some(st) = run_stage {
                 spans.push(Span::styled(format!("{} ", st.bracketed()), rev_bold));
             }
+        }
+        if let Some(tag) = inline_repo_tag {
+            spans.push(Span::styled(tag, rev));
         }
         spans.push(Span::styled(name_col, rev_bold));
         spans.push(Span::styled(" ", rev));
@@ -4453,6 +4554,9 @@ fn render_work_run_sub_row(
             ));
         }
     }
+    if let Some(tag) = inline_repo_tag {
+        spans.push(Span::styled(tag, muted()));
+    }
     spans.push(Span::styled(name_col, name_style));
     spans.push(Span::raw(" "));
     spans.push(Span::styled(stage_col, state_style));
@@ -4493,6 +4597,7 @@ fn render_work_item_compact(
     run_count: usize,
     runs_expanded: bool,
     selected: bool,
+    show_repo_tag: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
     let (glyph, status_color) = work_item_glyph_color(item);
@@ -4521,7 +4626,7 @@ fn render_work_item_compact(
     // Line 1: ID + repo on left, state badge (+N) right-aligned
     let left_lead = format!("{tree_prefix}{expand_prefix}{glyph} {}", item.id);
     let repo_avail = width.saturating_sub(2 + display_width(&left_lead) + state_w + 3);
-    let repo_part = if repo_avail >= 4 {
+    let repo_part = if show_repo_tag && repo_avail >= 4 {
         format!(" [{}]", truncate(&item.repo_label, repo_avail.saturating_sub(2)))
     } else {
         String::new()
@@ -5779,14 +5884,32 @@ pub(crate) fn format_running_agy_proc(p: &RunningAgyProc) -> String {
         .as_deref()
         .filter(|s| !s.is_empty())
         .or_else(|| p.run.as_deref().filter(|s| !s.is_empty()).map(strip_run_id_timestamp));
+    let repo_prefix = p
+        .repo
+        .as_deref()
+        .map(App::repo_lane_key)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!("[{r}] "))
+        .unwrap_or_default();
     if let Some(n) = name {
         let role_tag = match (p.role.as_deref(), p.round.as_deref()) {
-            (Some("reviewer"), Some(rd)) if !rd.is_empty() => format!("（审查 {rd}）"),
-            (Some("reviewer"), _) => "（审查）".to_string(),
-            (Some("author"), _) => "（作者）".to_string(),
+            (Some("reviewer"), Some(rd)) if !rd.is_empty() => format!("（审稿 {rd}）"),
+            (Some("reviewer") | Some("review"), _) => "（审稿）".to_string(),
+            (Some("scout"), _) => "（侦察）".to_string(),
+            (Some("author"), _) => {
+                if p.tier.as_deref() == Some("review") {
+                    "（审稿）".to_string()
+                } else if p.tier.as_deref() == Some("scout")
+                    || p.mode.as_deref() == Some("read-only")
+                {
+                    "（侦察）".to_string()
+                } else {
+                    "（作者）".to_string()
+                }
+            }
             _ => String::new(),
         };
-        return format!("{} · {n}{role_tag}", p.pid);
+        return format!("{} · {repo_prefix}{n}{role_tag}", p.pid);
     }
     // Non-delegate agy process: extract agent name (e.g. `--agent aia-lead`) or short tag, never dump cmdline.
     let tokens: Vec<&str> = p.cmdline.split_whitespace().collect();

@@ -1759,11 +1759,14 @@ impl WorkCounts {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct RunningAgyProc {
     pub pid: u32,
     pub run: Option<String>,
     pub run_name: Option<String>,
+    pub repo: Option<String>,
+    pub tier: Option<String>,
+    pub mode: Option<String>,
     pub role: Option<String>,
     pub round: Option<String>,
     pub account: Option<String>,
