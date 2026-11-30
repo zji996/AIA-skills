@@ -971,18 +971,39 @@ impl LiveContext {
         let mut run_dir_index = HashMap::new();
         let mut repo_set = HashSet::new();
         for p in &all_paths {
-            let meta = json(p.join("meta.json"));
-            let rid = run_id_from(p, &meta);
+            let mut rid = String::new();
+            let mut repo = String::new();
+            if let Some(st) = precomputed_statuses.get(p) {
+                rid = s(st, "run").to_string();
+                let src = s(st, "worktreeSource");
+                if !src.is_empty() {
+                    repo = src.to_string();
+                } else {
+                    let top = s(st, "top");
+                    if !top.is_empty() {
+                        repo = top.to_string();
+                    }
+                }
+            }
+            if rid.is_empty() || repo.is_empty() {
+                let meta = json(p.join("meta.json"));
+                if rid.is_empty() {
+                    rid = run_id_from(p, &meta);
+                }
+                if repo.is_empty() {
+                    repo = repo_from_meta(&meta);
+                }
+            }
             if !rid.is_empty() {
                 run_dir_index.insert(rid, p.clone());
             }
-            let repo = repo_from_meta(&meta);
             if !repo.is_empty() {
                 repo_set.insert(repo);
             }
         }
 
-        let repo_mainline_clusters = detect_mainline_block_clusters(&all_paths);
+        let repo_mainline_clusters =
+            detect_mainline_block_clusters_with_statuses(&all_paths, &precomputed_statuses);
 
         let mut fill_targets = HashMap::new();
         for repo in repo_set {
@@ -1013,6 +1034,10 @@ impl LiveContext {
             work_overlays,
             no_git_fallback,
         }
+    }
+
+    pub fn precomputed_statuses(&self) -> &HashMap<PathBuf, Value> {
+        &self.precomputed_statuses
     }
 
     pub fn mainline_cluster_for_run(&self, repo: &str, run_id: &str) -> Option<&MainlineBlockCluster> {
@@ -1069,10 +1094,33 @@ impl LiveContext {
 /// When `>= 2` unapplied runs in the same repo have `premerge` failure or `accept`
 /// `failureAttribution.outsideRunFiles` / `mainlineBlock.blockingFiles` pointing to
 /// the same file outside the run's own changes, group them into a `MainlineBlockCluster`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn detect_mainline_block_clusters(run_dirs: &[PathBuf]) -> HashMap<String, Vec<MainlineBlockCluster>> {
+    detect_mainline_block_clusters_with_statuses(run_dirs, &HashMap::new())
+}
+
+fn detect_mainline_block_clusters_with_statuses(
+    run_dirs: &[PathBuf],
+    precomputed_statuses: &HashMap<PathBuf, Value>,
+) -> HashMap<String, Vec<MainlineBlockCluster>> {
     let mut by_repo_file: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
 
     for run in run_dirs {
+        if let Some(st) = precomputed_statuses.get(run) {
+            if b(st, "applied") {
+                continue;
+            }
+            let st_str = s(st, "state");
+            let maybe_blocked = matches!(st_str, "blocked_mainline" | "failed" | "rejected")
+                || st["accept"]["failureAttribution"]["outsideRunFiles"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                || b(&st["mainlineBlock"], "blocked")
+                || run.join("premerge.json").is_file();
+            if !maybe_blocked {
+                continue;
+            }
+        }
         if run.join(".applied").exists() || run.join(".applied-cleaned").exists() {
             continue;
         }

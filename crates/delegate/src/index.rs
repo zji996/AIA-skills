@@ -541,6 +541,7 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
+    let _json_cache = ReadonlyJsonCacheGuard::enter();
     let state = state_dir();
     let now_ts = epoch() as i64;
     let index = load_index(&state);
@@ -794,7 +795,13 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         analytics_bundle.merged_today,
         now_ts,
     );
-    let disk_health = crate::disk::inspect_readonly(&state, &cache_dir(), now_ts);
+    let disk_health = crate::disk::inspect_readonly_with_runs(
+        &state,
+        &cache_dir(),
+        &all_run_dirs,
+        Some(eta_ctx.precomputed_statuses()),
+        now_ts,
+    );
     crate::pulse::append_disk_alerts(&mut pulse, &mut alerts, &disk_health);
     let alerts_json: Vec<Value> = alerts
         .iter()

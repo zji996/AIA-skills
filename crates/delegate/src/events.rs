@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -309,26 +310,90 @@ pub fn read_since(since: u64) -> Vec<Value> {
     read_since_in(&state_dir(), since)
 }
 
+fn file_sig(path: &Path) -> Option<(i64, i64, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.mtime(), m.mtime_nsec(), m.len()))
+}
+
 pub fn read_since_in(state: &Path, since: u64) -> Vec<Value> {
     let path = state.join("events.jsonl");
-    let Ok(f) = OpenOptions::new().read(true).open(path) else {
+    if since == 0 {
+        let Ok(f) = OpenOptions::new().read(true).open(&path) else {
+            return Vec::new();
+        };
+        let reader = BufReader::new(f);
+        let mut out = Vec::new();
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if v["seq"].as_u64().is_some_and(|seq| seq > since) {
+                out.push(v);
+            }
+        }
+        return out;
+    }
+
+    // `events.jsonl` has strictly monotonic `seq`: read growing chunks from EOF and stop as soon
+    // as we cross `seq <= since`, avoiding full-file scans on multi-megabyte event logs.
+    let Ok(mut f) = OpenOptions::new().read(true).open(&path) else {
         return Vec::new();
     };
-    let reader = BufReader::new(f);
-    let mut out = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if v["seq"].as_u64().is_some_and(|seq| seq > since) {
-            out.push(v);
-        }
+    let Ok(meta) = f.metadata() else {
+        return Vec::new();
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Vec::new();
     }
-    out
+
+    let mut window_bytes: u64 = 16 * 1024;
+    loop {
+        let start = file_len.saturating_sub(window_bytes);
+        if f.seek(SeekFrom::Start(start)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::with_capacity((file_len - start) as usize);
+        if f.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let slice = if start > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(nl) => &buf[nl + 1..],
+                None => &[],
+            }
+        } else {
+            &buf[..]
+        };
+
+        let text = String::from_utf8_lossy(slice);
+        let mut saw_at_or_below = false;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(seq) = v["seq"].as_u64() {
+                if seq <= since {
+                    saw_at_or_below = true;
+                } else {
+                    out.push(v);
+                }
+            }
+        }
+        if saw_at_or_below || start == 0 {
+            return out;
+        }
+        window_bytes = window_bytes.saturating_mul(4);
+    }
 }
 
 /// Tail window returned by [`read_tail_in`].
@@ -1682,14 +1747,28 @@ pub fn command(args: &[String]) -> Res<i32> {
         return Ok(0);
     }
 
-    // Follow mode: watch state directory with Linux `inotify` for instant event delivery.
+    // Follow mode: watch state directory with Linux `inotify` for instant event delivery,
+    // skipping disk reads when `events.jsonl` metadata is unchanged and backing off fallback poll.
+    // Initialize `last_sig` to `None` so we always perform one post-watch read and never miss
+    // events written between the initial dump and `StateWatcher::watch`.
     crate::lane::install_signals();
-    let watcher = crate::inotify::StateWatcher::watch(&state_dir());
+    let state = state_dir();
+    let ev_path = state.join("events.jsonl");
+    let watcher = crate::inotify::StateWatcher::watch(&state);
     let stdout = io::stdout();
     let _ = stdout.lock().flush();
+    let mut last_sig: Option<Option<(i64, i64, u64)>> = None;
+    let mut idle_poll_ms: u64 = if watcher.is_some() { 1000 } else { 500 };
     while !crate::lane::stopped() {
-        let fresh = read_since(cursor);
+        let cur_sig = file_sig(&ev_path);
+        let fresh = if last_sig != Some(cur_sig) {
+            last_sig = Some(cur_sig);
+            read_since_in(&state, cursor)
+        } else {
+            Vec::new()
+        };
         if !fresh.is_empty() {
+            idle_poll_ms = if watcher.is_some() { 1000 } else { 500 };
             let mut out = stdout.lock();
             for ev in &fresh {
                 if let Some(seq) = ev["seq"].as_u64() {
@@ -1707,7 +1786,15 @@ pub fn command(args: &[String]) -> Res<i32> {
             let _ = out.flush();
             continue;
         }
-        crate::inotify::wait_or_sleep(watcher.as_ref(), Duration::from_millis(500));
+        let woke = crate::inotify::wait_or_sleep(
+            watcher.as_ref(),
+            Duration::from_millis(idle_poll_ms),
+        );
+        if woke {
+            idle_poll_ms = if watcher.is_some() { 1000 } else { 500 };
+        } else if watcher.is_some() {
+            idle_poll_ms = (idle_poll_ms * 2).min(5000);
+        }
     }
     Ok(0)
 }
@@ -1730,35 +1817,55 @@ pub fn wait_since(since: u64, run_filter: &[String], max: Option<f64>) -> Res<i3
     };
 
     // Start inotify watch BEFORE initial read so events written concurrently are never missed.
-    let watcher = crate::inotify::StateWatcher::watch(&state_dir());
-    let fallback_poll = setting("POLL", "0.5")
+    let state = state_dir();
+    let ev_path = state.join("events.jsonl");
+    let mut watcher = crate::inotify::StateWatcher::watch(&state);
+    if let Some(ref mut w) = watcher {
+        for (_, path) in &resolved_runs {
+            w.add_run_dir(path);
+        }
+    }
+    let base_poll = setting("POLL", "0.5")
         .parse::<f64>()
         .unwrap_or(0.5)
         .clamp(0.05, 1.0);
+    let max_fallback_poll = if watcher.is_some() { 15.0 } else { 5.0 };
+    let mut cur_poll = if watcher.is_some() {
+        base_poll.max(1.0)
+    } else {
+        base_poll
+    };
     let begin = Instant::now();
     let mut collected: Vec<Value>;
+    let mut last_ev_sig: Option<Option<(i64, i64, u64)>> = None;
 
     loop {
-        let all_after = read_since(since);
-        collected = all_after
-            .into_iter()
-            .filter(&matches_filter)
-            .collect();
-        if !collected.is_empty() {
-            // Brief coalesce window to pick up paired events written back-to-back (e.g. accept + delivered).
-            crate::inotify::wait_or_sleep(watcher.as_ref(), Duration::from_millis(30));
-            collected = read_since(since)
+        let cur_sig = file_sig(&ev_path);
+        if last_ev_sig != Some(cur_sig) {
+            last_ev_sig = Some(cur_sig);
+            let all_after = read_since_in(&state, since);
+            collected = all_after
                 .into_iter()
                 .filter(&matches_filter)
                 .collect();
-            break;
+            if !collected.is_empty() {
+                // Brief coalesce window to pick up paired events written back-to-back (e.g. accept + delivered).
+                crate::inotify::wait_or_sleep(watcher.as_ref(), Duration::from_millis(30));
+                collected = read_since_in(&state, since)
+                    .into_iter()
+                    .filter(&matches_filter)
+                    .collect();
+                break;
+            }
+        } else {
+            collected = Vec::new();
         }
         if max.is_some_and(|m| begin.elapsed().as_secs_f64() >= m) {
             break;
         }
         if resolved_runs.is_empty() {
-            let has_active = !crate::launch::machine_runs(&state_dir()).is_empty()
-                || runs::all_runs().iter().any(|r| runs::active(&runs::state(r)))
+            let has_active = !crate::launch::machine_runs(&state).is_empty()
+                || runs::has_any_active_run()
                 || crate::dag_queue::has_pending();
             if !has_active && max.is_none() {
                 break;
@@ -1767,7 +1874,7 @@ pub fn wait_since(since: u64, run_filter: &[String], max: Option<f64>) -> Res<i3
             // Filtered mode: only check whether the target run(s) themselves are still active.
             let target_active = resolved_runs.iter().any(|(id, path)| {
                 runs::active(&runs::state(path))
-                    || crate::launch::machine_runs(&state_dir()).iter().any(|mr| {
+                    || crate::launch::machine_runs(&state).iter().any(|mr| {
                         mr == path || mr.file_name().is_some_and(|n| n == id.as_str())
                     })
             });
@@ -1776,13 +1883,22 @@ pub fn wait_since(since: u64, run_filter: &[String], max: Option<f64>) -> Res<i3
             }
         }
         let wait_s = match max {
-            Some(m) => (m - begin.elapsed().as_secs_f64()).max(0.0).min(fallback_poll),
-            None => fallback_poll,
+            Some(m) => (m - begin.elapsed().as_secs_f64()).max(0.0).min(cur_poll),
+            None => cur_poll,
         };
         if wait_s <= 0.0 {
             break;
         }
-        crate::inotify::wait_or_sleep(watcher.as_ref(), Duration::from_secs_f64(wait_s));
+        let woke = crate::inotify::wait_or_sleep(watcher.as_ref(), Duration::from_secs_f64(wait_s));
+        if woke {
+            cur_poll = if watcher.is_some() {
+                base_poll.max(1.0)
+            } else {
+                base_poll
+            };
+        } else {
+            cur_poll = (cur_poll * 2.0).min(max_fallback_poll);
+        }
     }
 
     let new_cursor = collected
@@ -2013,5 +2129,48 @@ mod tests {
         assert!(rs_txt.contains("费率漂移：acct-a"));
         assert!(rs_txt.contains("1.5.16→1.5.17"));
         assert!(rs_txt.contains("可能含本机未记录的用量"));
+    }
+
+    #[test]
+    fn read_since_in_tail_chunk_matches_large_monotonic_log() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state = std::env::temp_dir().join(format!(
+            "delegate-events-tail-since-{nanos}-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&state).unwrap();
+        let pad = "x".repeat(200);
+        let mut content = String::new();
+        for seq in 1..=600u64 {
+            content.push_str(&format!(
+                "{{\"seq\":{seq},\"at\":\"2026-11-30T00:00:00Z\",\"run\":\"r{seq}\",\"repo\":\"/tmp/r\",\"kind\":\"started\",\"payload\":{{\"pad\":\"{pad}\"}}}}\n"
+            ));
+        }
+        fs::write(state.join("events.jsonl"), &content).unwrap();
+        assert!(content.len() > 64 * 1024);
+
+        assert!(read_since_in(&state, 600).is_empty());
+
+        let last_one = read_since_in(&state, 599);
+        assert_eq!(last_one.len(), 1);
+        assert_eq!(last_one[0]["seq"].as_u64(), Some(600));
+
+        let last_fifty = read_since_in(&state, 550);
+        assert_eq!(last_fifty.len(), 50);
+        assert_eq!(last_fifty.first().unwrap()["seq"].as_u64(), Some(551));
+        assert_eq!(last_fifty.last().unwrap()["seq"].as_u64(), Some(600));
+
+        let wide = read_since_in(&state, 10);
+        assert_eq!(wide.len(), 590);
+        assert_eq!(wide.first().unwrap()["seq"].as_u64(), Some(11));
+        assert_eq!(wide.last().unwrap()["seq"].as_u64(), Some(600));
+
+        let all = read_since_in(&state, 0);
+        assert_eq!(all.len(), 600);
+
+        let _ = fs::remove_dir_all(&state);
     }
 }

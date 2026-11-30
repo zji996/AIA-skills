@@ -45,6 +45,35 @@ pub fn all_runs() -> Vec<PathBuf> {
     v.sort_by_cached_key(|p| json(p.join("meta.json"))["startedNs"].as_u64().unwrap_or(0));
     v
 }
+/// Fast check for whether any run in `root` is currently active, skipping finished runs
+/// (`exit_code` present) with zero `meta.json`/`summary.json` reads.
+pub fn has_any_active_run_in(root: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(root) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.join("exit_code").is_file() {
+            continue;
+        }
+        if p.join("meta.json").is_file() && active(&state(&p)) {
+            return true;
+        }
+    }
+    false
+}
+/// Fast check for whether the current repository has any active run without reading finished runs.
+pub fn has_any_active_run() -> bool {
+    if has_any_active_run_in(&runs_root()) {
+        return true;
+    }
+    if let Some(old) = legacy_runs_root() {
+        if has_any_active_run_in(&old) {
+            return true;
+        }
+    }
+    false
+}
 /// Collect `(repo_root, run_dir)` across all repositories registered on this machine
 /// (current repo / `DELEGATE_RUNS`, `state/repos.json`, and live `state/*.slot` files),
 /// deduplicated by canonical run path and sorted by `startedNs`.

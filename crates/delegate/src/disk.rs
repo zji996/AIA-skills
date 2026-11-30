@@ -2455,6 +2455,16 @@ pub fn find_stale_slot_runs(
     cfg: &DiskConfig,
     now_epoch: i64,
 ) -> Vec<StaleSlotRun> {
+    find_stale_slot_runs_with_statuses(runs, pool_root, cfg, now_epoch, None)
+}
+
+pub fn find_stale_slot_runs_with_statuses(
+    runs: &[PathBuf],
+    pool_root: &Path,
+    cfg: &DiskConfig,
+    now_epoch: i64,
+    precomputed_statuses: Option<&std::collections::HashMap<PathBuf, Value>>,
+) -> Vec<StaleSlotRun> {
     if cfg.stale_run_hours == 0 || cfg.stale_run_gib == 0 {
         return Vec::new();
     }
@@ -2462,9 +2472,24 @@ pub fn find_stale_slot_runs(
     let min_bytes = cfg.stale_run_bytes();
 
     // Collect superseded parent IDs so only the latest round in a reply chain is reported.
+    // When `precomputed_statuses` is provided (from `snapshot_command`), avoid re-opening
+    // `meta.json` for already-applied or non-write runs.
     let mut parent_ids: HashSet<String> = HashSet::new();
     let mut metas: Vec<(PathBuf, Value)> = Vec::new();
     for run in runs {
+        if let Some(st) = precomputed_statuses.and_then(|m| m.get(run)) {
+            let p = s(st, "parent");
+            if !p.is_empty() {
+                parent_ids.insert(p.to_string());
+            }
+            if s(st, "mode") != "write"
+                || b(st, "applied")
+                || run.join(".applied").exists()
+                || run.join(".applied-cleaned").exists()
+            {
+                continue;
+            }
+        }
         let mp = run.join("meta.json");
         if !mp.is_file() {
             continue;
@@ -3344,6 +3369,18 @@ pub fn inspect_readonly_with(
     probe: &dyn SpaceProbe,
     now_epoch: i64,
 ) -> DiskHealthSummary {
+    inspect_readonly_with_statuses(cfg, pool_root, state_root, runs, None, probe, now_epoch)
+}
+
+pub fn inspect_readonly_with_statuses(
+    cfg: &DiskConfig,
+    pool_root: &Path,
+    state_root: &Path,
+    runs: &[PathBuf],
+    precomputed_statuses: Option<&std::collections::HashMap<PathBuf, Value>>,
+    probe: &dyn SpaceProbe,
+    now_epoch: i64,
+) -> DiskHealthSummary {
     let p_root = cfg.primary_probe_path(pool_root);
     let primary = probe.space(DiskRole::Primary, &p_root).map(|space| VolumeHealth {
         root: p_root,
@@ -3378,7 +3415,13 @@ pub fn inspect_readonly_with(
         })
         .count();
     let overflow_slots = list_overflow_slots(pool_root, cfg);
-    let stale_runs = find_stale_slot_runs(runs, pool_root, cfg, now_epoch);
+    let stale_runs = find_stale_slot_runs_with_statuses(
+        runs,
+        pool_root,
+        cfg,
+        now_epoch,
+        precomputed_statuses,
+    );
 
     let diag = json(diagnostic_file(state_root));
     let last_prune_at = {
@@ -3410,12 +3453,25 @@ pub fn inspect_readonly_with(
     }
 }
 
-pub fn inspect_readonly(state_root: &Path, cache_root: &Path, now_epoch: i64) -> DiskHealthSummary {
+fn inspect_readonly_for_runs(
+    state_root: &Path,
+    cache_root: &Path,
+    runs: &[PathBuf],
+    precomputed_statuses: Option<&std::collections::HashMap<PathBuf, Value>>,
+    now_epoch: i64,
+) -> DiskHealthSummary {
     match load_user_config_strict() {
         Ok(cfg) => {
             let pool_root = cache_root.join("pool");
-            let runs = collect_all_run_dirs_readonly(state_root);
-            inspect_readonly_with(&cfg, &pool_root, state_root, &runs, &RealSpaceProbe, now_epoch)
+            inspect_readonly_with_statuses(
+                &cfg,
+                &pool_root,
+                state_root,
+                runs,
+                precomputed_statuses,
+                &RealSpaceProbe,
+                now_epoch,
+            )
         }
         Err(err) => DiskHealthSummary {
             configured: true,
@@ -3433,6 +3489,56 @@ pub fn inspect_readonly(state_root: &Path, cache_root: &Path, now_epoch: i64) ->
             config_error: Some(err),
         },
     }
+}
+
+pub fn inspect_readonly(state_root: &Path, cache_root: &Path, now_epoch: i64) -> DiskHealthSummary {
+    let runs = collect_all_run_dirs_readonly(state_root);
+    inspect_readonly_for_runs(state_root, cache_root, &runs, None, now_epoch)
+}
+
+/// Same as [`inspect_readonly`] but reuses an already-discovered run list and optional
+/// precomputed status map (e.g. from `delegate snapshot --json`) to avoid re-scanning already
+/// covered run roots and re-opening `meta.json` for applied/non-write runs.
+pub fn inspect_readonly_with_runs(
+    state_root: &Path,
+    cache_root: &Path,
+    runs: &[PathBuf],
+    precomputed_statuses: Option<&std::collections::HashMap<PathBuf, Value>>,
+    now_epoch: i64,
+) -> DiskHealthSummary {
+    let mut merged: Vec<PathBuf> = Vec::with_capacity(runs.len());
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut covered_roots: HashSet<PathBuf> = HashSet::new();
+    for r in runs {
+        if let Some(parent) = r.parent() {
+            covered_roots.insert(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+        }
+        if seen.insert(r.clone()) {
+            merged.push(r.clone());
+        }
+    }
+    let mut extra_roots = vec![state_root.join("runs")];
+    if let Some(old) = legacy_runs_root() {
+        extra_roots.push(old);
+    }
+    for root in extra_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if !covered_roots.insert(canon) {
+            continue;
+        }
+        if let Ok(rd) = fs::read_dir(&root) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.join("meta.json").is_file() && seen.insert(p.clone()) {
+                    merged.push(p);
+                }
+            }
+        }
+    }
+    inspect_readonly_for_runs(state_root, cache_root, &merged, precomputed_statuses, now_epoch)
 }
 
 // ---------------------------------------------------------------------------

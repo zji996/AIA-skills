@@ -850,6 +850,43 @@ fn collect_timed(
     }
     code
 }
+/// Fast raw scan of a `runs_dir` for active (and optionally undelivered) runs, skipping finished
+/// runs via cheap stat checks without opening `meta.json` or `summary.json`.
+fn scan_wait_candidates_in(
+    runs_dir: &Path,
+    include_undelivered: bool,
+    mut push: impl FnMut(PathBuf),
+) {
+    let Ok(rd) = fs::read_dir(runs_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let has_exit = p.join("exit_code").is_file();
+        if has_exit {
+            if !include_undelivered {
+                continue;
+            }
+            if p.join(".delivered").exists() || p.join(".stopped").exists() {
+                continue;
+            }
+        }
+        if !p.join("meta.json").is_file() {
+            continue;
+        }
+        let st = runs::state(&p);
+        let live = runs::active(&st);
+        if live
+            || (include_undelivered
+                && !p.join(".delivered").exists()
+                && !p.join(".stopped").exists()
+                && st != "stopped")
+        {
+            push(p);
+        }
+    }
+}
+
 /// Collect runs across all registered repositories (plus current repo and live `.slot`
 /// machine runs), deduplicated by canonical path.
 fn machine_wait_runs(include_undelivered: bool) -> Vec<PathBuf> {
@@ -862,6 +899,10 @@ fn machine_wait_runs(include_undelivered: bool) -> Vec<PathBuf> {
         }
     };
     let is_candidate = |r: &Path| {
+        let has_exit = r.join("exit_code").is_file();
+        if has_exit && !include_undelivered {
+            return false;
+        }
         let st = runs::state(r);
         let live = runs::active(&st);
         if live {
@@ -878,20 +919,22 @@ fn machine_wait_runs(include_undelivered: bool) -> Vec<PathBuf> {
             push_unique(r);
         }
     }
-    for r in runs::all_runs() {
-        if is_candidate(&r) {
-            push_unique(r);
+    let mut scanned_roots = std::collections::HashSet::<PathBuf>::new();
+    let mut scan_root = |root: PathBuf, push: &mut dyn FnMut(PathBuf)| {
+        if !root.is_dir() {
+            return;
         }
+        let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if scanned_roots.insert(canon) {
+            scan_wait_candidates_in(&root, include_undelivered, push);
+        }
+    };
+    scan_root(runs_root(), &mut push_unique);
+    if let Some(old) = legacy_runs_root() {
+        scan_root(old, &mut push_unique);
     }
     for (_, runs_dir) in work::registered_repo_runs(&state) {
-        if !runs_dir.is_dir() {
-            continue;
-        }
-        for r in runs::all_runs_in(&runs_dir) {
-            if is_candidate(&r) {
-                push_unique(r);
-            }
-        }
+        scan_root(runs_dir, &mut push_unique);
     }
     out.sort();
     out
@@ -909,9 +952,25 @@ fn cross_repo_wait_runs(session: Option<&str>) -> Vec<PathBuf> {
         }
     };
     let state = state_dir();
-    for r in runs::all_runs() {
-        if runs::active(&runs::state(&r)) || !r.join(".delivered").exists() {
-            push_unique(r);
+    let mut cur_roots = vec![runs_root()];
+    if let Some(old) = legacy_runs_root() {
+        cur_roots.push(old);
+    }
+    for root in cur_roots {
+        let Ok(rd) = fs::read_dir(&root) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let r = ent.path();
+            if r.join("exit_code").is_file() && r.join(".delivered").exists() {
+                continue;
+            }
+            if !r.join("meta.json").is_file() {
+                continue;
+            }
+            if runs::active(&runs::state(&r)) || !r.join(".delivered").exists() {
+                push_unique(r);
+            }
         }
     }
     for r in launch::machine_runs(&state) {
@@ -919,22 +978,12 @@ fn cross_repo_wait_runs(session: Option<&str>) -> Vec<PathBuf> {
     }
     if let Some(caller_id) = session {
         for (_, runs_dir) in work::registered_repo_runs(&state) {
-            if !runs_dir.is_dir() {
-                continue;
-            }
-            for r in runs::all_runs_in(&runs_dir) {
-                let st = runs::state(&r);
-                let live = runs::active(&st);
-                let undelivered = !live
-                    && !r.join(".delivered").exists()
-                    && !r.join(".stopped").exists()
-                    && st != "stopped";
-                if (live || undelivered)
-                    && runs::run_belongs_to_session(s(&json(r.join("meta.json")), "caller"), caller_id)
+            scan_wait_candidates_in(&runs_dir, true, |r| {
+                if runs::run_belongs_to_session(s(&json(r.join("meta.json")), "caller"), caller_id)
                 {
                     push_unique(r);
                 }
-            }
+            });
         }
     }
     out.sort();
@@ -1046,15 +1095,24 @@ fn wait_remaining_hint(args: &[String]) {
         println!("本会话还剩 {left} 个任务在跑；原样再跑：{command}");
     }
 }
-/// Blocks until the run leaves its active states: on its supervisor lock, else by polling.
+/// Blocks until the run leaves its active states: on its supervisor lock, else via `inotify`
+/// with exponential backoff so idle waiting avoids fixed-interval wakeups.
 fn until_finished(run: &Path, poll: f64) {
+    let watcher = inotify::StateWatcher::watch_run_dir(run);
+    let max_poll = if watcher.is_some() { 15.0 } else { 5.0 };
+    let mut cur_poll = poll.max(0.05);
     while runs::active(&runs::state(run)) {
         let lock = run.join("supervisor.lock");
         if lock.is_file() {
             let _held = common::lock(&lock, false, false);
         }
         if runs::active(&runs::state(run)) {
-            std::thread::sleep(Duration::from_secs_f64(poll));
+            let woke = inotify::wait_or_sleep(watcher.as_ref(), Duration::from_secs_f64(cur_poll));
+            if woke {
+                cur_poll = poll.max(0.05);
+            } else {
+                cur_poll = (cur_poll * 2.0).min(max_poll);
+            }
         }
     }
 }
@@ -1191,12 +1249,35 @@ fn wait_each(
         .cloned()
         .collect::<std::collections::HashSet<_>>();
     let poll = setting("POLL", "1").parse::<f64>().unwrap_or(1.0).max(0.01);
+    let state = state_dir();
+    let mut watcher = inotify::StateWatcher::watch(&state);
+    if let Some(ref mut w) = watcher {
+        if rescan.is_some() {
+            w.add_runs_dir(&runs_root());
+            if let Some(old) = legacy_runs_root() {
+                w.add_runs_dir(&old);
+            }
+            for (_, runs_dir) in work::registered_repo_runs(&state) {
+                w.add_runs_dir(&runs_dir);
+            }
+        }
+        for run in &list {
+            w.add_run_dir(run);
+        }
+    }
+    let wake_fd = inotify::WakeFd::new().map(std::sync::Arc::new);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let mut watched = std::collections::HashSet::new();
     let mut reported = std::collections::HashSet::new();
     let mut reported_stalls = std::collections::HashMap::<PathBuf, String>::new();
     let mut code = 0;
     let mut delivered = false;
+    let max_backoff = if watcher.is_some() { 30.0 } else { 5.0 };
+    let mut idle_backoff = if watcher.is_some() {
+        poll.max(1.0)
+    } else {
+        poll.min(1.0)
+    };
     loop {
         if show_progress {
             for run in &list {
@@ -1358,6 +1439,11 @@ fn wait_each(
                 break;
             }
         }
+        if let Some(ref mut w) = watcher {
+            for r in &reported {
+                w.remove_dir(r);
+            }
+        }
         let pending = list
             .iter()
             .filter(|r| !reported.contains(*r))
@@ -1400,43 +1486,83 @@ fn wait_each(
             break;
         }
         for run in pending {
+            if let Some(ref mut w) = watcher {
+                w.add_run_dir(&run);
+            }
             if watched.insert(run.clone()) {
                 let tx = tx.clone();
+                let wake = wake_fd.clone();
                 std::thread::spawn(move || {
                     until_finished(&run, poll);
+                    if let Some(w) = wake {
+                        w.notify();
+                    }
                     let _ = tx.send(());
                 });
             }
         }
         let mut wake = left;
-        let stall_poll = poll.min(1.0);
-        wake = Some(wake.map_or(stall_poll, |l| l.min(stall_poll)));
         if show_progress {
             wake = Some(wake.map_or(poll, |l| l.min(poll)));
+        } else if watcher.is_some() {
+            wake = Some(wake.map_or(idle_backoff, |l| l.min(idle_backoff)));
+        } else {
+            let fallback = if rescan.is_some() {
+                idle_backoff.min(5.0)
+            } else {
+                idle_backoff
+            };
+            wake = Some(wake.map_or(fallback, |l| l.min(fallback)));
         }
-        if rescan.is_some() {
-            wake = Some(wake.map_or(5.0, |l| l.min(5.0)));
-        }
-        match wake {
-            Some(seconds) => {
-                let _ = rx.recv_timeout(Duration::from_secs_f64(seconds.max(0.0)));
+        let mut should_rescan = rescan.is_some();
+        if let (Some(ref w), Some(ref wf)) = (&watcher, &wake_fd) {
+            let seconds = wake.unwrap_or(idle_backoff).max(0.0);
+            let ev = w.wait_with_wake(Some(wf), Duration::from_secs_f64(seconds));
+            if ev.any() {
+                idle_backoff = poll.max(1.0);
+                // Re-drain channel so fallback rx doesn't hold stale tokens.
+                while rx.try_recv().is_ok() {}
+            } else {
+                idle_backoff = (idle_backoff * 2.0).min(max_backoff);
             }
-            None => {
-                let _ = rx.recv();
+            // Only rescan across repos when `<state>` or a `runs_dir` changed (or safety-net
+            // timeout fired); status/stall file writes inside an already-tracked run (`run_changed`)
+            // must not trigger a cross-repo `wait_list` scan.
+            should_rescan = rescan.is_some() && (ev.needs_rescan() || !ev.any());
+        } else {
+            match wake {
+                Some(seconds) => {
+                    if rx.recv_timeout(Duration::from_secs_f64(seconds.max(0.0))).is_ok() {
+                        idle_backoff = poll.min(1.0);
+                    } else {
+                        idle_backoff = (idle_backoff * 2.0).min(max_backoff);
+                    }
+                }
+                None => {
+                    let _ = rx.recv();
+                    idle_backoff = poll.min(1.0);
+                }
             }
         }
-        if let Some((pos, flags)) = rescan {
-            if let Ok((fresh, _)) = wait_list(pos, flags, true) {
-                for run in fresh {
-                    if !list.contains(&run) && !covered.contains(&run) {
-                        if let Ok((fresh, held)) =
-                            waiting::claim(std::slice::from_ref(&run), exclusive)
-                        {
-                            if fresh.is_empty() {
-                                covered.insert(run);
+        if should_rescan {
+            if let Some((pos, flags)) = rescan {
+                if let Ok((fresh, _)) = wait_list(pos, flags, true) {
+                    for run in fresh {
+                        if !list.contains(&run) && !covered.contains(&run) {
+                            if let Ok((fresh, held)) =
+                                waiting::claim(std::slice::from_ref(&run), exclusive)
+                            {
+                                if fresh.is_empty() {
+                                    covered.insert(run);
+                                }
+                                if let Some(ref mut w) = watcher {
+                                    for r in &fresh {
+                                        w.add_run_dir(r);
+                                    }
+                                }
+                                list.extend(fresh);
+                                claims.extend(held);
                             }
-                            list.extend(fresh);
-                            claims.extend(held);
                         }
                     }
                 }

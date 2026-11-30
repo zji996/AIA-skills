@@ -665,6 +665,9 @@ fn prune_if_fs_critical(keep: &Path) -> bool {
 }
 
 pub fn is_record(run: &Path) -> bool {
+    if run.file_name().and_then(|n| n.to_str()) != Some("record") {
+        return false;
+    }
     let manifest = json(run.join("archive.json"));
     !s(&manifest, "path").is_empty() && run == Path::new(s(&manifest, "path")).join("record")
 }

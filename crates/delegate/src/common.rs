@@ -728,8 +728,60 @@ pub fn legacy_runs_root() -> Option<PathBuf> {
 pub fn read(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
+thread_local! {
+    static READONLY_JSON_CACHE: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, Value>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scoped read-only cache for [`json`] calls within a single read-only command (such as
+/// `delegate snapshot --json`), eliminating repeated open/read/parse of the same `meta.json`,
+/// `summary.json`, and config files without affecting write commands or subsequent calls.
+pub struct ReadonlyJsonCacheGuard {
+    owner: bool,
+}
+
+impl ReadonlyJsonCacheGuard {
+    pub fn enter() -> Self {
+        let owner = READONLY_JSON_CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(std::collections::HashMap::new());
+                true
+            } else {
+                false
+            }
+        });
+        Self { owner }
+    }
+}
+
+impl Drop for ReadonlyJsonCacheGuard {
+    fn drop(&mut self) {
+        if self.owner {
+            READONLY_JSON_CACHE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+}
+
 pub fn json(path: impl AsRef<Path>) -> Value {
-    serde_json::from_str(&read(path)).unwrap_or(Value::Null)
+    let p = path.as_ref();
+    let cached = READONLY_JSON_CACHE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|map| map.get(p).cloned())
+    });
+    if let Some(val) = cached {
+        return val;
+    }
+    let val = serde_json::from_str(&read(p)).unwrap_or(Value::Null);
+    READONLY_JSON_CACHE.with(|cell| {
+        if let Some(map) = cell.borrow_mut().as_mut() {
+            map.insert(p.to_path_buf(), val.clone());
+        }
+    });
+    val
 }
 /// Generate a collision-free sibling temp path: `.<name>.<pid>.<nonce>.tmp`.
 pub fn atomic_tmp_path(path: &Path) -> PathBuf {
@@ -2144,5 +2196,28 @@ mod git_lock_tests {
         let real_state = real_home.join(".local/state/delegate");
         let _guard = override_test_state_dir(real_state);
         let _ = state_dir();
+    }
+
+    #[test]
+    fn readonly_json_cache_guard_caches_within_scope_and_clears_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-json-cache-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("sample.json");
+        fs::write(&p, "{\"v\":1}\n").unwrap();
+
+        {
+            let _g = ReadonlyJsonCacheGuard::enter();
+            assert_eq!(json(&p)["v"].as_i64(), Some(1));
+            fs::write(&p, "{\"v\":2}\n").unwrap();
+            // Still serves cached value within the same read-only scope.
+            assert_eq!(json(&p)["v"].as_i64(), Some(1));
+        }
+        // Once dropped, subsequent reads see fresh disk contents.
+        assert_eq!(json(&p)["v"].as_i64(), Some(2));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1341,6 +1341,7 @@ fn collect_all(
 
 /// Return total tokens (`input + output + cacheRead`, across all models including agy and Pi,
 /// author + reviewer, ledger + disk/archive backfill + live) grouped by `run_id`, with no window cutoff.
+#[allow(dead_code)]
 pub fn all_run_tokens_map() -> HashMap<String, TokenCounts> {
     let (entries, live_running, _) = collect_all(None, true, true);
     let mut by_run: HashMap<String, TokenCounts> = HashMap::new();
@@ -1349,6 +1350,65 @@ pub fn all_run_tokens_map() -> HashMap<String, TokenCounts> {
             by_run.entry(e.run).or_default().add(e.tokens);
         }
     }
+    for lr in live_running {
+        if let Some(tok) = lr.tokens {
+            if !lr.run.is_empty() {
+                by_run.entry(lr.run).or_default().add(tok);
+            }
+        }
+    }
+    by_run
+}
+
+/// Extract total author + reviewer disk tokens from a single run or archive `record/` directory
+/// (across all models, no time cutoff). Used by `lines.rs` incremental chain/token cache.
+pub fn extract_run_dir_total_tokens(run_dir: &Path) -> TokenCounts {
+    let mut total = TokenCounts::default();
+    if !run_dir.join("summary.json").is_file() {
+        return total;
+    }
+    for e in extract_disk_run_entries(run_dir, None, true) {
+        total.add(e.tokens);
+    }
+    total
+}
+
+/// Parse `<state>/agy-usage.jsonl` (all models, no time cutoff) into `(tokens_by_run, seen_run_ids)`.
+pub fn ledger_tokens_by_run() -> (HashMap<String, TokenCounts>, HashSet<String>) {
+    let (entries, seen_runs) = parse_ledger_entries(None, true);
+    let mut by_run: HashMap<String, TokenCounts> = HashMap::new();
+    for e in entries {
+        if !e.run.is_empty() {
+            by_run.entry(e.run).or_default().add(e.tokens);
+        }
+    }
+    (by_run, seen_runs)
+}
+
+/// Collect live in-flight tokens for currently active runs (via `<state>/*.slot` and active
+/// non-exited runs in `runs_dirs`) without scanning finished runs or archives.
+pub fn live_running_tokens_by_run(state: &Path, runs_dirs: &[PathBuf]) -> HashMap<String, TokenCounts> {
+    let mut active_dirs = discover_active_run_dirs(state, false);
+    let mut seen: HashSet<PathBuf> = active_dirs.iter().cloned().collect();
+    for rdir in runs_dirs {
+        if let Ok(rd) = fs::read_dir(rdir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() && !p.join("exit_code").is_file() && p.join("meta.json").is_file() {
+                    let canon = fs::canonicalize(&p).unwrap_or(p);
+                    if seen.insert(canon.clone()) {
+                        active_dirs.push(canon);
+                    }
+                }
+            }
+        }
+    }
+    let mut live_running = Vec::new();
+    let mut uncounted = Vec::new();
+    for rdir in active_dirs {
+        inspect_running_dir(&rdir, true, &mut live_running, &mut uncounted);
+    }
+    let mut by_run: HashMap<String, TokenCounts> = HashMap::new();
     for lr in live_running {
         if let Some(tok) = lr.tokens {
             if !lr.run.is_empty() {

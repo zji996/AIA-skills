@@ -1744,17 +1744,18 @@ fn find_live_run_dir(
         }
         if let Ok(rd) = fs::read_dir(&runs_dir) {
             for ent in rd.flatten() {
+                let fname = ent.file_name().to_string_lossy().into_owned();
+                if fname != run_ref && !fname.contains(run_ref) {
+                    continue;
+                }
                 let p = ent.path();
                 if !p.join("meta.json").is_file() || is_archived_run_dir(&p) {
                     continue;
                 }
-                let fname = ent.file_name().to_string_lossy().into_owned();
                 if fname == run_ref {
                     return Some(p);
                 }
-                if fname.contains(run_ref) {
-                    partial_matches.push(p);
-                }
+                partial_matches.push(p);
             }
         }
     }

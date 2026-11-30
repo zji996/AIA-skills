@@ -7,9 +7,11 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub const DEFAULT_EXCLUDE_GLOBS: &[&str] = &[
     "**/*.lock",
     "**/Cargo.lock",
@@ -28,6 +30,7 @@ pub const DEFAULT_EXCLUDE_GLOBS: &[&str] = &[
     "**/*.golden.md",
 ];
 
+#[cfg(test)]
 const TEST_GLOBS: &[&str] = &[
     "tests/**",
     "**/tests/**",
@@ -433,18 +436,41 @@ pub fn load_repo_exclude_rules(repo: &Path) -> Res<Vec<String>> {
     Ok(rules)
 }
 
+/// Fast O(path.len()) matcher equivalent to `DEFAULT_EXCLUDE_GLOBS`, avoiding 15 recursive
+/// `review::glob_match` calls per file on 10k+ file repositories.
+fn is_default_excluded_fast(norm: &str) -> bool {
+    let (dir_part, base) = match norm.rsplit_once('/') {
+        Some((d, b)) => (Some(d), b),
+        None => (None, norm),
+    };
+    if base.ends_with(".lock")
+        || base == "pnpm-lock.yaml"
+        || base == "package-lock.json"
+        || base.ends_with(".min.js")
+        || base.ends_with(".snap")
+        || base.ends_with(".golden.md")
+    {
+        return true;
+    }
+    if let Some(d) = dir_part {
+        for seg in d.split('/') {
+            if matches!(
+                seg,
+                "generated" | "gen" | "dist" | "build" | "target" | "__snapshots__"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Check if a repo-relative path is excluded by default globs and repo `lineStats.exclude`.
 /// Evaluated in order (default excludes first, then repo rules); later rules override earlier ones,
 /// and `!` re-includes matching paths (no `add:` prefix).
 pub fn is_excluded(path: &str, repo_rules: &[String]) -> bool {
     let norm = path.trim_start_matches("./");
-    let mut excluded = false;
-    for pat in DEFAULT_EXCLUDE_GLOBS {
-        if review::glob_match(pat, norm) {
-            excluded = true;
-            break;
-        }
-    }
+    let mut excluded = is_default_excluded_fast(norm);
     for raw in repo_rules {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -468,12 +494,25 @@ pub fn is_excluded(path: &str, repo_rules: &[String]) -> bool {
 /// Tests are checked before Docs so `tests/**/*.md` counts as Test.
 pub fn classify_path(path: &str) -> LineCategory {
     let norm = path.trim_start_matches("./");
-    for pat in TEST_GLOBS {
-        if review::glob_match(pat, norm) {
+    let (dir_part, base) = match norm.rsplit_once('/') {
+        Some((d, b)) => (Some(d), b),
+        None => (None, norm),
+    };
+    if let Some(d) = dir_part {
+        if d.split('/').any(|seg| seg == "tests") {
             return LineCategory::Test;
         }
     }
-    if review::glob_match("**/*.md", norm) {
+    if base.ends_with("_test.rs")
+        || base.ends_with("_tests.rs")
+        || base.ends_with(".test.ts")
+        || base.ends_with(".test.tsx")
+        || base.ends_with(".spec.ts")
+        || (base.starts_with("test_") && base.ends_with(".py"))
+    {
+        return LineCategory::Test;
+    }
+    if base.ends_with(".md") {
         return LineCategory::Docs;
     }
     LineCategory::Code
@@ -989,12 +1028,196 @@ fn filter_git_attr_excluded(
     }
 }
 
-/// Stream-count lines of candidate blobs via a single `git cat-file --batch` invocation.
-/// Skips blobs containing NUL in the first 8KB (same binary heuristic as git).
-fn count_blobs_lines(repo: &Path, entries: &[(String, String)]) -> Res<TotalLineCounts> {
+const BLOB_CACHE_HEADER: &str = "# v1";
+const CHAIN_CACHE_VERSION: u64 = 1;
+
+/// Persistent content-addressed git blob line-count cache (`<state>/line-blob-cache.tsv`).
+/// Maps blob OID -> `Some(line_count)` for text blobs or `None` for binary blobs (NUL in first 8KB).
+/// Because git blob OIDs are content-addressed hashes, entries never expire and require no hard cap.
+#[derive(Debug, Default)]
+struct BlobLineCache {
+    counts: HashMap<String, Option<u64>>,
+    dirty: bool,
+    hits: usize,
+    misses: usize,
+}
+
+impl BlobLineCache {
+    fn path(state: &Path) -> PathBuf {
+        state.join("line-blob-cache.tsv")
+    }
+
+    fn load(state: &Path) -> Self {
+        let p = Self::path(state);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            return Self::default();
+        };
+        let mut lines = raw.lines();
+        if lines.next().map(str::trim) != Some(BLOB_CACHE_HEADER) {
+            return Self::default();
+        }
+        let mut counts = HashMap::new();
+        for line in lines {
+            let Some((oid, val)) = line.split_once(' ') else {
+                continue;
+            };
+            if oid.is_empty() {
+                continue;
+            }
+            if val == "-" {
+                counts.insert(oid.to_string(), None);
+            } else if let Ok(n) = val.parse::<u64>() {
+                counts.insert(oid.to_string(), Some(n));
+            }
+        }
+        Self {
+            counts,
+            dirty: false,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn save(&mut self, state: &Path) {
+        if !self.dirty {
+            return;
+        }
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(self.counts.len() * 48 + 8);
+        out.push_str(BLOB_CACHE_HEADER);
+        out.push('\n');
+        for (oid, val) in &self.counts {
+            match val {
+                Some(n) => {
+                    let _ = writeln!(out, "{oid} {n}");
+                }
+                None => {
+                    let _ = writeln!(out, "{oid} -");
+                }
+            }
+        }
+        let _ = atomic_write(Self::path(state), out);
+        self.dirty = false;
+    }
+}
+
+fn file_has_non_comment_lines(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    raw.lines().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#')
+    })
+}
+
+fn config_mentions_attributesfile(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    raw.to_ascii_lowercase().contains("attributesfile")
+}
+
+/// Pure-Rust check for whether `git check-attr` could possibly mark any file excluded.
+/// Avoids spawning `git check-attr --stdin -z` and piping thousands of paths on repos without
+/// `.gitattributes` or global attributes configuration.
+fn repo_may_have_gitattributes(repo: &Path, ls_tree_raw: &[u8]) -> bool {
+    if repo.join(".gitattributes").is_file() {
+        return true;
+    }
+    for rec in ls_tree_raw.split(|&b| b == 0) {
+        if let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') {
+            let p = &rec[tab_pos + 1..];
+            if p == b".gitattributes" || p.ends_with(b"/.gitattributes") {
+                return true;
+            }
+        }
+    }
+    let Some((_git_dir, common_dir)) = resolve_git_dirs(repo) else {
+        return true;
+    };
+    if file_has_non_comment_lines(&common_dir.join("info/attributes")) {
+        return true;
+    }
+    if config_mentions_attributesfile(&common_dir.join("config")) {
+        return true;
+    }
+    let no_system = std::env::var("GIT_CONFIG_NOSYSTEM")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !no_system {
+        let sys_cfg = std::env::var_os("GIT_CONFIG_SYSTEM")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/gitconfig"));
+        if config_mentions_attributesfile(&sys_cfg) {
+            return true;
+        }
+    }
+    if let Some(global_cfg) = std::env::var_os("GIT_CONFIG_GLOBAL").filter(|s| !s.is_empty()) {
+        if config_mentions_attributesfile(&PathBuf::from(global_cfg)) {
+            return true;
+        }
+    } else {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+            let xdg_dir = PathBuf::from(xdg).join("git");
+            if file_has_non_comment_lines(&xdg_dir.join("attributes"))
+                || config_mentions_attributesfile(&xdg_dir.join("config"))
+            {
+                return true;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            let home_dir = PathBuf::from(home);
+            if file_has_non_comment_lines(&home_dir.join(".config/git/attributes"))
+                || config_mentions_attributesfile(&home_dir.join(".gitconfig"))
+                || config_mentions_attributesfile(&home_dir.join(".config/git/config"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Stream-count lines of candidate blobs using `blob_cache` first, invoking `git cat-file --batch`
+/// only for unique uncached blob OIDs. Skips blobs containing NUL in the first 8KB.
+fn count_blobs_lines_with_cache(
+    repo: &Path,
+    entries: &[(String, String)],
+    blob_cache: &mut BlobLineCache,
+) -> Res<TotalLineCounts> {
     if entries.is_empty() {
         return Ok(TotalLineCounts::default());
     }
+    let mut totals = TotalLineCounts::default();
+    let mut missing_oids: Vec<String> = Vec::new();
+    let mut missing_seen: HashSet<&str> = HashSet::new();
+    let mut pending_entries: Vec<(&str, &str)> = Vec::new();
+
+    for (oid, path) in entries {
+        if let Some(&cached) = blob_cache.counts.get(oid) {
+            blob_cache.hits += 1;
+            if let Some(file_lines) = cached {
+                match classify_path(path) {
+                    LineCategory::Code => totals.code = totals.code.saturating_add(file_lines),
+                    LineCategory::Test => totals.test = totals.test.saturating_add(file_lines),
+                    LineCategory::Docs => totals.docs = totals.docs.saturating_add(file_lines),
+                }
+            }
+        } else {
+            blob_cache.misses += 1;
+            if missing_seen.insert(oid.as_str()) {
+                missing_oids.push(oid.clone());
+            }
+            pending_entries.push((oid.as_str(), path.as_str()));
+        }
+    }
+
+    if missing_oids.is_empty() {
+        return Ok(totals);
+    }
+
     let mut child = git_command()
         .arg("-C")
         .arg(repo)
@@ -1009,9 +1232,9 @@ fn count_blobs_lines(repo: &Path, entries: &[(String, String)]) -> Res<TotalLine
         .stdin
         .take()
         .ok_or_else(|| "git cat-file stdin 不可用".to_string())?;
-    let oids: Vec<String> = entries.iter().map(|(oid, _)| oid.clone()).collect();
+    let oids_for_writer = missing_oids.clone();
     let writer = std::thread::spawn(move || {
-        for oid in &oids {
+        for oid in &oids_for_writer {
             if stdin.write_all(oid.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
                 break;
             }
@@ -1026,9 +1249,8 @@ fn count_blobs_lines(repo: &Path, entries: &[(String, String)]) -> Res<TotalLine
     let mut reader = BufReader::with_capacity(64 * 1024, stdout);
     let mut hdr = String::new();
     let mut buf = [0u8; 65536];
-    let mut totals = TotalLineCounts::default();
 
-    for (_oid, path) in entries {
+    for oid in &missing_oids {
         hdr.clear();
         let n = reader
             .read_line(&mut hdr)
@@ -1077,15 +1299,13 @@ fn count_blobs_lines(repo: &Path, entries: &[(String, String)]) -> Res<TotalLine
         let mut lf = [0u8; 1];
         let _ = reader.read_exact(&mut lf);
 
-        if is_binary {
-            continue;
-        }
-        let file_lines = newlines + u64::from(seen > 0 && last_byte != b'\n');
-        match classify_path(path) {
-            LineCategory::Code => totals.code = totals.code.saturating_add(file_lines),
-            LineCategory::Test => totals.test = totals.test.saturating_add(file_lines),
-            LineCategory::Docs => totals.docs = totals.docs.saturating_add(file_lines),
-        }
+        let val = if is_binary {
+            None
+        } else {
+            Some(newlines + u64::from(seen > 0 && last_byte != b'\n'))
+        };
+        blob_cache.counts.insert(oid.clone(), val);
+        blob_cache.dirty = true;
     }
 
     let mut stderr_bytes = Vec::new();
@@ -1104,6 +1324,16 @@ fn count_blobs_lines(repo: &Path, entries: &[(String, String)]) -> Res<TotalLine
             stderr
         });
     }
+
+    for (oid, path) in pending_entries {
+        if let Some(&Some(file_lines)) = blob_cache.counts.get(oid) {
+            match classify_path(path) {
+                LineCategory::Code => totals.code = totals.code.saturating_add(file_lines),
+                LineCategory::Test => totals.test = totals.test.saturating_add(file_lines),
+                LineCategory::Docs => totals.docs = totals.docs.saturating_add(file_lines),
+            }
+        }
+    }
     Ok(totals)
 }
 
@@ -1113,6 +1343,7 @@ fn compute_repo_total_lines(
     repo: &Path,
     head_sha: &str,
     exclude_rules: &[String],
+    blob_cache: &mut BlobLineCache,
 ) -> Res<TotalLineCounts> {
     let out = git_command()
         .arg("-C")
@@ -1129,8 +1360,12 @@ fn compute_repo_total_lines(
         });
     }
     let candidates = parse_ls_tree_z(&out.stdout, exclude_rules);
-    let filtered = filter_git_attr_excluded(repo, candidates)?;
-    count_blobs_lines(repo, &filtered)
+    let filtered = if repo_may_have_gitattributes(repo, &out.stdout) {
+        filter_git_attr_excluded(repo, candidates)?
+    } else {
+        candidates
+    };
+    count_blobs_lines_with_cache(repo, &filtered, blob_cache)
 }
 
 fn cache_path(state: &Path) -> PathBuf {
@@ -1169,6 +1404,210 @@ fn save_cache(state: &Path, cache: &HashMap<String, RepoCacheEntry>) {
     let _ = write_json(cache_path(state), &doc);
 }
 
+fn stat_sig(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(m) => format!("{}.{}:{}", m.mtime(), m.mtime_nsec(), m.len()),
+        Err(_) => "-".to_string(),
+    }
+}
+
+fn dir_sig(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(m) => format!("{}.{}", m.mtime(), m.mtime_nsec()),
+        Err(_) => "-".to_string(),
+    }
+}
+
+fn chain_cache_path(state: &Path) -> PathBuf {
+    state.join("line-chain-cache.json")
+}
+
+#[derive(Debug, Clone)]
+struct CachedRunMeta {
+    sig: String,
+    dir_name: String,
+    run: String,
+    parent: String,
+    scout_run: String,
+    scout_tokens: TokenCounts,
+    disk_tokens: TokenCounts,
+    has_summary: bool,
+}
+
+impl CachedRunMeta {
+    fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        if !self.sig.is_empty() {
+            obj.insert("sig".into(), json!(self.sig));
+        }
+        if !self.dir_name.is_empty() && self.dir_name != self.run {
+            obj.insert("dirName".into(), json!(self.dir_name));
+        }
+        obj.insert("run".into(), json!(self.run));
+        if !self.parent.is_empty() {
+            obj.insert("parent".into(), json!(self.parent));
+        }
+        if !self.scout_run.is_empty() {
+            obj.insert("scoutRun".into(), json!(self.scout_run));
+        }
+        if !self.scout_tokens.is_zero() {
+            obj.insert(
+                "scoutTokens".into(),
+                json!([
+                    self.scout_tokens.input,
+                    self.scout_tokens.output,
+                    self.scout_tokens.cache_read
+                ]),
+            );
+        }
+        if !self.disk_tokens.is_zero() {
+            obj.insert(
+                "diskTokens".into(),
+                json!([
+                    self.disk_tokens.input,
+                    self.disk_tokens.output,
+                    self.disk_tokens.cache_read
+                ]),
+            );
+        }
+        if self.has_summary {
+            obj.insert("hasSummary".into(), json!(true));
+        }
+        Value::Object(obj)
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        let run = v.get("run")?.as_str()?.to_string();
+        let dir_name = v
+            .get("dirName")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| run.clone());
+        let tok_arr = |k: &str| -> TokenCounts {
+            v.get(k)
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 3)
+                .map(|a| TokenCounts {
+                    input: a[0].as_i64().unwrap_or(0),
+                    output: a[1].as_i64().unwrap_or(0),
+                    cache_read: a[2].as_i64().unwrap_or(0),
+                })
+                .unwrap_or_default()
+        };
+        Some(Self {
+            sig: s(v, "sig").to_string(),
+            dir_name,
+            run,
+            parent: s(v, "parent").to_string(),
+            scout_run: s(v, "scoutRun").to_string(),
+            scout_tokens: tok_arr("scoutTokens"),
+            disk_tokens: tok_arr("diskTokens"),
+            has_summary: b(v, "hasSummary"),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedHistoryRow {
+    run: String,
+    parent: String,
+    scout_run: String,
+    tokens: TokenCounts,
+}
+
+impl CachedHistoryRow {
+    fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("run".into(), json!(self.run));
+        if !self.parent.is_empty() {
+            obj.insert("parent".into(), json!(self.parent));
+        }
+        if !self.scout_run.is_empty() {
+            obj.insert("scoutRun".into(), json!(self.scout_run));
+        }
+        if !self.tokens.is_zero() {
+            obj.insert(
+                "tokens".into(),
+                json!([self.tokens.input, self.tokens.output, self.tokens.cache_read]),
+            );
+        }
+        Value::Object(obj)
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        let run = v.get("run")?.as_str()?.to_string();
+        let tokens = v
+            .get("tokens")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 3)
+            .map(|a| TokenCounts {
+                input: a[0].as_i64().unwrap_or(0),
+                output: a[1].as_i64().unwrap_or(0),
+                cache_read: a[2].as_i64().unwrap_or(0),
+            })
+            .unwrap_or_default();
+        Some(Self {
+            run,
+            parent: s(v, "parent").to_string(),
+            scout_run: s(v, "scoutRun").to_string(),
+            tokens,
+        })
+    }
+}
+
+fn inspect_run_record(rec_dir: &Path, dir_name: String, sig: String) -> Option<CachedRunMeta> {
+    let meta = json(rec_dir.join("meta.json"));
+    if !meta.is_object() {
+        return None;
+    }
+    let run_id = {
+        let r = s(&meta, "run");
+        if !r.is_empty() {
+            r.to_string()
+        } else {
+            dir_name.clone()
+        }
+    };
+    let parent = s(&meta, "parent").to_string();
+    let sum_path = rec_dir.join("summary.json");
+    let has_summary = sum_path.is_file();
+    let sum = if has_summary {
+        json(&sum_path)
+    } else {
+        Value::Null
+    };
+    let scout_run = {
+        let v = s(&sum, "scoutRun");
+        if !v.is_empty() {
+            v.to_string()
+        } else {
+            s(&meta, "scoutRun").to_string()
+        }
+    };
+    let scout_tokens = if sum["scoutTokens"].is_object() {
+        TokenCounts::from_json(&sum["scoutTokens"])
+    } else if meta["scout"]["tokens"].is_object() {
+        TokenCounts::from_json(&meta["scout"]["tokens"])
+    } else {
+        TokenCounts::default()
+    };
+    let disk_tokens = if has_summary {
+        usage::extract_run_dir_total_tokens(rec_dir)
+    } else {
+        TokenCounts::default()
+    };
+    Some(CachedRunMeta {
+        sig,
+        dir_name,
+        run: run_id,
+        parent,
+        scout_run,
+        scout_tokens,
+        disk_tokens,
+        has_summary,
+    })
+}
+
 struct ChainIndex {
     parent_of: HashMap<String, String>,
     children_of: HashMap<String, Vec<String>>,
@@ -1177,9 +1616,272 @@ struct ChainIndex {
 }
 
 impl ChainIndex {
-    /// Build parent/child & scoutRun links across active run directories, `<cache>/archive/*/record/meta.json`,
-    /// and `<state>/history/*/history.jsonl`, plus fallback token totals from `history.jsonl`.
-    fn load(state: &Path, runs_dirs: &[PathBuf]) -> Self {
+    /// Load parent/child & scoutRun links and run token totals using an mtime-validated incremental
+    /// cache (`<state>/line-chain-cache.json`) so unchanged archives, history logs, finished runs,
+    /// and the usage ledger are not re-read on every `delegate lines` call.
+    fn load_with_tokens_cached(
+        state: &Path,
+        runs_dirs: &[PathBuf],
+    ) -> (Self, HashMap<String, TokenCounts>) {
+        let cp = chain_cache_path(state);
+        let raw_cache = if cp.is_file() { json(&cp) } else { Value::Null };
+        let valid = raw_cache.get("version").and_then(Value::as_u64) == Some(CHAIN_CACHE_VERSION);
+
+        let mut archive_dir_sig = if valid {
+            s(&raw_cache, "archiveDirSig").to_string()
+        } else {
+            String::new()
+        };
+        let mut archive_entries: HashMap<String, CachedRunMeta> = HashMap::new();
+        if valid {
+            if let Some(m) = raw_cache.get("archiveEntries").and_then(Value::as_object) {
+                for (k, v) in m {
+                    if let Some(item) = CachedRunMeta::from_json(v) {
+                        archive_entries.insert(k.clone(), item);
+                    }
+                }
+            }
+        }
+        let mut run_entries: HashMap<String, CachedRunMeta> = HashMap::new();
+        if valid {
+            if let Some(m) = raw_cache.get("runEntries").and_then(Value::as_object) {
+                for (k, v) in m {
+                    if let Some(item) = CachedRunMeta::from_json(v) {
+                        run_entries.insert(k.clone(), item);
+                    }
+                }
+            }
+        }
+        let mut history_files: HashMap<String, (String, Vec<CachedHistoryRow>)> = HashMap::new();
+        if valid {
+            if let Some(m) = raw_cache.get("historyFiles").and_then(Value::as_object) {
+                for (k, v) in m {
+                    let sig = s(v, "sig").to_string();
+                    let rows = v
+                        .get("rows")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(CachedHistoryRow::from_json)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    history_files.insert(k.clone(), (sig, rows));
+                }
+            }
+        }
+        let mut ledger_sig = if valid {
+            s(&raw_cache, "ledgerSig").to_string()
+        } else {
+            String::new()
+        };
+        let mut ledger_tokens: HashMap<String, TokenCounts> = HashMap::new();
+        let mut ledger_runs: HashSet<String> = HashSet::new();
+        if valid {
+            if let Some(m) = raw_cache.get("ledgerTokens").and_then(Value::as_object) {
+                for (k, v) in m {
+                    if let Some(a) = v.as_array().filter(|a| a.len() == 3) {
+                        ledger_tokens.insert(
+                            k.clone(),
+                            TokenCounts {
+                                input: a[0].as_i64().unwrap_or(0),
+                                output: a[1].as_i64().unwrap_or(0),
+                                cache_read: a[2].as_i64().unwrap_or(0),
+                            },
+                        );
+                    }
+                }
+            }
+            if let Some(arr) = raw_cache.get("ledgerRuns").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(r) = v.as_str() {
+                        ledger_runs.insert(r.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut dirty = !valid;
+
+        // 1. Refresh usage ledger only when `agy-usage.jsonl` mtime/size changed.
+        let cur_ledger_sig = stat_sig(&state.join("agy-usage.jsonl"));
+        if ledger_sig != cur_ledger_sig {
+            let (toks, runs) = usage::ledger_tokens_by_run();
+            ledger_tokens = toks;
+            ledger_runs = runs;
+            ledger_sig = cur_ledger_sig;
+            dirty = true;
+        }
+
+        // 2. Refresh unarchived run dirs across discovered repos (stat-validated per run dir).
+        let mut active_run_keys: Vec<String> = Vec::new();
+        let mut seen_run_keys: HashSet<String> = HashSet::new();
+        for rdir in runs_dirs {
+            let Ok(rd) = fs::read_dir(rdir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let run = ent.path();
+                let meta_sig = stat_sig(&run.join("meta.json"));
+                if meta_sig == "-" {
+                    continue;
+                }
+                let key = run.to_string_lossy().into_owned();
+                if !seen_run_keys.insert(key.clone()) {
+                    continue;
+                }
+                let sum_sig = stat_sig(&run.join("summary.json"));
+                let sig = format!("{meta_sig}|{sum_sig}");
+                let hit = run_entries
+                    .get(&key)
+                    .is_some_and(|cached| cached.sig == sig);
+                if !hit {
+                    let dir_name = run
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    if let Some(item) = inspect_run_record(&run, dir_name, sig) {
+                        run_entries.insert(key.clone(), item);
+                        dirty = true;
+                    }
+                }
+                active_run_keys.push(key);
+            }
+        }
+        let prev_run_len = run_entries.len();
+        run_entries.retain(|k, _| seen_run_keys.contains(k));
+        if run_entries.len() != prev_run_len {
+            dirty = true;
+        }
+
+        // 3. Refresh `<cache>/archive` incrementally only when archive dir mtime changes.
+        let arch_root = cache_dir().join("archive");
+        let cur_arch_sig = dir_sig(&arch_root);
+        if archive_dir_sig != cur_arch_sig {
+            let mut present_arch: HashSet<String> = HashSet::new();
+            if let Ok(rd) = fs::read_dir(&arch_root) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let dir_name = p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    present_arch.insert(dir_name.clone());
+                    let rec = p.join("record");
+                    let meta_sig = stat_sig(&rec.join("meta.json"));
+                    if meta_sig == "-" {
+                        continue;
+                    }
+                    let sum_sig = stat_sig(&rec.join("summary.json"));
+                    let sig = format!("{meta_sig}|{sum_sig}");
+                    let hit = archive_entries
+                        .get(&dir_name)
+                        .is_some_and(|cached| cached.sig == sig);
+                    if !hit {
+                        if let Some(item) = inspect_run_record(&rec, dir_name.clone(), sig) {
+                            archive_entries.insert(dir_name, item);
+                        }
+                    }
+                }
+            }
+            archive_entries.retain(|k, _| present_arch.contains(k));
+            archive_dir_sig = cur_arch_sig;
+            dirty = true;
+        }
+
+        // 4. Refresh `<state>/history/*/history.jsonl` only when each file's mtime/size changes.
+        let hist_root = state.join("history");
+        let mut present_hist: HashSet<String> = HashSet::new();
+        if let Ok(rd) = fs::read_dir(&hist_root) {
+            for ent in rd.flatten() {
+                let hp = ent.path().join("history.jsonl");
+                let sig = stat_sig(&hp);
+                if sig == "-" {
+                    continue;
+                }
+                let key = hp.to_string_lossy().into_owned();
+                present_hist.insert(key.clone());
+                let hit = history_files.get(&key).is_some_and(|(s0, _)| s0 == &sig);
+                if !hit {
+                    let mut rows = Vec::new();
+                    for line in read(&hp).lines() {
+                        let Ok(v) = serde_json::from_str::<Value>(line) else {
+                            continue;
+                        };
+                        let run_id = s(&v, "run").to_string();
+                        if run_id.is_empty() {
+                            continue;
+                        }
+                        let parent = s(&v, "parent").to_string();
+                        let scout_run = s(&v, "scoutRun").to_string();
+                        let tok_v = if v["tokensDelta"].is_object() {
+                            &v["tokensDelta"]
+                        } else {
+                            &v["tokens"]
+                        };
+                        let tokens = TokenCounts::from_json(tok_v);
+                        rows.push(CachedHistoryRow {
+                            run: run_id,
+                            parent,
+                            scout_run,
+                            tokens,
+                        });
+                    }
+                    history_files.insert(key, (sig, rows));
+                    dirty = true;
+                }
+            }
+        }
+        let prev_hist_len = history_files.len();
+        history_files.retain(|k, _| present_hist.contains(k));
+        if history_files.len() != prev_hist_len {
+            dirty = true;
+        }
+
+        if dirty {
+            let mut arch_obj = Map::new();
+            for (k, v) in &archive_entries {
+                arch_obj.insert(k.clone(), v.to_json());
+            }
+            let mut run_obj = Map::new();
+            for (k, v) in &run_entries {
+                run_obj.insert(k.clone(), v.to_json());
+            }
+            let mut hist_obj = Map::new();
+            for (k, (sig, rows)) in &history_files {
+                hist_obj.insert(
+                    k.clone(),
+                    json!({
+                        "sig": sig,
+                        "rows": rows.iter().map(CachedHistoryRow::to_json).collect::<Vec<_>>(),
+                    }),
+                );
+            }
+            let mut led_obj = Map::new();
+            for (k, t) in &ledger_tokens {
+                led_obj.insert(k.clone(), json!([t.input, t.output, t.cache_read]));
+            }
+            let mut led_runs: Vec<&String> = ledger_runs.iter().collect();
+            led_runs.sort();
+            let doc = json!({
+                "version": CHAIN_CACHE_VERSION,
+                "archiveDirSig": archive_dir_sig,
+                "archiveEntries": Value::Object(arch_obj),
+                "runEntries": Value::Object(run_obj),
+                "historyFiles": Value::Object(hist_obj),
+                "ledgerSig": ledger_sig,
+                "ledgerTokens": Value::Object(led_obj),
+                "ledgerRuns": led_runs,
+            });
+            let _ = write_json(&cp, &doc);
+        }
+
+        // Build final ChainIndex and unified tokens_by_run.
         let mut parent_of: HashMap<String, String> = HashMap::new();
         let mut children_of: HashMap<String, Vec<String>> = HashMap::new();
         let mut scout_of: HashMap<String, Vec<String>> = HashMap::new();
@@ -1197,7 +1899,6 @@ impl ChainIndex {
                 }
             }
         };
-
         let mut link_scout = |run_id: &str, scout_id: &str| {
             if run_id.is_empty() || scout_id.is_empty() || run_id == scout_id {
                 return;
@@ -1208,141 +1909,73 @@ impl ChainIndex {
             }
         };
 
-        // 1. Active run directories across discovered repos
-        for rdir in runs_dirs {
-            for run in crate::runs::all_runs_in(rdir) {
-                let meta = json(run.join("meta.json"));
-                if !meta.is_object() {
-                    continue;
-                }
-                let run_id = {
-                    let r = s(&meta, "run");
-                    if !r.is_empty() {
-                        r.to_string()
-                    } else {
-                        run.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    }
-                };
-                let parent = s(&meta, "parent").to_string();
-                let sum = json(run.join("summary.json"));
-                let scout = {
-                    let v = s(&sum, "scoutRun");
-                    if !v.is_empty() {
-                        v.to_string()
-                    } else {
-                        s(&meta, "scoutRun").to_string()
-                    }
-                };
-                let scout_tok = if sum["scoutTokens"].is_object() {
-                    Some(TokenCounts::from_json(&sum["scoutTokens"]))
-                } else if meta["scout"]["tokens"].is_object() {
-                    Some(TokenCounts::from_json(&meta["scout"]["tokens"]))
-                } else {
-                    None
-                };
-                link_scout(&run_id, &scout);
-                if let Some(tok) = scout_tok.filter(|t| !t.is_zero()) {
-                    if !scout.is_empty() {
-                        history_tokens.entry(scout).or_insert(tok);
-                    }
-                }
-                link(run_id, parent);
+        let mut tokens_by_run = ledger_tokens;
+        let mut seen_disk_runs = ledger_runs;
+
+        for key in &active_run_keys {
+            let Some(item) = run_entries.get(key) else {
+                continue;
+            };
+            link_scout(&item.run, &item.scout_run);
+            if !item.scout_tokens.is_zero() && !item.scout_run.is_empty() {
+                history_tokens
+                    .entry(item.scout_run.clone())
+                    .or_insert(item.scout_tokens);
+            }
+            link(item.run.clone(), item.parent.clone());
+            if item.has_summary
+                && seen_disk_runs.insert(item.dir_name.clone())
+                && !item.disk_tokens.is_zero()
+            {
+                tokens_by_run
+                    .entry(item.run.clone())
+                    .or_default()
+                    .add(item.disk_tokens);
             }
         }
 
-        // 2. Archived run records (`<cache>/archive/*/record/meta.json`)
-        let arch_root = cache_dir().join("archive");
-        if let Ok(rd) = fs::read_dir(&arch_root) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                let rec = p.join("record");
-                let meta = json(rec.join("meta.json"));
-                if !meta.is_object() {
-                    continue;
-                }
-                let run_id = {
-                    let r = s(&meta, "run");
-                    if !r.is_empty() {
-                        r.to_string()
-                    } else {
-                        p.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    }
-                };
-                let parent = s(&meta, "parent").to_string();
-                let sum = json(rec.join("summary.json"));
-                let scout = {
-                    let v = s(&sum, "scoutRun");
-                    if !v.is_empty() {
-                        v.to_string()
-                    } else {
-                        s(&meta, "scoutRun").to_string()
-                    }
-                };
-                let scout_tok = if sum["scoutTokens"].is_object() {
-                    Some(TokenCounts::from_json(&sum["scoutTokens"]))
-                } else if meta["scout"]["tokens"].is_object() {
-                    Some(TokenCounts::from_json(&meta["scout"]["tokens"]))
-                } else {
-                    None
-                };
-                link_scout(&run_id, &scout);
-                if let Some(tok) = scout_tok.filter(|t| !t.is_zero()) {
-                    if !scout.is_empty() {
-                        history_tokens.entry(scout).or_insert(tok);
-                    }
-                }
-                link(run_id, parent);
+        for item in archive_entries.values() {
+            link_scout(&item.run, &item.scout_run);
+            if !item.scout_tokens.is_zero() && !item.scout_run.is_empty() {
+                history_tokens
+                    .entry(item.scout_run.clone())
+                    .or_insert(item.scout_tokens);
+            }
+            link(item.run.clone(), item.parent.clone());
+            if item.has_summary
+                && seen_disk_runs.insert(item.dir_name.clone())
+                && !item.disk_tokens.is_zero()
+            {
+                tokens_by_run
+                    .entry(item.run.clone())
+                    .or_default()
+                    .add(item.disk_tokens);
             }
         }
 
-        // 3. Persistent history logs (`<state>/history/*/history.jsonl`)
-        let hist_root = state.join("history");
-        if let Ok(rd) = fs::read_dir(&hist_root) {
-            for ent in rd.flatten() {
-                let hp = ent.path().join("history.jsonl");
-                if !hp.is_file() {
-                    continue;
-                }
-                for line in read(&hp).lines() {
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
-                        continue;
-                    };
-                    let run_id = s(&v, "run").to_string();
-                    if run_id.is_empty() {
-                        continue;
-                    }
-                    let parent = s(&v, "parent").to_string();
-                    let scout = s(&v, "scoutRun").to_string();
-                    link_scout(&run_id, &scout);
-                    link(run_id.clone(), parent);
-                    let tok_v = if v["tokensDelta"].is_object() {
-                        &v["tokensDelta"]
-                    } else {
-                        &v["tokens"]
-                    };
-                    let tok = TokenCounts::from_json(tok_v);
-                    if !tok.is_zero() {
-                        history_tokens.insert(run_id, tok);
-                    }
+        for (_, rows) in history_files.values() {
+            for row in rows {
+                link_scout(&row.run, &row.scout_run);
+                link(row.run.clone(), row.parent.clone());
+                if !row.tokens.is_zero() {
+                    history_tokens.insert(row.run.clone(), row.tokens);
                 }
             }
         }
 
-        Self {
-            parent_of,
-            children_of,
-            scout_of,
-            history_tokens,
+        for (rid, tok) in usage::live_running_tokens_by_run(state, runs_dirs) {
+            tokens_by_run.entry(rid).or_default().add(tok);
         }
+
+        (
+            Self {
+                parent_of,
+                children_of,
+                scout_of,
+                history_tokens,
+            },
+            tokens_by_run,
+        )
     }
 
     /// Expand a set of run IDs to include every round in their reply chains (both ancestors and descendants)
@@ -2054,9 +2687,12 @@ fn command_baseline(args: &[String]) -> Res<i32> {
 
     let exclude_rules = load_repo_exclude_rules(&repo_root)?;
     let head_opt = resolve_default_branch_head(&repo_root)?;
+    let state = state_dir();
     let (head_sha, counts) = match head_opt {
         Some(sha) => {
-            let c = compute_repo_total_lines(&repo_root, &sha, &exclude_rules)?;
+            let mut blob_cache = BlobLineCache::load(&state);
+            let c = compute_repo_total_lines(&repo_root, &sha, &exclude_rules, &mut blob_cache)?;
+            blob_cache.save(&state);
             (sha, c)
         }
         None => (String::new(), TotalLineCounts::default()),
@@ -2184,6 +2820,7 @@ pub fn command(args: &[String]) -> Res<i32> {
 
     let today_ymd = format_epoch(now_ep, true, "%Y-%m-%d");
     let mut cache = load_cache(&state);
+    let mut blob_cache: Option<BlobLineCache> = None;
     let mut cache_dirty = false;
     let mut repos_data: Vec<RepoData> = Vec::new();
     let mut errors: Vec<RepoError> = Vec::new();
@@ -2251,7 +2888,8 @@ pub fn command(args: &[String]) -> Res<i32> {
                 let ent = existing_entry.as_ref().unwrap();
                 (ent.total_lines, ent.daily_totals.clone())
             } else {
-                let total_lines = match compute_repo_total_lines(&repo, &head_sha, &exclude_rules) {
+                let bc = blob_cache.get_or_insert_with(|| BlobLineCache::load(&state));
+                let total_lines = match compute_repo_total_lines(&repo, &head_sha, &exclude_rules, bc) {
                     Ok(t) => t,
                     Err(err) => {
                         errors.push(RepoError {
@@ -2305,6 +2943,9 @@ pub fn command(args: &[String]) -> Res<i32> {
     if cache_dirty {
         save_cache(&state, &cache);
     }
+    if let Some(ref mut bc) = blob_cache {
+        bc.save(&state);
+    }
 
     // Collect daily 7d totals across all successfully read repos.
     let mut daily_counts = vec![LineCounts::default(); daily_days.len()];
@@ -2329,10 +2970,8 @@ pub fn command(args: &[String]) -> Res<i32> {
             .any(|c| c.ct >= earliest_needed && c.is_delegated())
     });
     let (chain_index, tokens_by_run) = if any_delegated {
-        (
-            Some(ChainIndex::load(&state, &runs_dirs)),
-            Some(usage::all_run_tokens_map()),
-        )
+        let (ci, tmap) = ChainIndex::load_with_tokens_cached(&state, &runs_dirs);
+        (Some(ci), Some(tmap))
     } else {
         (None, None)
     };
@@ -2824,5 +3463,129 @@ mod tests {
         assert_eq!(updated["size"]["prodAllowance"], 5_000);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blob_line_cache_hits_on_unchanged_oids_when_head_changes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "delegate-lines-blob-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let state = tmp.join("state");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = git_command()
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("src/a.rs"), "a1\na2\na3\n").unwrap();
+        fs::write(repo.join("src/b.rs"), "b1\nb2\n").unwrap();
+        fs::write(repo.join("tests/t.rs"), "t1\nt2\nt3\nt4\n").unwrap();
+        fs::write(repo.join("README.md"), "# hi\n").unwrap();
+        fs::write(repo.join("raw.bin"), b"bin\x00data\nline2\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-qm", "init"]);
+        let h1 = run_git(&["rev-parse", "HEAD"]);
+
+        let mut bc1 = BlobLineCache::load(&state);
+        let c1 = compute_repo_total_lines(&repo, &h1, &[], &mut bc1).unwrap();
+        assert_eq!(c1, TotalLineCounts { code: 5, test: 4, docs: 1 });
+        assert_eq!(bc1.hits, 0);
+        assert_eq!(bc1.misses, 5);
+        bc1.save(&state);
+        assert!(BlobLineCache::path(&state).is_file());
+
+        // Commit a 1-file change: 4 unchanged blobs (including binary!) must hit cache, only 1 miss.
+        fs::write(repo.join("src/a.rs"), "a1\na2\na3\na4\na5\n").unwrap();
+        run_git(&["add", "src/a.rs"]);
+        run_git(&["commit", "-qm", "edit a"]);
+        let h2 = run_git(&["rev-parse", "HEAD"]);
+
+        let mut bc2 = BlobLineCache::load(&state);
+        let c2 = compute_repo_total_lines(&repo, &h2, &[], &mut bc2).unwrap();
+        assert_eq!(c2, TotalLineCounts { code: 7, test: 4, docs: 1 });
+        assert_eq!(bc2.hits, 4, "unchanged blobs including binary must hit cache");
+        assert_eq!(bc2.misses, 1, "only the 1 modified blob should miss cache");
+
+        // When all OIDs are cached, count_blobs_lines_with_cache must not invoke git at all.
+        let cached_entries: Vec<(String, String)> = bc2
+            .counts
+            .keys()
+            .take(1)
+            .map(|oid| (oid.clone(), "src/a.rs".to_string()))
+            .collect();
+        let nonexistent = tmp.join("does-not-exist-repo");
+        let _ = count_blobs_lines_with_cache(&nonexistent, &cached_entries, &mut bc2)
+            .expect("fully cached blobs must not invoke git cat-file");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fast_default_exclude_and_classify_match_glob_tables() {
+        let samples = [
+            "src/lib.rs",
+            "src/codegen/emit.rs",
+            "src/gen/types.rs",
+            "gen/types.rs",
+            "gen",
+            "generated/a.rs",
+            "pkg/generated/a.rs",
+            "dist/bundle.js",
+            "build/out.js",
+            "target/debug/bin",
+            "ui/__snapshots__/a.snap",
+            "foo.snap",
+            "docs/api.golden.md",
+            "web/app.min.js",
+            "Cargo.lock",
+            "sub/pnpm-lock.yaml",
+            "package-lock.json",
+            "yarn.lock",
+            "uv.lock",
+            "tests/unit.rs",
+            "tests/README.md",
+            "pkg/tests/sub/a.rs",
+            "src/tests",
+            "src/foo_test.rs",
+            "src/foo_tests.rs",
+            "web/a.test.ts",
+            "web/a.test.tsx",
+            "web/a.spec.ts",
+            "scripts/test_ok.py",
+            "scripts/my_test_ok.py",
+            "README.md",
+            "docs/guide.md",
+        ];
+        for p in samples {
+            let glob_excl = DEFAULT_EXCLUDE_GLOBS
+                .iter()
+                .any(|pat| review::glob_match(pat, p));
+            assert_eq!(is_default_excluded_fast(p), glob_excl, "exclude mismatch on {p}");
+            let glob_cat = if TEST_GLOBS.iter().any(|pat| review::glob_match(pat, p)) {
+                LineCategory::Test
+            } else if review::glob_match("**/*.md", p) {
+                LineCategory::Docs
+            } else {
+                LineCategory::Code
+            };
+            assert_eq!(classify_path(p), glob_cat, "classify mismatch on {p}");
+        }
     }
 }

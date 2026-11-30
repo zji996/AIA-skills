@@ -572,6 +572,100 @@ class DelegateLinesTests(unittest.TestCase):
         d3 = json.loads(r3.stdout)
         self.assertEqual(d3["totalLines"]["byRepo"][0]["code"], 160)
 
+    def test_head_unchanged_skips_ls_tree_and_blob_cache_reused_on_head_change(self):
+        now = int(time.time())
+        repo = _init_repo(
+            self.work / "repo-blob-guardrail",
+            now - 3600,
+            {
+                "src/keep1.rs": "a1\na2\na3\n",
+                "src/keep2.rs": "b1\nb2\n",
+                "src/edit_me.rs": "e1\ne2\n",
+                "tests/t.rs": "t1\nt2\nt3\n",
+                "README.md": "# doc\n",
+                "blob.bin": b"abc\x00def\nline2\n",
+            },
+        )
+        self._register_repos([repo])
+
+        # Cold run populates line-stats-cache.json and line-blob-cache.tsv
+        r1 = self.cli("lines", "--json", cwd=self.work)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        d1 = json.loads(r1.stdout)
+        self.assertEqual(d1["totalLines"]["code"], 7)
+        self.assertEqual(d1["totalLines"]["test"], 3)
+        self.assertEqual(d1["totalLines"]["docs"], 1)
+        blob_cache_file = self.state_dir / "line-blob-cache.tsv"
+        self.assertTrue(blob_cache_file.is_file(), "blob oid cache should be persisted")
+
+        # Install a logging git shim that records every git subcommand and cat-file stdin OIDs
+        real_git = subprocess.check_output(["which", "git"], text=True).strip()
+        log_cmds = self.work / "git-cmds.log"
+        log_cat_oids = self.work / "git-cat-oids.log"
+        shim_dir = self.work / "git-shim-bin"
+        shim_dir.mkdir(exist_ok=True)
+        shim = shim_dir / "git"
+        shim.write_text(
+            f"""#!/usr/bin/env python3
+import os, subprocess, sys
+args = sys.argv[1:]
+sub = ""
+i = 0
+while i < len(args):
+    if args[i] == "-C":
+        i += 2
+        continue
+    if args[i].startswith("-"):
+        i += 1
+        continue
+    sub = args[i]
+    break
+with open({str(log_cmds)!r}, "a", encoding="utf-8") as f:
+    f.write(sub + "\\n")
+if sub == "cat-file":
+    data = sys.stdin.buffer.read()
+    with open({str(log_cat_oids)!r}, "a", encoding="utf-8") as f:
+        f.write(data.decode("utf-8", errors="replace"))
+    p = subprocess.run([{real_git!r}] + args, input=data)
+    sys.exit(p.returncode)
+p = subprocess.run([{real_git!r}] + args)
+sys.exit(p.returncode)
+""",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+
+        old_path = self.env["PATH"]
+        try:
+            self.env["PATH"] = f"{shim_dir}:{old_path}"
+
+            # 1. Second refresh with unchanged HEAD must NOT call git ls-tree (or any git at all)
+            r2 = self.cli("lines", "--json", cwd=self.work)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            invoked_warm = log_cmds.read_text(encoding="utf-8").splitlines() if log_cmds.exists() else []
+            self.assertNotIn("ls-tree", invoked_warm, f"HEAD unchanged must skip git ls-tree: {invoked_warm}")
+            self.assertEqual(invoked_warm, [], f"HEAD unchanged must invoke zero git commands: {invoked_warm}")
+
+            # 2. Mutate 1 file & commit: blob cache must reuse all 5 unchanged blobs and cat-file only 1 OID
+            self.env["PATH"] = old_path
+            _commit_files(repo, {"src/edit_me.rs": "e1\ne2\ne3\ne4\ne5\n"}, "feat: touch 1 file", now - 60)
+            self.env["PATH"] = f"{shim_dir}:{old_path}"
+
+            r3 = self.cli("lines", "--json", cwd=self.work)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            d3 = json.loads(r3.stdout)
+            self.assertEqual(d3["totalLines"]["code"], 10)
+            self.assertEqual(d3["totalLines"]["test"], 3)
+            self.assertEqual(d3["totalLines"]["docs"], 1)
+
+            invoked_inc = log_cmds.read_text(encoding="utf-8").splitlines()
+            self.assertIn("ls-tree", invoked_inc)
+            self.assertIn("cat-file", invoked_inc)
+            cat_oids = [line.strip() for line in log_cat_oids.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(cat_oids), 1, f"expected only 1 uncached blob OID sent to cat-file, got {cat_oids}")
+        finally:
+            self.env["PATH"] = old_path
+
 
 if __name__ == "__main__":
     unittest.main()

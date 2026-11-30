@@ -1,5 +1,5 @@
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, DisableFocusChange, EnableFocusChange, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -15,7 +15,8 @@ use std::env;
 use std::ffi::CString;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -118,7 +119,7 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, Hide)?;
+        execute!(stdout, EnterAlternateScreen, Hide, EnableFocusChange)?;
         Ok(Self)
     }
 }
@@ -127,13 +128,14 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        let _ = execute!(stdout, DisableFocusChange, Show, LeaveAlternateScreen);
     }
 }
 
 enum WorkerCmd {
     Refresh {
         force: bool,
+        has_active_runs: bool,
     },
     FetchResult {
         cache_key: String,
@@ -162,6 +164,7 @@ enum WorkerEvent {
         snapshot: Box<AppSnapshot>,
         force: bool,
     },
+    SnapshotUnchanged,
     ResultLoaded {
         cache_key: String,
         run_id: String,
@@ -290,11 +293,18 @@ fn drain_inotify_hits(fd: libc::c_int, buf: &mut [u8]) -> StateWatchHit {
 fn effective_refresh_interval(
     inotify_active: bool,
     has_active_runs: bool,
+    focused: bool,
     refresh_every: Duration,
     idle_heartbeat: Duration,
 ) -> Duration {
     if inotify_active && !has_active_runs {
-        idle_heartbeat
+        if focused {
+            idle_heartbeat
+        } else {
+            idle_heartbeat.max(Duration::from_secs(300))
+        }
+    } else if !focused {
+        refresh_every.max(Duration::from_secs(15))
     } else {
         refresh_every
     }
@@ -305,11 +315,17 @@ fn compute_poll_timeout(
     elapsed_since_refresh: Duration,
     refresh_in_flight: bool,
     busy_ui: bool,
+    focused: bool,
+    has_active_runs: bool,
 ) -> Duration {
     let cap = if busy_ui {
         Duration::from_millis(40)
+    } else if !focused {
+        Duration::from_millis(2000)
+    } else if has_active_runs {
+        Duration::from_millis(250)
     } else {
-        Duration::from_millis(200)
+        Duration::from_millis(1000)
     };
     if refresh_in_flight {
         cap
@@ -320,11 +336,117 @@ fn compute_poll_timeout(
     }
 }
 
+/// Cheap stat-only signature of `<state>` files used by the worker thread to skip spawning
+/// `delegate snapshot --json` on idle heartbeats when no state files or live slots changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StateSnapshotSig {
+    events_seq_text: String,
+    files: Vec<Option<(i64, i64, u64)>>,
+    slots: Vec<(String, i64, i64, u64)>,
+    lane_dir: Option<(i64, i64)>,
+}
+
+impl StateSnapshotSig {
+    fn has_slots(&self) -> bool {
+        !self.slots.is_empty()
+    }
+}
+
+const SNAPSHOT_SIG_FILES: &[&str] = &[
+    "events.seq",
+    "index.json",
+    "work.jsonl",
+    "dag-queue.json",
+    "agy-quota.json",
+    "agy-usage.jsonl",
+    "quota-rate-shift.json",
+    "quota-rate-ack.json",
+    "disk-health.json",
+    "owner-drop-seen.json",
+    "repos.json",
+    "eta-model.json",
+];
+
+fn compute_state_snapshot_sig(dir: &Path) -> StateSnapshotSig {
+    let events_seq_text = std::fs::read_to_string(dir.join("events.seq")).unwrap_or_default();
+    let mut files = Vec::with_capacity(SNAPSHOT_SIG_FILES.len());
+    for name in SNAPSHOT_SIG_FILES {
+        let sig = std::fs::metadata(dir.join(name))
+            .ok()
+            .map(|m| (m.mtime(), m.mtime_nsec(), m.len()));
+        files.push(sig);
+    }
+    let mut slots = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.ends_with(".slot") {
+                if let Ok(m) = ent.metadata() {
+                    slots.push((name_str.to_string(), m.mtime(), m.mtime_nsec(), m.len()));
+                }
+            }
+        }
+    }
+    slots.sort();
+    let lane_dir = std::fs::metadata(dir.join("lane"))
+        .ok()
+        .map(|m| (m.mtime(), m.mtime_nsec()));
+    StateSnapshotSig {
+        events_seq_text,
+        files,
+        slots,
+        lane_dir,
+    }
+}
+
+struct WatcherStop {
+    flag: Arc<AtomicBool>,
+    event_fd: i32,
+}
+
+impl WatcherStop {
+    fn new() -> Self {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            event_fd: fd,
+        }
+    }
+
+    fn signal(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+        if self.event_fd >= 0 {
+            let val: u64 = 1;
+            unsafe {
+                let _ = libc::write(
+                    self.event_fd,
+                    (&val as *const u64).cast(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for WatcherStop {
+    fn drop(&mut self) {
+        if self.event_fd >= 0 {
+            unsafe {
+                libc::close(self.event_fd);
+            }
+            self.event_fd = -1;
+        }
+    }
+}
+
 /// Spawn a Linux `inotify` thread watching `<state>` for allowlisted state files
 /// (`events.seq`, `index.json`, `work.jsonl`, `dag-queue.json`, `agy-quota.json`, `*.slot`).
-/// Returns `(rx_notify, active)` so the UI refreshes immediately on state changes without
-/// periodically spawning subprocesses when idle.
-fn spawn_state_watcher(stop: Arc<AtomicBool>) -> (mpsc::Receiver<()>, bool) {
+/// Blocks infinitely in `poll([inotify_fd, stop_eventfd], -1)` when `eventfd` is available so
+/// idle watching causes zero periodic wakeups.
+fn spawn_state_watcher(stop: &WatcherStop) -> (mpsc::Receiver<()>, bool) {
     let (tx, rx) = mpsc::channel::<()>();
     let dir = state_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -343,17 +465,38 @@ fn spawn_state_watcher(stop: Arc<AtomicBool>) -> (mpsc::Receiver<()>, bool) {
         }
         return (rx, false);
     }
+    let stop_flag = stop.flag.clone();
+    // Duplicate stop eventfd so the watcher thread owns its fd safely until exit.
+    let stop_fd = if stop.event_fd >= 0 {
+        unsafe { libc::fcntl(stop.event_fd, libc::F_DUPFD_CLOEXEC, 0) }
+    } else {
+        -1
+    };
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut last_seq = std::fs::read_to_string(dir.join("events.seq")).unwrap_or_default();
-        while !stop.load(Ordering::Relaxed) {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 250) };
+        while !stop_flag.load(Ordering::Relaxed) {
+            let mut pfds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stop_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let (nfds, timeout_ms) = if stop_fd >= 0 { (2, -1) } else { (1, 1000) };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
             if rc <= 0 {
+                continue;
+            }
+            if stop_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+                break;
+            }
+            if (pfds[0].revents & libc::POLLIN) == 0 {
                 continue;
             }
             // Drain all buffered events and ignore non-allowlisted files (locks/caches/logs/tmp).
@@ -386,6 +529,9 @@ fn spawn_state_watcher(stop: Arc<AtomicBool>) -> (mpsc::Receiver<()>, bool) {
         }
         unsafe {
             libc::close(fd);
+            if stop_fd >= 0 {
+                libc::close(stop_fd);
+            }
         }
     });
     (rx, true)
@@ -477,16 +623,44 @@ fn spawn_worker(
     let (tx_ev, rx_ev) = mpsc::channel::<WorkerEvent>();
 
     let handle = thread::spawn(move || {
+        let sdir = state_dir();
+        let mut last_sig: Option<StateSnapshotSig> = None;
+        let mut last_full_refresh: Option<Instant> = None;
         while let Ok(cmd) = rx_cmd.recv() {
             match cmd {
-                WorkerCmd::Refresh { force } => {
-                    let snapshot = if explicit_repos.is_empty() && explicit_root.is_none() {
+                WorkerCmd::Refresh {
+                    force,
+                    has_active_runs,
+                } => {
+                    let auto_discover = explicit_repos.is_empty() && explicit_root.is_none();
+                    let cur_sig = if auto_discover {
+                        Some(compute_state_snapshot_sig(&sdir))
+                    } else {
+                        None
+                    };
+                    if !force
+                        && !has_active_runs
+                        && auto_discover
+                        && cur_sig
+                            .as_ref()
+                            .is_some_and(|cs| !cs.has_slots() && last_sig.as_ref() == Some(cs))
+                        && last_full_refresh
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(300))
+                    {
+                        if tx_ev.send(WorkerEvent::SnapshotUnchanged).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let snapshot = if auto_discover {
                         // Let `delegate snapshot --json` discover every repo registered in
                         // `state/repos.json`, live `state/*.slot`, and cwd without pruning or
                         // walking `$HOME` (which would miss repos outside `$HOME` or behind symlinks).
                         if let Some(snap) =
                             client.fetch_snapshot_fast(&[], home.as_deref(), Some(&cwd))
                         {
+                            last_sig = cur_sig;
+                            last_full_refresh = Some(Instant::now());
                             snap
                         } else {
                             let repos = resolve_repos(
@@ -698,7 +872,12 @@ fn open_in_pager(
     content: &str,
 ) -> io::Result<()> {
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), Show, LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableFocusChange,
+        Show,
+        LeaveAlternateScreen
+    );
 
     let pager = env::var("PAGER")
         .ok()
@@ -720,7 +899,12 @@ fn open_in_pager(
     }
 
     enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen, Hide)?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        Hide,
+        EnableFocusChange
+    )?;
     terminal.clear()?;
     Ok(())
 }
@@ -744,7 +928,7 @@ fn main() {
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        let _ = execute!(stdout, DisableFocusChange, Show, LeaveAlternateScreen);
         prev_hook(info);
     }));
 
@@ -772,7 +956,10 @@ fn main() {
     app.loading = true;
 
     let mut refresh_in_flight = true;
-    let _ = tx_worker.send(WorkerCmd::Refresh { force: true });
+    let _ = tx_worker.send(WorkerCmd::Refresh {
+        force: true,
+        has_active_runs: false,
+    });
 
     let _guard = match TerminalGuard::enter() {
         Ok(g) => g,
@@ -794,13 +981,16 @@ fn main() {
     let refresh_every = Duration::from_secs(cli.interval);
     let idle_heartbeat = Duration::from_secs(cli.interval.max(60));
     let default_quota_refresh_secs: u64 = 900;
-    let stop_watcher = Arc::new(AtomicBool::new(false));
-    let (rx_notify, inotify_active) = spawn_state_watcher(stop_watcher.clone());
+    let lines_overview_cooldown = Duration::from_secs(30);
+    let stop_watcher = WatcherStop::new();
+    let (rx_notify, inotify_active) = spawn_state_watcher(&stop_watcher);
     let mut last_refresh = Instant::now();
     let mut last_quota_refresh: Option<Instant> = None;
+    let mut last_lines_refresh: Option<Instant> = None;
     let mut quota_in_flight = false;
     let mut lines_in_flight = false;
     let mut was_on_overview = false;
+    let mut terminal_focused = true;
     let mut print_on_exit: Option<String> = None;
     let mut inflight_results: HashSet<String> = HashSet::new();
     let mut inflight_diffs: HashSet<String> = HashSet::new();
@@ -847,14 +1037,18 @@ fn main() {
                 app.lines_refreshing = true;
                 app.dirty = true;
                 last_quota_refresh = Some(Instant::now());
+                last_lines_refresh = Some(Instant::now());
                 triggered_all = true;
                 let _ = tx_quota.send(QuotaCmd::RefreshAuto);
             }
         }
-        if entered_overview && !triggered_all && !lines_in_flight {
+        let lines_overview_due = app.snapshot.line_stats.is_none()
+            || last_lines_refresh.is_none_or(|t| t.elapsed() >= lines_overview_cooldown);
+        if entered_overview && !triggered_all && !lines_in_flight && lines_overview_due {
             lines_in_flight = true;
             app.lines_refreshing = true;
             app.dirty = true;
+            last_lines_refresh = Some(Instant::now());
             let _ = tx_quota.send(QuotaCmd::RefreshLinesOnly);
         }
 
@@ -883,6 +1077,7 @@ fn main() {
                 QuotaEvent::Lines(lres) => {
                     lines_in_flight = false;
                     app.lines_refreshing = false;
+                    last_lines_refresh = Some(Instant::now());
                     match lres {
                         Ok(stats) => {
                             app.line_stats_error = None;
@@ -899,6 +1094,13 @@ fn main() {
             }
         }
 
+        let current_has_active_runs = app
+            .snapshot
+            .repos
+            .iter()
+            .flat_map(|g| &g.runs)
+            .any(|r| matches!(r.state.as_str(), "running" | "starting" | "waiting" | "scouting"));
+
         // React immediately to state directory `inotify` events (`events.seq`, `index.json`, `work.jsonl`).
         let mut notified = false;
         while rx_notify.try_recv().is_ok() {
@@ -906,7 +1108,12 @@ fn main() {
         }
         if notified && !refresh_in_flight {
             refresh_in_flight = true;
-            let _ = tx_worker.send(WorkerCmd::Refresh { force: false });
+            // `spawn_state_watcher` already filtered by allowlist, debounced, and checked
+            // `events.seq` content; force refresh so coarse mtime ticks never swallow real updates.
+            let _ = tx_worker.send(WorkerCmd::Refresh {
+                force: true,
+                has_active_runs: current_has_active_runs,
+            });
             last_refresh = Instant::now();
         }
 
@@ -919,6 +1126,10 @@ fn main() {
                     if app.apply_snapshot(*snapshot, force) {
                         request_selected_result(&app, &tx_worker, &mut inflight_results, false);
                     }
+                }
+                WorkerEvent::SnapshotUnchanged => {
+                    refresh_in_flight = false;
+                    last_refresh = Instant::now();
                 }
                 WorkerEvent::ResultLoaded {
                     cache_key,
@@ -965,7 +1176,10 @@ fn main() {
                     }
                     if !refresh_in_flight {
                         refresh_in_flight = true;
-                        let _ = tx_worker.send(WorkerCmd::Refresh { force: true });
+                        let _ = tx_worker.send(WorkerCmd::Refresh {
+                            force: true,
+                            has_active_runs: current_has_active_runs,
+                        });
                         last_refresh = Instant::now();
                     }
                 }
@@ -979,7 +1193,10 @@ fn main() {
                     }
                     if !refresh_in_flight {
                         refresh_in_flight = true;
-                        let _ = tx_worker.send(WorkerCmd::Refresh { force: true });
+                        let _ = tx_worker.send(WorkerCmd::Refresh {
+                            force: true,
+                            has_active_runs: current_has_active_runs,
+                        });
                         last_refresh = Instant::now();
                     }
                 }
@@ -1008,6 +1225,7 @@ fn main() {
         let effective_interval = effective_refresh_interval(
             inotify_active,
             has_active_runs,
+            terminal_focused,
             refresh_every,
             idle_heartbeat,
         );
@@ -1022,6 +1240,8 @@ fn main() {
             last_refresh.elapsed(),
             refresh_in_flight,
             busy_ui,
+            terminal_focused,
+            has_active_runs,
         );
 
         if event::poll(poll_timeout).unwrap_or(false) {
@@ -1029,6 +1249,20 @@ fn main() {
                 match ev {
                     Event::Resize(_, _) => {
                         app.dirty = true;
+                    }
+                    Event::FocusLost => {
+                        terminal_focused = false;
+                    }
+                    Event::FocusGained => {
+                        terminal_focused = true;
+                        if !refresh_in_flight && last_refresh.elapsed() >= refresh_every {
+                            refresh_in_flight = true;
+                            let _ = tx_worker.send(WorkerCmd::Refresh {
+                                force: false,
+                                has_active_runs,
+                            });
+                            last_refresh = Instant::now();
+                        }
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         match app.handle_key(key) {
@@ -1043,7 +1277,10 @@ fn main() {
                                 inflight_diffs.clear();
                                 if !refresh_in_flight {
                                     refresh_in_flight = true;
-                                    let _ = tx_worker.send(WorkerCmd::Refresh { force: true });
+                                    let _ = tx_worker.send(WorkerCmd::Refresh {
+                                        force: true,
+                                        has_active_runs,
+                                    });
                                 }
                                 app.set_toast("刷新中…");
                                 last_refresh = Instant::now();
@@ -1114,6 +1351,7 @@ fn main() {
                                     lines_in_flight = true;
                                     app.lines_refreshing = true;
                                     last_quota_refresh = Some(Instant::now());
+                                    last_lines_refresh = Some(Instant::now());
                                     let _ = tx_quota.send(QuotaCmd::RefreshForce);
                                     // Refreshes account quota via `agy -p /usage` and line stats via `delegate lines --json`.
                                     app.set_toast("正在刷新额度与代码量…");
@@ -1135,12 +1373,15 @@ fn main() {
 
         if !refresh_in_flight && last_refresh.elapsed() >= effective_interval {
             refresh_in_flight = true;
-            let _ = tx_worker.send(WorkerCmd::Refresh { force: false });
+            let _ = tx_worker.send(WorkerCmd::Refresh {
+                force: false,
+                has_active_runs,
+            });
             last_refresh = Instant::now();
         }
     }
 
-    stop_watcher.store(true, Ordering::Relaxed);
+    stop_watcher.signal();
     let _ = tx_worker.send(WorkerCmd::Shutdown);
     let _ = tx_quota.send(QuotaCmd::Shutdown);
     drop(_guard);
@@ -1186,28 +1427,86 @@ mod tests {
     fn idle_poll_timeout_stays_nonzero_past_active_refresh_interval() {
         let refresh_every = Duration::from_secs(5);
         let idle_heartbeat = Duration::from_secs(60);
-        let effective = effective_refresh_interval(true, false, refresh_every, idle_heartbeat);
+        let effective =
+            effective_refresh_interval(true, false, true, refresh_every, idle_heartbeat);
         assert_eq!(effective, idle_heartbeat);
 
         // Regression lock: when no active run exists and elapsed > refresh_every (e.g. 10s > 5s),
         // poll_timeout must remain > 0 so the main loop never busy-spins at 0ms.
-        let timeout_idle = compute_poll_timeout(effective, Duration::from_secs(10), false, false);
+        let timeout_idle =
+            compute_poll_timeout(effective, Duration::from_secs(10), false, false, true, false);
         assert!(
             timeout_idle > Duration::ZERO,
             "idle poll timeout must be > 0, got {timeout_idle:?}"
         );
-        assert_eq!(timeout_idle, Duration::from_millis(200));
+        assert_eq!(timeout_idle, Duration::from_millis(1000));
 
-        let timeout_busy = compute_poll_timeout(effective, Duration::from_secs(10), false, true);
+        // Active runs keep a responsive poll cap when focused.
+        let timeout_active =
+            compute_poll_timeout(refresh_every, Duration::from_secs(1), false, false, true, true);
+        assert_eq!(timeout_active, Duration::from_millis(250));
+
+        // Unfocused terminals down-throttle both poll timeout and refresh interval.
+        let effective_unfocused_idle =
+            effective_refresh_interval(true, false, false, refresh_every, idle_heartbeat);
+        assert_eq!(effective_unfocused_idle, Duration::from_secs(300));
+        let effective_unfocused_active =
+            effective_refresh_interval(true, true, false, refresh_every, idle_heartbeat);
+        assert_eq!(effective_unfocused_active, Duration::from_secs(15));
+        let timeout_unfocused = compute_poll_timeout(
+            effective_unfocused_idle,
+            Duration::from_secs(10),
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(timeout_unfocused, Duration::from_millis(2000));
+
+        let timeout_busy =
+            compute_poll_timeout(effective, Duration::from_secs(10), false, true, true, false);
         assert_eq!(timeout_busy, Duration::from_millis(40));
 
         // Once the full idle heartbeat elapses, poll_timeout drops to 0 so the heartbeat fires.
-        let timeout_due = compute_poll_timeout(effective, Duration::from_secs(60), false, false);
+        let timeout_due =
+            compute_poll_timeout(effective, Duration::from_secs(60), false, false, true, false);
         assert_eq!(timeout_due, Duration::ZERO);
 
         // While a refresh is already in flight, never busy-spin at 0ms.
-        let timeout_inflight = compute_poll_timeout(effective, Duration::from_secs(65), true, true);
+        let timeout_inflight =
+            compute_poll_timeout(effective, Duration::from_secs(65), true, true, true, false);
         assert_eq!(timeout_inflight, Duration::from_millis(40));
+    }
+
+    #[test]
+    fn state_snapshot_sig_detects_state_and_slot_changes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-tui-sig-test-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("events.seq"), "10\n").unwrap();
+
+        let s1 = compute_state_snapshot_sig(&dir);
+        let s2 = compute_state_snapshot_sig(&dir);
+        assert_eq!(s1, s2);
+        assert!(!s1.has_slots());
+
+        // Equal-length overwrite within the same coarse mtime tick must still change the signature.
+        std::fs::write(dir.join("events.seq"), "11\n").unwrap();
+        let s3 = compute_state_snapshot_sig(&dir);
+        assert_ne!(s1, s3);
+
+        std::fs::write(dir.join("run1.slot"), "/tmp/run1\n").unwrap();
+        let s4 = compute_state_snapshot_sig(&dir);
+        assert!(s4.has_slots());
+        assert_ne!(s3, s4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
