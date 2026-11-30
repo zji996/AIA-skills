@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate`：完善 agy 驱动下的开发 Board 核心能力——新增 `start --card "<标题>"`（一步建 `Wxxx` 并挂接写任务）、`--no-card` 与配置项 `autoCard` / `work.autoCard`（`--tier write` 默认自动建卡且在 `apply`/`land` 成功后自动关闭，兼容既有 `--work`、只读与未登记单测）；修复远端 `ssh` / `remoteExec` 执行因本地 `ssh` 进程 CPU `<1%` 误报「疑似卡住·停表」的问题，改按远端输出流/心跳与放宽静默阈值判定（`DELEGATE_LANE_REMOTE_STALL_SILENT`，默认 ≥30m）；扩展 `delegate board [--resume] [--json]` 零锁只读输出一屏恢复摘要（推进中卡片及阶段、待合入交付、待所有者拍板项与 Colab 只读状态）并同步更新帮助、补全与命令文档。
+
 - `delegate`：新增 TUI 自动化真图截图工具并修复 7 项布局与状态语义问题——`delegate-tui` 新增 `--dump-html <COLS>x<ROWS> [--tab work|overview|quota|events] [--snapshot <json>] [--out <html-path>]`（基于 `ratatui::TestBackend` 零新依赖渲染真实或离线快照与 `colab-status.json`，导出保留前/背景色、粗体、反显与 CJK 双宽对齐的深色 `<pre>` HTML），配套可执行脚本 `scripts/tui-screenshot.sh` 封装 Playwright 无头 Chromium 输出多尺寸/多页签真 PNG 并打印绝对路径；同步修复历史轮亮黄 `? 写·等决定` 改为静音 `· 写·曾提问`、`RunItem::state_badge()` 对 `applied` 统一兜底 `"已合入"`、终态缺 `elapsed_seconds` 不再回退 `age_seconds`；移除运行子行冗余尾部 `已合/未合` 列使 `用量` 与表头严格对齐并把 5 列还给名称列；同页告警条去除无响应 `→ 按 1` 并支持按 `1` 直接定位告警项；窄双栏表头改短免截断且暂缓项剥离重复 `"暂缓至 "` 前缀；选中折叠组头时右栏渲染分组摘要与展开/折叠一致提示；多轮名称改用 `#N` 极短后缀且统一中文「续复」；5 列时间列跨日显示 `MM-DD` 并在已合入运行隐藏合前 `[保?]`。
 
 - `delegate`：修复实机终端暴露的 4 项状态收敛与 TUI 体验问题——统一 `hook_check`/`pulse`/`index`/`runs`/`work` 与 `delegate-tui` 的续作取代判定（识别 `repliedBy`/`continuedBy`/`supersededBy`，续作处于活跃、已合入或已归档终态时父 run 不再计入「待主控」或触发「卡主控」告警，TUI 渲染为「已续作 / 续作」；`apply`/`land`/`detect_applied`/`mark_applied` 跨工作树沿 `parent` 链传播 `.applied` 与 `supersededBy` 收敛旧父 run）；顶栏 Colab 空闲胶囊新增自适应缩写（`Colab 2499.8 CU · 空闲` → `Colab 2.5k · 空闲` → `Colab 2.5k`）并调高至 `今日合入` 之前，确保 110–120 列终端稳定可见；`1 工作` 页「未登记」组将活跃/需关注运行（在跑→排队→待主控）置顶默认展开，将已合入/已采图/已收取/已清理等历史项归入默认折叠的「历史已收敛 N 条」子组（支持 `Space` 展开与跳转自动展开）；修正「暂缓 N 条」与「侦察候选 N 条」展开态（`▾`）左标题仍残留「Space 展开」与右侧「Space 折叠」矛盾的文案。

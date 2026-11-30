@@ -39,6 +39,8 @@ const LAUNCH: &[(&str, &str)] = &[
     ("--worktree", "Write in a detached git worktree seeded from the current tree; merge with apply."),
     ("--in RUN", "Read-only: review a separate snapshot of a finished RUN's worktree."),
     ("--work ID", "Attach this run to a persistent work item (e.g. W019); replies inherit workId automatically."),
+    ("--card TITLE", "Create a new work item (Wxxx) with TITLE and attach this write run in one step (auto-closes on apply/land). Mutually exclusive with --work, --no-card, and --read-only."),
+    ("--no-card", "Opt out of automatic work item creation for this write run (overrides autoCard / --tier write auto-card)."),
 ];
 
 const COLLECT: &[(&str, &str)] = &[
@@ -327,9 +329,9 @@ pub fn usage_line(command: &str) -> Option<String> {
     }
 }
 
-type CommandSpec = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+pub(crate) type CommandSpec = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
 
-fn command_spec(command: &str) -> Option<CommandSpec> {
+pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
     let spec: (&str, &str, &[(&str, &str)]) = match command {
         "start" => ("[options] [words ...]", "Launch in the background and return at once.", LAUNCH),
         "run" => ("[options] [words ...]", "Start, then wait for the outcome and answer.", LAUNCH),
@@ -447,8 +449,10 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
             ("run", "Run id, name, or directory (default: last)."),
             ("--json", "Print structured JSON summary."),
         ]),
-        "board" => ("[--path]", "Refresh and print the per-workspace delegation board Markdown (configured by .delegate.json `board`, default BOARD.md next to history.jsonl).", &[
-            ("--path", "Print the resolved board file path instead of its contents."),
+        "board" => ("[--path] [--resume] [--json]", "Refresh and print the per-workspace delegation board Markdown (BOARD.md), or print a read-only one-screen resume summary (--resume / --json) of active cards, pending deliveries, owner decisions, and Colab status.", &[
+            ("--path", "Print the resolved board file path instead of its contents (mutually exclusive with --resume/--json)."),
+            ("--resume", "Print a read-only one-screen Board resume summary (active cards and phases, pending deliveries, owner decisions, and Colab status) for new or compacted sessions."),
+            ("--json", "Emit structured JSON for the Board resume summary (combinable with --resume; mutually exclusive with --path)."),
         ]),
         "tui" => ("[delegate-tui options ...]", "Launch the interactive read-only TUI dashboard by exec'ing `delegate-tui`.", &[
             ("options", "Forwarded directly to delegate-tui (run `delegate-tui --help` for flags)."),

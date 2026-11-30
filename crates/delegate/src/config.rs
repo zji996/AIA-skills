@@ -450,6 +450,24 @@ pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
                 return Err("scoutFirst must be a boolean".into());
             }
         }
+        if let Some(v) = value.get("autoCard") {
+            if !v.is_boolean() {
+                return Err("autoCard must be a boolean".into());
+            }
+        }
+        if let Some(v) = value.get("work") {
+            if !v.is_null() {
+                let map = v.as_object().ok_or("work must be an object")?;
+                if map.keys().any(|key| key != "autoCard") {
+                    return Err("work has unknown fields".into());
+                }
+                if let Some(ac) = map.get("autoCard") {
+                    if !ac.is_boolean() {
+                        return Err("work.autoCard must be a boolean".into());
+                    }
+                }
+            }
+        }
         crate::cmd_out::validate_config(value.get("cmdOut"))?;
         crate::review::validate_review_config(value.get("review"))?;
         crate::review::validate_controller_review_paths(value.get("controllerReviewPaths"))?;
@@ -959,6 +977,7 @@ pub fn load(top: Option<&Path>) -> Res<Config> {
         "disk",
         "briefCheck",
         "scoutFirst",
+        "autoCard",
         "cmdOut",
     ] {
         if value.get(key).is_none() {
@@ -966,6 +985,39 @@ pub fn load(top: Option<&Path>) -> Res<Config> {
                 value[key] = v.clone();
             }
         }
+    }
+    let auto_card_from_doc = |doc: &Value| -> Option<bool> {
+        doc.get("work")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("autoCard"))
+            .and_then(Value::as_bool)
+            .or_else(|| doc.get("autoCard").and_then(Value::as_bool))
+    };
+    let mut merged_work = user
+        .as_ref()
+        .and_then(|u| u.get("work"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(repo_work) = repo
+        .as_ref()
+        .and_then(|r| r.get("work"))
+        .and_then(Value::as_object)
+    {
+        merged_work.extend(repo_work.clone());
+    }
+    let resolved_auto_card = repo
+        .as_ref()
+        .and_then(auto_card_from_doc)
+        .or_else(|| user.as_ref().and_then(auto_card_from_doc));
+    if let Some(flag) = resolved_auto_card {
+        value["autoCard"] = json!(flag);
+        if !merged_work.is_empty() {
+            merged_work.insert("autoCard".into(), json!(flag));
+        }
+    }
+    if !merged_work.is_empty() {
+        value["work"] = Value::Object(merged_work);
     }
     let mut env = json!({});
     let mut resources = json!({});
@@ -1089,6 +1141,27 @@ pub fn scout_first_enabled(value: &Value) -> bool {
         .get("scoutFirst")
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+
+/// Explicit `autoCard` setting from `DELEGATE_AUTO_CARD`, `work.autoCard`, or top-level `autoCard`.
+/// Returns `Some(true|false)` when explicitly configured, or `None` when unset.
+pub fn auto_card_configured(value: &Value) -> Option<bool> {
+    if let Ok(raw) = std::env::var("DELEGATE_AUTO_CARD") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => return Some(false),
+            "1" | "true" | "yes" | "on" => return Some(true),
+            _ => {}
+        }
+    }
+    if let Some(v) = value
+        .get("work")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("autoCard"))
+        .and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    value.get("autoCard").and_then(Value::as_bool)
 }
 
 pub fn capacity(value: &Value, key: &str, name: &str, default: u64) -> Res<u64> {
@@ -1455,6 +1528,44 @@ mod tests {
             assert!(
                 err.contains("briefCheck"),
                 "expected briefCheck error, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_auto_card_and_work_config() {
+        let p = Path::new(".delegate.json");
+        assert!(validate(&json!({"autoCard": true}), p, true).is_ok());
+        assert!(validate(&json!({"autoCard": false}), p, false).is_ok());
+        assert!(validate(&json!({"work": {"autoCard": true}}), p, true).is_ok());
+        assert!(validate(&json!({"work": {"autoCard": false}}), p, false).is_ok());
+        assert!(validate(&json!({"work": null}), p, true).is_ok());
+
+        // Without DELEGATE_AUTO_CARD env, checks work.autoCard then top-level autoCard.
+        if std::env::var_os("DELEGATE_AUTO_CARD").is_none() {
+            assert_eq!(auto_card_configured(&json!({})), None);
+            assert_eq!(auto_card_configured(&json!({"autoCard": true})), Some(true));
+            assert_eq!(auto_card_configured(&json!({"autoCard": false})), Some(false));
+            assert_eq!(
+                auto_card_configured(&json!({"work": {"autoCard": true}})),
+                Some(true)
+            );
+            assert_eq!(
+                auto_card_configured(&json!({"autoCard": true, "work": {"autoCard": false}})),
+                Some(false)
+            );
+        }
+
+        for bad in [
+            json!({"autoCard": "true"}),
+            json!({"autoCard": 1}),
+            json!({"work": true}),
+            json!({"work": {"autoCard": "yes"}}),
+            json!({"work": {"unknownField": true}}),
+        ] {
+            assert!(
+                validate(&bad, p, true).is_err(),
+                "expected error for invalid autoCard/work config: {bad}"
             );
         }
     }

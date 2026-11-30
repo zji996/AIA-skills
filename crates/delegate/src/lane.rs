@@ -1616,6 +1616,7 @@ const LANE_STALL_MIN_PREFIX_SAMPLES: usize = 3;
 const LANE_STALL_DEFAULT_MULTIPLIER: f64 = 2.0;
 const LANE_STALL_DEFAULT_WINDOW_SECS: f64 = 60.0;
 const LANE_STALL_CPU_RATIO_LIMIT: f64 = 0.01;
+const LANE_STALL_REMOTE_DEFAULT_SILENT_SECS: f64 = 1800.0;
 
 fn is_env_assignment(tok: &str) -> bool {
     let Some((k, _)) = tok.split_once('=') else {
@@ -1715,6 +1716,86 @@ fn lane_stall_window_secs() -> f64 {
         .unwrap_or(LANE_STALL_DEFAULT_WINDOW_SECS)
 }
 
+pub(crate) fn lane_remote_stall_silent_secs(meta: &Value, local_threshold_secs: f64) -> Option<f64> {
+    let raw = setting("LANE_REMOTE_STALL_SILENT", "");
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        if trimmed == "0" {
+            return None;
+        }
+        if let Some(v) = trimmed
+            .parse::<f64>()
+            .ok()
+            .or_else(|| seconds(trimmed).ok())
+            .filter(|&v| v > 0.0 && v.is_finite())
+        {
+            return Some(v);
+        }
+    }
+    let command_base = crate::agents::stall_seconds(meta, "command").unwrap_or(900.0);
+    Some(
+        command_base
+            .max(local_threshold_secs * 3.0)
+            .max(LANE_STALL_REMOTE_DEFAULT_SILENT_SECS),
+    )
+}
+
+pub(crate) fn is_ssh_comm(comm: &str) -> bool {
+    let t = comm.trim();
+    t.eq_ignore_ascii_case("ssh")
+        || t.eq_ignore_ascii_case("sftp")
+        || t.eq_ignore_ascii_case("scp")
+}
+
+pub(crate) fn command_looks_remote(command: &str) -> bool {
+    for seg in command.split(&[';', '|'][..]).flat_map(|s| s.split("&&")) {
+        let mut iter = seg.split_whitespace().peekable();
+        while let Some(&tok) = iter.peek() {
+            if is_env_assignment(tok) {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let Some(first) = iter.next().map(token_basename) else {
+            continue;
+        };
+        if is_ssh_comm(first) || first == "_remote" {
+            return true;
+        }
+        if first == "delegate" {
+            if let Some(sub) = iter.next().map(token_basename) {
+                if sub == "_remote" {
+                    return true;
+                }
+                if sub == "_cmd-out" {
+                    let _run_arg = iter.next();
+                    if let Some(prog) = iter.next().map(token_basename) {
+                        if is_ssh_comm(prog) || prog == "_remote" {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn remote_active_present(run: &Path) -> bool {
+    let path = run.join("remote-active.json");
+    if !path.is_file() {
+        return false;
+    }
+    let doc = json(&path);
+    if !doc.is_object() {
+        return true;
+    }
+    doc["pid"]
+        .as_i64()
+        .is_none_or(|p| p > 0 && crate::cleanup::alive(p as i32))
+}
+
 pub(crate) fn lane_stall_threshold_secs(
     events_path: &Path,
     repo: &str,
@@ -1776,6 +1857,7 @@ struct DeepestProc {
 struct ProcessTreeSample {
     total_cpu_ticks: u64,
     deepest: DeepestProc,
+    has_ssh: bool,
 }
 
 fn clk_tck() -> f64 {
@@ -1783,8 +1865,13 @@ fn clk_tck() -> f64 {
     if v > 0 { v as f64 } else { 100.0 }
 }
 
-fn parse_proc_stat_cpu(txt: &str) -> Option<(char, u32, u64)> {
+fn parse_proc_stat_cpu(txt: &str) -> Option<(char, u32, u64, String)> {
+    let lparen = txt.find('(')?;
     let rparen = txt.rfind(')')?;
+    if rparen <= lparen {
+        return None;
+    }
+    let comm = txt[lparen + 1..rparen].to_string();
     let fields: Vec<&str> = txt.get(rparen + 2..)?.split_whitespace().collect();
     let state = fields.first()?.chars().next()?;
     let ppid = fields.get(1)?.parse::<u32>().ok()?;
@@ -1799,6 +1886,7 @@ fn parse_proc_stat_cpu(txt: &str) -> Option<(char, u32, u64)> {
             .saturating_add(stime)
             .saturating_add(cutime)
             .saturating_add(cstime),
+        comm,
     ))
 }
 
@@ -1840,7 +1928,7 @@ fn read_proc_comm_wchan(pid: u32) -> (String, String) {
 }
 
 fn inspect_process_tree(root_pid: u32) -> Option<ProcessTreeSample> {
-    let mut info: HashMap<u32, (char, u64)> = HashMap::new();
+    let mut info: HashMap<u32, (char, u64, String)> = HashMap::new();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let Ok(rd) = fs::read_dir("/proc") else {
         return None;
@@ -1855,24 +1943,28 @@ fn inspect_process_tree(root_pid: u32) -> Option<ProcessTreeSample> {
         let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        let Some((state, ppid, ticks)) = parse_proc_stat_cpu(&stat) else {
+        let Some((state, ppid, ticks, comm)) = parse_proc_stat_cpu(&stat) else {
             continue;
         };
-        info.insert(pid, (state, ticks));
+        info.insert(pid, (state, ticks, comm));
         children.entry(ppid).or_default().push(pid);
     }
     if !info.contains_key(&root_pid) {
         return None;
     }
     let mut total_cpu_ticks = 0u64;
+    let mut has_ssh = false;
     let mut best: Option<(bool, usize, bool, u32)> = None;
     let mut queue = VecDeque::new();
     queue.push_back((root_pid, 0usize));
     while let Some((pid, depth)) = queue.pop_front() {
-        if let Some(&(state, ticks)) = info.get(&pid) {
-            total_cpu_ticks = total_cpu_ticks.saturating_add(ticks);
-            let non_zombie = state != 'Z';
-            let blocked = matches!(state, 'S' | 'D');
+        if let Some((state, ticks, comm)) = info.get(&pid) {
+            total_cpu_ticks = total_cpu_ticks.saturating_add(*ticks);
+            let non_zombie = *state != 'Z';
+            if non_zombie && is_ssh_comm(comm) {
+                has_ssh = true;
+            }
+            let blocked = matches!(*state, 'S' | 'D');
             let key = (non_zombie, depth, blocked, pid);
             if best.is_none_or(|b| key > b) {
                 best = Some(key);
@@ -1886,6 +1978,7 @@ fn inspect_process_tree(root_pid: u32) -> Option<ProcessTreeSample> {
     }
     let deepest_pid = best.map(|b| b.3).unwrap_or(root_pid);
     let (comm, wchan) = read_proc_comm_wchan(deepest_pid);
+    has_ssh |= is_ssh_comm(&comm);
     Some(ProcessTreeSample {
         total_cpu_ticks,
         deepest: DeepestProc {
@@ -1893,6 +1986,7 @@ fn inspect_process_tree(root_pid: u32) -> Option<ProcessTreeSample> {
             comm,
             wchan,
         },
+        has_ssh,
     })
 }
 
@@ -1900,11 +1994,19 @@ struct LaneStallMonitor {
     started: Instant,
     threshold_secs: f64,
     window_secs: f64,
+    remote_silent_threshold_secs: Option<f64>,
     sample_interval: Duration,
     clk_tck: f64,
     last_sample: Instant,
     history: VecDeque<(Instant, u64, Option<u64>)>,
     warned: bool,
+    in_remote_context: bool,
+    command_is_remote: bool,
+    remote_last_progress_at: Instant,
+    remote_log_fp: Option<FileFingerprint>,
+    remote_active_fp: Option<FileFingerprint>,
+    stderr_log_fp: Option<FileFingerprint>,
+    last_active_bytes: Option<u64>,
     run_dir: Option<PathBuf>,
     run_id: String,
     repo: String,
@@ -1925,13 +2027,23 @@ impl LaneStallMonitor {
         let threshold_secs =
             lane_stall_threshold_secs(&crate::events::events_path(), repo, command, &meta)?;
         let window_secs = lane_stall_window_secs();
+        let remote_silent_threshold_secs = lane_remote_stall_silent_secs(&meta, threshold_secs);
         let sample_interval = Duration::from_secs_f64((window_secs / 4.0).clamp(0.05, 2.0));
         let now = Instant::now();
+        let active = run_dir.and_then(crate::cmd_out::read_active_bytes);
         let mut history = VecDeque::new();
+        let mut initial_has_ssh = false;
         if let Some(sample) = inspect_process_tree(root_pid) {
-            let active = run_dir.and_then(crate::cmd_out::read_active_bytes);
+            initial_has_ssh = sample.has_ssh;
             history.push_back((now, sample.total_cpu_ticks, active));
         }
+        let remote_log_fp = run_dir.and_then(|r| file_fingerprint(&r.join("remote-output.log")));
+        let remote_active_fp = run_dir.and_then(|r| file_fingerprint(&r.join("remote-active.json")));
+        let stderr_log_fp = run_dir.and_then(|r| file_fingerprint(&r.join("stderr.log")));
+        let command_is_remote = command_looks_remote(command);
+        let in_remote_context = initial_has_ssh
+            || command_is_remote
+            || run_dir.is_some_and(remote_active_present);
         let run_id = run_dir
             .map(|r| crate::events::run_id_for(r, &meta))
             .unwrap_or_default();
@@ -1940,17 +2052,34 @@ impl LaneStallMonitor {
             started: now,
             threshold_secs,
             window_secs,
+            remote_silent_threshold_secs,
             sample_interval,
             clk_tck: clk_tck(),
             last_sample: now,
             history,
             warned: false,
+            in_remote_context,
+            command_is_remote,
+            remote_last_progress_at: now,
+            remote_log_fp,
+            remote_active_fp,
+            stderr_log_fp,
+            last_active_bytes: active,
             run_dir: run_dir.map(Path::to_path_buf),
             run_id,
             repo: repo.to_string(),
             run_name,
             command: command.to_string(),
         })
+    }
+
+    fn clear_warning(&mut self) {
+        if self.warned {
+            if let Some(ref run) = self.run_dir {
+                clear_stall_warning_for_kind(run, "lane");
+            }
+            self.warned = false;
+        }
     }
 
     fn poll(&mut self, root_pid: u32) {
@@ -1966,6 +2095,80 @@ impl LaneStallMonitor {
             .run_dir
             .as_deref()
             .and_then(crate::cmd_out::read_active_bytes);
+        let remote_active = self.run_dir.as_deref().is_some_and(remote_active_present);
+        let remote_files_advanced = if let Some(ref run) = self.run_dir {
+            let log_grew =
+                file_output_advanced(&run.join("remote-output.log"), &mut self.remote_log_fp);
+            let active_changed =
+                file_output_advanced(&run.join("remote-active.json"), &mut self.remote_active_fp);
+            let stderr_grew =
+                file_output_advanced(&run.join("stderr.log"), &mut self.stderr_log_fp);
+            log_grew || active_changed || stderr_grew
+        } else {
+            false
+        };
+        self.observe_sample(now, &sample, remote_active, active_bytes, remote_files_advanced);
+    }
+
+    fn observe_sample(
+        &mut self,
+        now: Instant,
+        sample: &ProcessTreeSample,
+        remote_active: bool,
+        active_bytes: Option<u64>,
+        remote_files_advanced: bool,
+    ) {
+        let is_remote = sample.has_ssh
+            || is_ssh_comm(&sample.deepest.comm)
+            || remote_active
+            || self.command_is_remote;
+        let cmd_out_advanced = match (self.last_active_bytes, active_bytes) {
+            (Some(old), Some(cur)) => cur != old,
+            (None, Some(cur)) => cur > 0,
+            _ => false,
+        };
+        self.last_active_bytes = active_bytes;
+
+        if is_remote {
+            // In remote SSH / remoteExec contexts, local `ssh` CPU is naturally < 1% while
+            // waiting on remote compilation/pytest/training. Never judge stall by local CPU:
+            // rely solely on remote output/heartbeat progress and the relaxed remote threshold.
+            if !self.in_remote_context {
+                self.in_remote_context = true;
+                self.remote_last_progress_at = now;
+                self.clear_warning();
+            }
+            if remote_files_advanced || cmd_out_advanced {
+                self.remote_last_progress_at = now;
+                self.clear_warning();
+                return;
+            }
+            if let Some(remote_limit) = self.remote_silent_threshold_secs {
+                let silent_secs = now.duration_since(self.remote_last_progress_at).as_secs_f64();
+                let elapsed_secs = now.duration_since(self.started).as_secs_f64();
+                if silent_secs >= remote_limit && !self.warned {
+                    self.emit_warning(
+                        &sample.deepest,
+                        elapsed_secs,
+                        silent_secs,
+                        true,
+                        remote_limit,
+                    );
+                    self.warned = true;
+                }
+            }
+            return;
+        }
+
+        if self.in_remote_context {
+            self.in_remote_context = false;
+            self.history.clear();
+            self.history
+                .push_back((now, sample.total_cpu_ticks, active_bytes));
+            self.clear_warning();
+            return;
+        }
+
         self.history
             .push_back((now, sample.total_cpu_ticks, active_bytes));
         while self.history.len() > 2
@@ -1989,36 +2192,60 @@ impl LaneStallMonitor {
             _ => false,
         };
         let stalled_now = cpu_low && active_unchanged;
-        let elapsed_secs = self.started.elapsed().as_secs_f64();
+        let elapsed_secs = now.duration_since(self.started).as_secs_f64();
         if stalled_now && elapsed_secs >= self.threshold_secs {
             if !self.warned {
-                self.emit_warning(&sample.deepest, elapsed_secs, window_elapsed);
+                self.emit_warning(
+                    &sample.deepest,
+                    elapsed_secs,
+                    window_elapsed,
+                    false,
+                    self.threshold_secs,
+                );
                 self.warned = true;
             }
         } else if !stalled_now && self.warned {
-            if let Some(ref run) = self.run_dir {
-                clear_stall_warning_for_kind(run, "lane");
-            }
-            self.warned = false;
+            self.clear_warning();
         }
     }
 
-    fn emit_warning(&self, proc: &DeepestProc, elapsed_secs: f64, window_elapsed: f64) {
+    fn emit_warning(
+        &self,
+        proc: &DeepestProc,
+        elapsed_secs: f64,
+        window_elapsed: f64,
+        remote: bool,
+        threshold_secs: f64,
+    ) {
         let elapsed_u64 = elapsed_secs.round() as u64;
         let window_u64 = window_elapsed.round().max(1.0) as u64;
-        let threshold_u64 = self.threshold_secs.round() as u64;
-        eprintln!(
-            "delegate lane: 疑似卡住（pid={} comm={} wchan={}，已运行 {}s，近 {}s 无明显 CPU/输出进展；不会自动终止）",
-            proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64
-        );
+        let threshold_u64 = threshold_secs.round() as u64;
+        if remote {
+            eprintln!(
+                "delegate lane: 远端命令疑似卡住（pid={} comm={} wchan={}，已运行 {}s，远端静默 {}s 无新输出/心跳；不会自动终止）",
+                proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64
+            );
+        } else {
+            eprintln!(
+                "delegate lane: 疑似卡住（pid={} comm={} wchan={}，已运行 {}s，近 {}s 无明显 CPU/输出进展；不会自动终止）",
+                proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64
+            );
+        }
         let Some(ref run) = self.run_dir else {
             return;
         };
         let at = iso();
-        let detail = format!(
-            "pid={} comm={} wchan={}，已运行 {}s（近 {}s CPU <1% 且无新输出）",
-            proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64
-        );
+        let detail = if remote {
+            format!(
+                "pid={} comm={} wchan={}，远端已运行 {}s（远端静默 {}s 无新输出/心跳）",
+                proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64
+            )
+        } else {
+            format!(
+                "pid={} comm={} wchan={}，已运行 {}s（近 {}s CPU <1% 且无新输出）",
+                proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64
+            )
+        };
         let seq = crate::events::emit(
             &self.run_id,
             &self.repo,
@@ -2026,6 +2253,7 @@ impl LaneStallMonitor {
             json!({
                 "name": self.run_name,
                 "stallKind": "lane",
+                "remote": remote,
                 "cmd": clip(&self.command, 120),
                 "pid": proc.pid,
                 "comm": proc.comm,
@@ -2038,6 +2266,7 @@ impl LaneStallMonitor {
         );
         let mut warning = json!({
             "kind": "lane",
+            "remote": remote,
             "cmd": clip(&self.command, 180),
             "pid": proc.pid,
             "comm": proc.comm,
@@ -2057,6 +2286,7 @@ impl LaneStallMonitor {
             json!({
                 "e": "stall_warning",
                 "kind": "lane",
+                "remote": remote,
                 "cmd": clip(&self.command, 180),
                 "pid": proc.pid,
                 "comm": proc.comm,
@@ -2379,6 +2609,120 @@ mod tests {
         // Clearing matching kind removes it.
         clear_stall_warning_for_kind(&dir, "lane");
         assert!(!dir.join("stall-warning.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_ssh_low_cpu_does_not_false_positive_and_tracks_remote_output() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-remote-stall-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(is_ssh_comm("ssh"));
+        assert!(is_ssh_comm("SSH"));
+        assert!(!is_ssh_comm("python3"));
+        assert!(command_looks_remote("ssh lan-8-18 'pytest -q'"));
+        assert!(command_looks_remote("delegate _remote /tmp/run pytest"));
+        assert!(command_looks_remote("delegate _cmd-out /tmp/run ssh lan-8-18 pytest"));
+        assert!(!command_looks_remote("pytest tests/test_ssh.py"));
+        assert!(!command_looks_remote("echo ssh"));
+
+        let parsed = parse_proc_stat_cpu("1234 (ssh) S 100 100 100 0 -1 4194304 1 0 0 0 5 2 0 0 20 0 1 0 0 0 0")
+            .expect("parse ssh proc stat");
+        assert_eq!(parsed.0, 'S');
+        assert_eq!(parsed.1, 100);
+        assert_eq!(parsed.2, 7);
+        assert_eq!(parsed.3, "ssh");
+
+        let t0 = Instant::now();
+        let make_monitor = |run_dir: PathBuf, remote_silent: Option<f64>, cmd: &str| LaneStallMonitor {
+            started: t0,
+            threshold_secs: 10.0,
+            window_secs: 5.0,
+            remote_silent_threshold_secs: remote_silent,
+            sample_interval: Duration::from_secs(1),
+            clk_tck: 100.0,
+            last_sample: t0,
+            history: VecDeque::from([(t0, 100u64, None)]),
+            warned: false,
+            in_remote_context: false,
+            command_is_remote: command_looks_remote(cmd),
+            remote_last_progress_at: t0,
+            remote_log_fp: None,
+            remote_active_fp: None,
+            stderr_log_fp: None,
+            last_active_bytes: None,
+            run_dir: Some(run_dir),
+            run_id: "test-remote-run".into(),
+            repo: "/tmp/repo".into(),
+            run_name: "remote-pytest".into(),
+            command: cmd.into(),
+        };
+
+        let ssh_sample = ProcessTreeSample {
+            total_cpu_ticks: 100, // 0% CPU delta!
+            deepest: DeepestProc {
+                pid: 4242,
+                comm: "ssh".into(),
+                wchan: "poll_schedule_timeout".into(),
+            },
+            has_ssh: true,
+        };
+
+        // 1) Local `ssh` with 0% CPU for 600s (60x local threshold!) must NOT trigger stall_warning
+        //    when remote silent threshold is 1800s.
+        let run1 = dir.join("run1");
+        fs::create_dir_all(&run1).unwrap();
+        let mut mon = make_monitor(run1.clone(), Some(1800.0), "pytest -q");
+        mon.observe_sample(t0 + Duration::from_secs(120), &ssh_sample, true, None, false);
+        mon.observe_sample(t0 + Duration::from_secs(600), &ssh_sample, true, None, false);
+        assert!(!mon.warned, "remote ssh must not false-positive on local CPU <1%");
+        assert!(!run1.join("stall-warning.json").exists());
+
+        // 2) Remote output progress resets silent timer; even past 1800s total runtime, no warning!
+        mon.observe_sample(t0 + Duration::from_secs(1500), &ssh_sample, true, None, true);
+        mon.observe_sample(t0 + Duration::from_secs(2400), &ssh_sample, true, None, false);
+        assert!(
+            !mon.warned,
+            "remote output at 1500s should keep silent duration at 900s < 1800s"
+        );
+
+        // 3) Truly silent remote command exceeding remote silent threshold (1500 + 1850 = 3350s)
+        //    emits a remote stall warning, then clears automatically when remote output resumes.
+        mon.observe_sample(t0 + Duration::from_secs(3350), &ssh_sample, true, None, false);
+        assert!(mon.warned, "expected remote stall warning after >1800s total silence");
+        let sw = json(run1.join("stall-warning.json"));
+        assert_eq!(s(&sw, "kind"), "lane");
+        assert!(b(&sw, "remote"));
+        assert!(s(&sw, "detail").contains("远端静默"));
+
+        mon.observe_sample(t0 + Duration::from_secs(3360), &ssh_sample, true, None, true);
+        assert!(!mon.warned, "remote output resumption must clear stall warning");
+        assert!(!run1.join("stall-warning.json").exists());
+
+        // 4) Local non-ssh blocked process (pipe_read, 0% CPU) STILL warns past local threshold + window.
+        let run2 = dir.join("run2");
+        fs::create_dir_all(&run2).unwrap();
+        let local_sample = ProcessTreeSample {
+            total_cpu_ticks: 100,
+            deepest: DeepestProc {
+                pid: 5151,
+                comm: "python3".into(),
+                wchan: "pipe_read".into(),
+            },
+            has_ssh: false,
+        };
+        let mut local_mon = make_monitor(run2.clone(), Some(1800.0), "python3 blocked.py");
+        local_mon.observe_sample(t0 + Duration::from_secs(15), &local_sample, false, None, false);
+        assert!(local_mon.warned, "local blocked process must still trigger lane stall warning");
+        let lsw = json(run2.join("stall-warning.json"));
+        assert_eq!(s(&lsw, "kind"), "lane");
+        assert!(!b(&lsw, "remote"));
+        assert_eq!(s(&lsw, "wchan"), "pipe_read");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

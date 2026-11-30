@@ -75,6 +75,8 @@ pub struct Options {
     pub rework: Option<Value>,
     pub max_answer: Option<u64>,
     pub work: Option<String>,
+    pub card: Option<String>,
+    pub no_card: bool,
     pub no_remote: bool,
     pub no_brief_check: bool,
     pub no_scout: bool,
@@ -102,7 +104,7 @@ impl Options {
         }
     }
 }
-fn launch_valid_flags(reply: bool, collect: bool) -> Vec<&'static str> {
+pub(crate) fn launch_valid_flags(reply: bool, collect: bool) -> Vec<&'static str> {
     let mut flags = vec![
         "--prompt",
         "--prompt-file",
@@ -159,6 +161,8 @@ fn launch_valid_flags(reply: bool, collect: bool) -> Vec<&'static str> {
             "--no-scout",
             "--map",
             "--allow-parallel-writes",
+            "--card",
+            "--no-card",
         ]);
     }
     if collect {
@@ -200,6 +204,8 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--provider",
                 "--map",
                 "--allow-parallel-writes",
+                "--card",
+                "--no-card",
             ]
             .contains(&key)
         {
@@ -261,6 +267,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
             "--map",
             "--over-limit",
             "--work",
+            "--card",
         ]
         .contains(&key);
         if takes {
@@ -330,6 +337,12 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--map" if !reply => o.map = Some(v),
                 "--over-limit" if reply => o.over_limit = Some(v),
                 "--work" => o.work = Some(v),
+                "--card" if !reply => {
+                    if v.trim().is_empty() {
+                        return Err("--card requires a non-empty title".into());
+                    }
+                    o.card = Some(v);
+                }
                 _ => {}
             }
         } else {
@@ -351,6 +364,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--no-remote" => o.no_remote = true,
                 "--no-brief-check" => o.no_brief_check = true,
                 "--no-scout" => o.no_scout = true,
+                "--no-card" if !reply => o.no_card = true,
                 "--review-full" => o.review_full = true,
                 "--allow-parallel-writes" => o.parallel = true,
                 "--fresh" => o.fresh = true,
@@ -428,6 +442,15 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
     if o.in_run.is_some() && o.in_place {
         return Err("--in and --in-place contradict each other".into());
     }
+    if o.card.is_some() && o.work.is_some() {
+        return Err("--card and --work are mutually exclusive".into());
+    }
+    if o.card.is_some() && o.no_card {
+        return Err("--card and --no-card are mutually exclusive".into());
+    }
+    if o.card.is_some() && o.read_only {
+        return Err("--card is only for write tasks (cannot combine with --read-only)".into());
+    }
     if (!collect || (reply && !o.wait)) && (o.max.is_some() || o.progress || o.full) {
         return Err("unrecognized collecting option".into());
     }
@@ -463,6 +486,9 @@ fn choose_tier(o: &mut Options) -> Res<()> {
         .is_some_and(|t| ["scout", "review"].contains(&t))
     {
         o.read_only = true;
+    }
+    if o.card.is_some() && o.read_only {
+        return Err("--card is only for write tasks (cannot combine with --read-only or --tier scout|review)".into());
     }
     if o.shell && !o.read_only {
         return Err("--shell requires --read-only or --tier scout|review".into());
@@ -2048,6 +2074,38 @@ fn resolve_reused_map(
     }))
 }
 
+pub(crate) fn should_auto_card(o: &Options, config_value: &Value) -> bool {
+    if o.work.is_some() || o.no_card || o.read_only {
+        return false;
+    }
+    if o.card.is_some() {
+        return true;
+    }
+    match crate::config::auto_card_configured(config_value) {
+        Some(flag) => flag,
+        None => !o.tier_inferred && o.tier.as_deref() == Some("write"),
+    }
+}
+
+pub(crate) fn auto_card_title(explicit_card: Option<&str>, name: Option<&str>, prompt: &str) -> String {
+    if let Some(t) = explicit_card.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::history::clip_chars(&t.replace(['\n', '\r'], " "), 120);
+    }
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.trim_start_matches(['#', '*', '-', ' ']).trim())
+        .unwrap_or("");
+    if !first_line.is_empty() {
+        return crate::history::clip_chars(first_line, 60);
+    }
+    if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::history::clip_chars(n, 60);
+    }
+    "write task".to_string()
+}
+
 pub fn start(mut o: Options) -> Res<PathBuf> {
     if let Some(e) = nesting_error() {
         return Err(e);
@@ -2457,7 +2515,27 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
             }
         }
     }
-    let run = launch(o, &prompt, &workdir, mode, &extra, None)?;
+    let mut created_auto_card: Option<(String, String)> = None;
+    if should_auto_card(&o, &config.value) {
+        let title = auto_card_title(o.card.as_deref(), o.name.as_deref(), &prompt);
+        let origin = if o.card.is_some() { "manual" } else { "auto" };
+        let card_repo = repo.as_deref().unwrap_or(&workdir);
+        let created = crate::work::create_auto_card(&title, card_repo, origin)?;
+        o.work = Some(created.id.clone());
+        created_auto_card = Some((created.id, created.title));
+    }
+    let run = match launch(o, &prompt, &workdir, mode, &extra, None) {
+        Ok(run) => run,
+        Err(err) => {
+            if let Some((ref wid, _)) = created_auto_card {
+                crate::work::rollback_auto_card(wid);
+            }
+            return Err(err);
+        }
+    };
+    if let Some((wid, title)) = created_auto_card {
+        eprintln!("delegate: 已建工作项 {wid}「{title}」（合入后自动关闭）");
+    }
     if let Some(line) = scout_echo {
         eprintln!("{line}");
     }
@@ -5475,5 +5553,74 @@ mod purpose_tests {
         assert!(fb.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_and_no_card_flags_parsing_and_auto_card_policy() {
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // 1) --card parses title cleanly; --no-card sets flag.
+        let mut o_card = parse_launch(&sv(&["--card", "修复登录鉴权", "实现细节"]), false, false).unwrap();
+        assert_eq!(o_card.card.as_deref(), Some("修复登录鉴权"));
+        assert!(!o_card.no_card);
+        choose_tier(&mut o_card).unwrap();
+        assert!(should_auto_card(&o_card, &json!({})));
+        assert!(should_auto_card(&o_card, &json!({"autoCard": false})));
+        assert_eq!(
+            auto_card_title(o_card.card.as_deref(), o_card.name.as_deref(), "实现细节"),
+            "修复登录鉴权"
+        );
+
+        let mut o_no_card = parse_launch(&sv(&["--tier", "write", "--no-card", "修个小错"]), false, false).unwrap();
+        assert!(o_no_card.no_card);
+        choose_tier(&mut o_no_card).unwrap();
+        assert!(!should_auto_card(&o_no_card, &json!({"autoCard": true})));
+
+        // 2) Explicit --tier write auto-cards by default (unless config disables or --work/--no-card).
+        let mut o_tier_write = parse_launch(&sv(&["--tier", "write", "完善看板"]), false, false).unwrap();
+        choose_tier(&mut o_tier_write).unwrap();
+        assert!(!o_tier_write.tier_inferred);
+        if std::env::var_os("DELEGATE_AUTO_CARD").is_none() {
+            assert!(should_auto_card(&o_tier_write, &json!({})));
+            assert!(!should_auto_card(&o_tier_write, &json!({"autoCard": false})));
+            assert!(!should_auto_card(&o_tier_write, &json!({"work": {"autoCard": false}})));
+        }
+
+        // 3) Inferred write (no --tier) respects explicit autoCard config while keeping legacy default off.
+        let mut o_inferred = parse_launch(&sv(&["--worktree", "edit a.txt"]), false, false).unwrap();
+        choose_tier(&mut o_inferred).unwrap();
+        assert!(o_inferred.tier_inferred);
+        if std::env::var_os("DELEGATE_AUTO_CARD").is_none() {
+            assert!(!should_auto_card(&o_inferred, &json!({})));
+            assert!(should_auto_card(&o_inferred, &json!({"autoCard": true})));
+            assert!(should_auto_card(&o_inferred, &json!({"work": {"autoCard": true}})));
+        }
+
+        // 4) Read-only & explicit --work never auto-card.
+        let mut o_ro = parse_launch(&sv(&["--read-only", "check code"]), false, false).unwrap();
+        choose_tier(&mut o_ro).unwrap();
+        assert!(!should_auto_card(&o_ro, &json!({"autoCard": true})));
+
+        let mut o_work = parse_launch(&sv(&["--tier", "write", "--work", "W001", "edit"]), false, false).unwrap();
+        choose_tier(&mut o_work).unwrap();
+        assert!(!should_auto_card(&o_work, &json!({"autoCard": true})));
+
+        // 5) Conflict & validation errors.
+        assert!(parse_launch(&sv(&["--card", "   ", "task"]), false, false).is_err());
+        assert!(parse_launch(&sv(&["--card", "t", "--work", "W001", "task"]), false, false).is_err());
+        assert!(parse_launch(&sv(&["--card", "t", "--no-card", "task"]), false, false).is_err());
+        assert!(parse_launch(&sv(&["--card", "t", "--read-only", "task"]), false, false).is_err());
+        let mut o_card_scout = parse_launch(&sv(&["--card", "t", "--tier", "scout", "task"]), false, false).unwrap();
+        assert!(choose_tier(&mut o_card_scout).is_err());
+        // Reply rejects --card and --no-card.
+        assert!(parse_launch(&sv(&["run-1", "--card", "t", "more"]), true, false).is_err());
+        assert!(parse_launch(&sv(&["run-1", "--no-card", "more"]), true, false).is_err());
+
+        // 6) Auto title extraction skips markdown prefix.
+        assert_eq!(
+            auto_card_title(None, Some("fallback-name"), "\n## 修复远端 ssh 停表误报\n细节"),
+            "修复远端 ssh 停表误报"
+        );
+        assert_eq!(auto_card_title(None, Some("only-name"), "   "), "only-name");
     }
 }

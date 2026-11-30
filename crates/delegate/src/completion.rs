@@ -163,6 +163,30 @@ pub fn complete_words(raw_words: &[String], accounts_root: &Path) -> Vec<String>
             }
             Vec::new()
         }
+        "board" => {
+            if cur.is_empty() || cur.starts_with('-') {
+                return filter_prefix(
+                    crate::board::BOARD_FLAGS
+                        .iter()
+                        .filter(|f| !prev[1..].iter().any(|p| p == *f))
+                        .map(|s| (*s).to_string()),
+                    cur,
+                );
+            }
+            Vec::new()
+        }
+        "start" | "run" => {
+            if cur.starts_with('-') {
+                let collect = prev[0] == "run";
+                return filter_prefix(
+                    crate::launch::launch_valid_flags(false, collect)
+                        .into_iter()
+                        .map(str::to_string),
+                    cur,
+                );
+            }
+            Vec::new()
+        }
         "colab" => {
             if prev.len() == 1 {
                 return filter_prefix(
@@ -618,5 +642,38 @@ mod tests {
             complete_words(&svec(&["colab", "stop", "-"]), missing),
             svec(&["-s", "--session", "--json"])
         );
+    }
+
+    #[test]
+    fn board_and_start_completion_matches_flags_and_help() {
+        let missing = Path::new("/nonexistent/delegate-completion-dir");
+        assert_eq!(
+            complete_words(&svec(&["board", ""]), missing),
+            crate::board::BOARD_FLAGS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            complete_words(&svec(&["board", "--r"]), missing),
+            svec(&["--resume"])
+        );
+        assert_eq!(
+            complete_words(&svec(&["board", "--resume", "-"]), missing),
+            svec(&["--path", "--json"])
+        );
+
+        let start_card = complete_words(&svec(&["start", "--ca"]), missing);
+        assert!(start_card.contains(&"--card".to_string()));
+        let start_no_card = complete_words(&svec(&["start", "--no-c"]), missing);
+        assert!(start_no_card.contains(&"--no-card".to_string()));
+
+        // Help text consistency for board & start flags.
+        let (_, _, board_opts) = help::command_spec("board").expect("board help entry");
+        assert!(board_opts.iter().any(|(flag, _)| *flag == "--resume"));
+        assert!(board_opts.iter().any(|(flag, _)| *flag == "--json"));
+        let (_, _, start_opts) = help::command_spec("start").expect("start help entry");
+        assert!(start_opts.iter().any(|(flag, _)| flag.starts_with("--card")));
+        assert!(start_opts.iter().any(|(flag, _)| *flag == "--no-card"));
     }
 }

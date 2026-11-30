@@ -5372,6 +5372,79 @@ pub fn validate_work_id(raw: &str) -> Res<WorkItem> {
     })
 }
 
+/// Create a new `Wxxx` work item for `delegate start --card` or automatic write-task carding.
+/// Created with `needs_verify = false` and no `owner` so successful `apply`/`land` closes it automatically.
+pub fn create_auto_card_in(
+    state: &Path,
+    title: &str,
+    repo_path: &Path,
+    origin: &str,
+) -> Res<WorkItem> {
+    let clean_title = title.replace(['\n', '\r'], " ").trim().to_string();
+    if clean_title.is_empty() {
+        return Err("card title must not be empty".into());
+    }
+    let repo = if !repo_path.as_os_str().is_empty() {
+        fs::canonicalize(repo_path)
+            .unwrap_or_else(|_| repo_path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        current_repo_str()
+    };
+    fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
+    let _guard = crate::locks::acquire_state(state).map_err(|e| e.to_string())?;
+    let mut items = load_raw(state);
+    let _ = migrate_legacy_locked(state, &mut items);
+    let id = next_id_locked(state, &items);
+    let now_iso = iso();
+    let cur_caller = caller().unwrap_or_default();
+    let eff_origin = if origin.trim().is_empty() {
+        "auto"
+    } else {
+        origin.trim()
+    };
+    let item = WorkItem {
+        id,
+        title: clean_title,
+        repo,
+        repo_explicit: false,
+        state: "ready".to_string(),
+        needs_verify: false,
+        created_at: now_iso.clone(),
+        updated_at: now_iso.clone(),
+        state_since: now_iso,
+        origin: eff_origin.to_string(),
+        caller: cur_caller,
+        ..Default::default()
+    };
+    items.push(item.clone());
+    save_raw(state, &items)?;
+    Ok(item)
+}
+
+pub fn create_auto_card(title: &str, repo_path: &Path, origin: &str) -> Res<WorkItem> {
+    touch_caller_session();
+    create_auto_card_in(&state_dir(), title, repo_path, origin)
+}
+
+/// Remove a freshly auto-created card if `launch()` fails before attaching a run.
+pub fn rollback_auto_card_in(state: &Path, work_id: &str) {
+    let Ok(_guard) = crate::locks::acquire_state(state) else {
+        return;
+    };
+    let mut items = load_raw(state);
+    let before = items.len();
+    items.retain(|w| !(w.id == work_id && w.runs.is_empty()));
+    if items.len() != before {
+        let _ = save_raw(state, &items);
+    }
+}
+
+pub fn rollback_auto_card(work_id: &str) {
+    rollback_auto_card_in(&state_dir(), work_id);
+}
+
 pub fn on_run_started(work_id: &str, run: &Path, meta: &Value) {
     let state = state_dir();
     let Some(norm) = normalize_work_id(work_id) else {
@@ -16615,6 +16688,55 @@ mod tests {
 
         // 8) Empty stored caller -> returns None.
         assert_eq!(check("", Some("agy-new-conv"), None), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_and_rollback_auto_card_supports_auto_close_on_apply() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-auto-card-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let w1 = create_auto_card_in(&state, "修复登录超时", &repo, "manual").unwrap();
+        assert_eq!(w1.id, "W001");
+        assert_eq!(w1.title, "修复登录超时");
+        assert_eq!(w1.origin, "manual");
+        assert_eq!(w1.state, "ready");
+        assert!(!w1.needs_verify);
+        assert!(w1.owner.is_none());
+        assert!(!w1.has_open_closure(), "auto card must auto-close on apply/land");
+
+        let w2 = create_auto_card_in(&state, "自动挂卡写任务", &repo, "auto").unwrap();
+        assert_eq!(w2.id, "W002");
+        assert_eq!(w2.origin, "auto");
+
+        // Rollback removes W002 when it has no runs attached.
+        rollback_auto_card_in(&state, &w2.id);
+        let items = load_readonly_in(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "W001");
+
+        // Attach a run to W001 -> rollback must NOT delete it.
+        {
+            let _g = crate::locks::acquire_state(&state).unwrap();
+            let mut raw = load_raw(&state);
+            raw[0].runs.push("20261130-120000-r1".into());
+            save_raw(&state, &raw).unwrap();
+        }
+        rollback_auto_card_in(&state, &w1.id);
+        let after = load_readonly_in(&state);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, "W001");
+
+        // Empty title is rejected.
+        assert!(create_auto_card_in(&state, "   ", &repo, "manual").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
