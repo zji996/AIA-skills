@@ -8,13 +8,13 @@
 use crate::app::{App, FocusPane, Overlay};
 use crate::model::*;
 use crate::ui::{
-    bold_primary, build_colab_detail_lines, build_horiz_bar, colab_card_needed_height,
-    evaluate_window_outcome, format_eta_compact, format_iso_compact, format_quota_estimate_lines,
-    format_quota_updated, format_running_agy_proc, format_sparkline_axis, format_tokens_short,
-    inline_spark_text, muted, primary, push_indented_wrapped, push_wrapped,
-    render_colab_detail_card, render_quota_gauge_row, rounded_block, section_header,
-    short_pool_name, window_display_name, WindowEstimateOutcome, NARROW_BREAKPOINT, STATUS_FAILED,
-    STATUS_PENDING, STATUS_QUEUED, STATUS_RUNNING,
+    bold_primary, build_colab_detail_lines, build_gpu_detail_lines, build_horiz_bar,
+    compute_resource_panel_needed_height, evaluate_window_outcome, format_eta_compact,
+    format_iso_compact, format_quota_estimate_lines, format_quota_updated, format_running_agy_proc,
+    format_sparkline_axis, format_tokens_short, inline_spark_text, muted, primary,
+    push_indented_wrapped, push_wrapped, render_compute_resource_panel, render_quota_gauge_row,
+    rounded_block, section_header, short_pool_name, window_display_name, WindowEstimateOutcome,
+    NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED, STATUS_RUNNING,
 };
 use crate::ui_overview::summarize_7d_trend;
 use crate::width::{display_width, pad_left, pad_right, truncate, wrap_text};
@@ -51,19 +51,15 @@ pub(crate) fn render_quota_tab(frame: &mut Frame, app: &mut App, area: Rect) {
         render_quota_accounts_pane(frame, app, left_chunks[0], true);
         render_quota_7d_distribution_pane(frame, app, left_chunks[1]);
 
-        let right_area = if let Some(ref colab) = app.colab {
-            if cols[1].height >= 16 {
-                let h_colab = colab_card_needed_height(colab)
-                    .min((cols[1].height as usize).saturating_sub(14).max(4));
-                let split = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(h_colab as u16), Constraint::Min(12)])
-                    .split(cols[1]);
-                render_colab_detail_card(frame, app, split[0]);
-                split[1]
-            } else {
-                cols[1]
-            }
+        let compute_h = compute_resource_panel_needed_height(app, cols[1].width);
+        let right_area = if compute_h > 0 && cols[1].height >= 16 {
+            let h_compute = compute_h.min((cols[1].height as usize).saturating_sub(14).max(4));
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(h_compute as u16), Constraint::Min(12)])
+                .split(cols[1]);
+            render_compute_resource_panel(frame, app, split[0]);
+            split[1]
         } else {
             cols[1]
         };
@@ -852,10 +848,26 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
     } else {
         "未刷新".to_string()
     };
-    let title = format!(" {prefix}{name}{role_tag} 额度池与 24h 走势 · {upd} ");
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let full_title = format!(" {prefix}{name}{role_tag} 额度池与 24h 走势 · {upd} ");
+    let title = if display_width(&full_title) <= inner_w {
+        full_title
+    } else {
+        let short_role = if acct.active && is_auto_mode {
+            "（实盘）"
+        } else {
+            ""
+        };
+        let compact_title = format!(" {prefix}{name}{short_role} · 24h 走势 ({upd}) ");
+        if display_width(&compact_title) <= inner_w {
+            compact_title
+        } else {
+            format!(" {prefix}{name} · 24h 走势 ")
+        }
+    };
     let block = rounded_block(
         Line::from(Span::styled(
-            truncate(&title, area.width.saturating_sub(2) as usize),
+            truncate(&title, inner_w),
             if focused { bold_primary() } else { muted() },
         )),
         focused,
@@ -1116,17 +1128,22 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
 fn render_quota_7d_efficiency_pane(frame: &mut Frame, app: &App, area: Rect) {
     let days = &app.snapshot.analytics.daily_7d;
     let (merged_7d, median_s, pass_pct) = summarize_7d_trend(days);
-    let title = format!(
-        " 近 7 天交付效率走势（合入 {merged_7d} 单 · 派发→合入中位 {} · 一轮通过率 {}） ",
-        median_s
-            .map(|s| format_duration(Some(s)))
-            .unwrap_or_else(|| "-".to_string()),
-        pass_pct
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "-".to_string()),
-    );
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
+    let med_str = median_s
+        .map(|s| format_duration(Some(s)))
+        .unwrap_or_else(|| "-".to_string());
+    let pass_str = pass_pct
+        .map(|p| format!("{p}%"))
+        .unwrap_or_else(|| "-".to_string());
+    let full_title = format!(
+        " 近 7 天交付效率走势（合入 {merged_7d} 单 · 派发→合入中位 {med_str} · 一轮通过率 {pass_str}） "
+    );
+    let title = if display_width(&full_title) <= inner_w {
+        full_title
+    } else {
+        format!(" 近 7 天交付效率（合入 {merged_7d} 单 · 中位 {med_str} · 首轮 {pass_str}） ")
+    };
     let block = rounded_block(
         Line::from(Span::styled(truncate(&title, inner_w.max(8)), muted())),
         false,
@@ -1259,6 +1276,16 @@ fn render_quota_narrow_detail(
     let inner_h = area.height.saturating_sub(2) as usize;
 
     let mut out: Vec<Line<'static>> = Vec::new();
+    if let Some(ref gpu) = app.gpu {
+        out.push(section_header("GPU 算力"));
+        out.extend(build_gpu_detail_lines(
+            app,
+            gpu,
+            inner_w,
+            current_utc_epoch(),
+        ));
+        out.push(Line::raw(""));
+    }
     if let Some(ref colab) = app.colab {
         out.push(section_header("Colab 算力"));
         out.extend(build_colab_detail_lines(

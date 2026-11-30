@@ -12,13 +12,13 @@
 use crate::app::{App, OverviewAttentionEntry, OverviewFocus, Overlay, WorkRow};
 use crate::model::*;
 use crate::ui::{
-    bold_primary, build_colab_detail_lines, build_horiz_bar, colab_card_needed_height,
-    evaluate_window_outcome, format_eta_compact, format_quota_updated, format_reset_countdown_zh,
-    format_tokens_short, format_tree_prefix_wide, inline_spark_text, muted, primary,
-    quota_bar_color, render_colab_detail_card, render_quota_bar_spans, rounded_block,
-    run_glyph_color, short_pool_name, short_repo_display, work_item_glyph_color,
-    WindowEstimateOutcome, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
-    STATUS_RUNNING,
+    bold_primary, build_colab_detail_lines, build_gpu_detail_lines, build_horiz_bar,
+    compute_resource_panel_needed_height, evaluate_window_outcome, format_eta_compact,
+    format_quota_updated, format_reset_countdown_zh, format_tokens_short, format_tree_prefix_wide,
+    inline_spark_text, muted, primary, quota_bar_color, render_compute_resource_panel,
+    render_quota_bar_spans, rounded_block, run_glyph_color, short_pool_name, short_repo_display,
+    work_item_glyph_color, WindowEstimateOutcome, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING,
+    STATUS_QUEUED, STATUS_RUNNING,
 };
 use crate::width::{display_width, pad_left, pad_right, truncate};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -146,160 +146,160 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
         .count();
     let work_rows = app.overview_work_chain_rows();
     let deliveries = app.overview_delivery_entries();
+    let pulse = app.snapshot.effective_pulse();
 
-    // Left column dynamic height allocation (exact algorithm from spec):
-    let need_1: usize = if attention_entries.is_empty() {
-        3
+    // Left column 4-quadrant adaptive layout:
+    //   1. 需要关注 (1-line compact green strip when empty; bordered card when blocking items exist)
+    //   2. 工作表推进链 (primary top-left card, exact height to rows — zero empty void)
+    //   3. 正在运行与波次预估 (exact height to rows)
+    //   4. 最近交付 (moved to bottom-left, absorbs remaining height for 6-8+ lines)
+    let need_attn: usize = if attention_entries.is_empty() {
+        1
     } else {
         attention_entries.len() + 2
     };
-    let need_2: usize = if running_entries.is_empty() && dag_pending_count == 0 {
+    let has_work_footnote = pulse.work_timed > 0 || pulse.work_deferred > 0;
+    let need_work: usize = if work_rows.is_empty() {
+        3 + usize::from(has_work_footnote)
+    } else {
+        work_rows.len() + 2 + usize::from(has_work_footnote)
+    };
+    let need_run: usize = if running_entries.is_empty() && dag_pending_count == 0 {
         3
     } else {
         1 + running_entries.len() + 1 + 2 // col header + rows + queue note + borders
     };
-    let need_3: usize = work_rows.len().max(1) + 2 + 2; // rows + divider + timed/deferred footnote + borders
+    let min_deliv: usize = if h >= 22 { 8 } else if h >= 16 { 6 } else { 4 };
 
-    let (h1, h2, h3) = allocate_left_heights(h, need_1, need_2, need_3);
+    let (h_attn, h_work, h_run, h_deliv) =
+        allocate_left_4_heights(h, need_attn, need_work, need_run, min_deliv);
 
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(h1 as u16),
-            Constraint::Length(h2 as u16),
-            Constraint::Min(h3 as u16),
+            Constraint::Length(h_attn as u16),
+            Constraint::Length(h_work as u16),
+            Constraint::Length(h_run as u16),
+            Constraint::Min(h_deliv as u16),
         ])
         .split(cols[0]);
 
     render_attention_card(frame, app, &attention_entries, left_chunks[0]);
-    render_running_card(frame, app, &running_entries, dag_pending_count, left_chunks[1]);
-    render_work_chains_card(frame, app, &work_rows, left_chunks[2]);
+    render_work_chains_card(frame, app, &work_rows, left_chunks[1]);
+    render_running_card(frame, app, &running_entries, dag_pending_count, left_chunks[2]);
+    render_recent_deliveries_card(frame, app, &deliveries, left_chunks[3]);
 
-    // Right column dynamic height allocation: (optional Colab) + ④ 额度与消耗, ⑤ 代码量, ⑥ 最近交付
-    let right_area = if let Some(ref colab) = app.colab {
-        if cols[1].height >= 12 {
-            let h_colab = colab_card_needed_height(colab)
-                .min((cols[1].height as usize).saturating_sub(9).max(4));
-            let split = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(h_colab as u16), Constraint::Min(9)])
-                .split(cols[1]);
-            render_colab_detail_card(frame, app, split[0]);
-            split[1]
-        } else {
-            cols[1]
-        }
+    // Right column layout: (optional GPU + Colab compute panel) + 额度紧凑卡 + 代码量紧凑卡
+    let compute_h = compute_resource_panel_needed_height(app, cols[1].width);
+    let right_area = if compute_h > 0 && cols[1].height >= 12 {
+        let h_compute = compute_h.min((cols[1].height as usize).saturating_sub(9).max(4));
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(h_compute as u16), Constraint::Min(9)])
+            .split(cols[1]);
+        render_compute_resource_panel(frame, app, split[0]);
+        split[1]
     } else {
         cols[1]
     };
 
     let right_h = right_area.height as usize;
     let acct_count = app.snapshot.agy_accounts.accounts.len();
-    let need_4: usize = if acct_count == 0 {
-        4
+    // Active primary account expanded (1 header + 3 pool bars) + 1 folded backup line + divider + 2 7d summary + 2 borders
+    let need_quota: usize = if acct_count == 0 {
+        7
     } else {
-        acct_count * 4 + 3 + 2 // per account (1 header + 3 pool lines) + divider + 2 summary lines + borders
+        4 + usize::from(acct_count > 1) + 3 + 2
     };
     let need_lines: usize = if let Some(ref ls) = app.snapshot.line_stats {
         let repo_rows = match ls.total_lines.as_ref() {
             Some(tl) if !tl.by_repo.is_empty() => {
-                tl.by_repo.len().min(4) * 2 + usize::from(tl.by_repo.len() > 4)
+                let shown = tl.by_repo.len().min(6);
+                let over_cnt = tl
+                    .by_repo
+                    .iter()
+                    .take(6)
+                    .filter(|r| r.size_budget.is_some_and(|b| r.counts.code > b.limit()))
+                    .count();
+                shown + over_cnt + usize::from(tl.by_repo.len() > 6)
             }
-            Some(tl) if tl.counts.total > 0 => 2,
+            Some(tl) if tl.counts.total > 0 => 1,
             _ => 1,
         };
-        repo_rows + 1 + 2 // per-repo (existing + gate) + secondary change line + 2 borders
+        repo_rows + 1 + 2 // compact per-repo + exceeded alerts + secondary change line + 2 borders
     } else {
-        3 // compact loading/empty card + 2 borders
+        4 // compact loading/empty card + 2 borders
     };
-    let min_deliv: usize = if right_h >= 14 { 5 } else { 3 };
-    let (h4, h_lines, h5) = allocate_right_heights(right_h, need_4, need_lines, min_deliv);
+    let (h_quota, h_lines) = allocate_right_2_heights(right_h, need_quota, need_lines);
 
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(h4 as u16),
-            Constraint::Length(h_lines as u16),
-            Constraint::Min(h5 as u16),
+            Constraint::Length(h_quota as u16),
+            Constraint::Min(h_lines as u16),
         ])
         .split(right_area);
 
     render_quota_summary_card(frame, app, right_chunks[0]);
     render_line_stats_card(frame, app, right_chunks[1]);
-    render_recent_deliveries_card(frame, app, &deliveries, right_chunks[2]);
 }
 
-fn allocate_right_heights(
-    total_h: usize,
-    need_quota: usize,
-    need_lines: usize,
-    min_deliv: usize,
-) -> (usize, usize, usize) {
-    if need_quota + need_lines + min_deliv <= total_h {
-        let h_deliv = total_h.saturating_sub(need_quota + need_lines);
-        return (need_quota, need_lines, h_deliv);
+fn allocate_right_2_heights(total_h: usize, need_quota: usize, need_lines: usize) -> (usize, usize) {
+    if need_quota + need_lines <= total_h {
+        return (need_quota, total_h.saturating_sub(need_quota));
     }
+    let min_lines = need_lines.min(5).min(total_h / 2);
     let h_quota = need_quota
-        .min((total_h * 50 / 100).max(4))
-        .min(total_h.saturating_sub(min_deliv + 3).max(4))
+        .min(total_h.saturating_sub(min_lines).max(4))
         .min(total_h);
-    let rem = total_h.saturating_sub(h_quota);
-    let h_lines = need_lines
-        .min(rem.saturating_sub(min_deliv).max(3))
-        .min(rem);
-    let h_deliv = total_h.saturating_sub(h_quota + h_lines);
-    (h_quota, h_lines, h_deliv)
+    let h_lines = total_h.saturating_sub(h_quota);
+    (h_quota, h_lines)
 }
 
-/// Dynamic 3-card height donation algorithm for the left column of `1 总览`.
-/// Empty cards stay strictly at 3 rows; surplus height goes entirely to ③ 工作表推进链.
-pub(crate) fn allocate_left_heights(
+/// Dynamic 4-slot height allocation for the left column of `1 总览`:
+/// Attention (1-line green strip when empty) -> WorkChains -> Running -> Recent Deliveries.
+/// Eliminates empty-box voids by sizing top cards strictly to actual rows and donating surplus to Deliveries.
+pub(crate) fn allocate_left_4_heights(
     total_h: usize,
-    need_1: usize,
-    need_2: usize,
-    need_3: usize,
-) -> (usize, usize, usize) {
-    if need_1 + need_2 + need_3 <= total_h {
-        let h1 = need_1;
-        let h2 = need_2;
-        let h3 = total_h.saturating_sub(h1 + h2);
-        return (h1, h2, h3);
+    need_attn: usize,
+    need_work: usize,
+    need_run: usize,
+    min_deliv: usize,
+) -> (usize, usize, usize, usize) {
+    if need_attn + need_work + need_run + min_deliv <= total_h {
+        let h_deliv = total_h.saturating_sub(need_attn + need_work + need_run);
+        return (need_attn, need_work, need_run, h_deliv);
     }
-    let mut h1 = if need_1 <= 3 {
-        need_1
+    let budget_top = total_h.saturating_sub(min_deliv);
+    let mut h_attn = if need_attn <= 1 {
+        need_attn.min(budget_top)
     } else {
-        need_1.min((total_h * 28 / 100).max(5))
+        need_attn.min((budget_top * 25 / 100).max(4))
     };
-    let mut h2 = if need_2 <= 3 {
-        need_2
+    let mut h_work = if need_work <= 4 {
+        need_work.min(budget_top.saturating_sub(h_attn))
     } else {
-        need_2.min((total_h * 32 / 100).max(5))
+        need_work.min((budget_top * 40 / 100).max(5))
     };
-    let mut h3 = total_h.saturating_sub(h1 + h2);
-    if h3 < 6 && total_h >= 12 {
-        let mut deficit = 6 - h3;
-        let s1 = h1.saturating_sub(5);
-        let s2 = h2.saturating_sub(5);
-        let avail = s1 + s2;
-        if let Some(share1) = (deficit * s1).checked_div(avail) {
-            let take1 = share1.min(s1);
-            let take2 = (deficit - take1).min(s2);
-            h1 -= take1;
-            h2 -= take2;
-            deficit = deficit.saturating_sub(take1 + take2);
-            if deficit > 0 && h1 > 5 {
-                let extra = deficit.min(h1 - 5);
-                h1 -= extra;
-                deficit -= extra;
-            }
-            if deficit > 0 && h2 > 5 {
-                let extra = deficit.min(h2 - 5);
-                h2 -= extra;
-            }
+    let mut h_run = if need_run <= 3 {
+        need_run.min(budget_top.saturating_sub(h_attn + h_work))
+    } else {
+        need_run.min((budget_top * 35 / 100).max(5))
+    };
+    // Trim excess if top 3 exceed budget_top
+    while h_attn + h_work + h_run > budget_top {
+        if h_work > 4 && h_work >= h_run && h_work >= h_attn {
+            h_work -= 1;
+        } else if h_run > 4 && h_run >= h_attn {
+            h_run -= 1;
+        } else if h_attn > 3 {
+            h_attn -= 1;
+        } else {
+            break;
         }
-        h3 = total_h.saturating_sub(h1 + h2);
     }
-    (h1, h2, h3)
+    let h_deliv = total_h.saturating_sub(h_attn + h_work + h_run);
+    (h_attn, h_work, h_run, h_deliv)
 }
 
 fn render_attention_card(
@@ -311,6 +311,40 @@ fn render_attention_card(
     let focused =
         app.overview_focus == OverviewFocus::Attention && matches!(app.overlay, Overlay::None);
     let pulse = app.snapshot.effective_pulse();
+
+    // Compact 1-line green strip when there are zero blocking attention items.
+    if entries.is_empty() && area.height <= 2 {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let w = area.width as usize;
+        let ok_msg = "✓ 需要关注：等你 0 · 待主控 0（当前无阻塞）";
+        let line = if focused {
+            Line::from(vec![
+                Span::styled(
+                    "▎",
+                    Style::default()
+                        .fg(STATUS_RUNNING)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    truncate(ok_msg, w.saturating_sub(2)),
+                    Style::default()
+                        .fg(STATUS_RUNNING)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])
+        } else {
+            Line::from(Span::styled(
+                truncate(&format!(" {ok_msg}"), w),
+                Style::default().fg(STATUS_RUNNING),
+            ))
+        };
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
     let title_str = format!(
         " 需要关注 (等你 {} · 待主控 {}) ",
         pulse.owner_open, pulse.controller_pending
@@ -395,7 +429,7 @@ fn render_attention_card(
             OverviewAttentionEntry::PendingRun { repo_idx, run_idx } => {
                 let r = &app.snapshot.repos[*repo_idx].runs[*run_idx];
                 let (glyph, col) = run_glyph_color(r);
-                let short_repo = short_repo_display(&r.repo_path, &r.repo_label);
+                let short_repo = r.display_repo_name();
                 let wid_tag = app
                     .snapshot
                     .work_id_for_run(r)
@@ -444,7 +478,7 @@ fn render_attention_card(
             OverviewAttentionEntry::StaleFold { count } => {
                 let arrow = if app.overview_stale_expanded { "▾" } else { "▸" };
                 let txt = format!(
-                    "{arrow} 更早陈旧待处理 {count} 条（静默 >24h，Space 展开或按 1 查看）"
+                    "{arrow} 更早陈旧待处理 {count} 条（静默 >24h，Space 展开或按 2 查看）"
                 );
                 style_overview_row(&txt, Color::DarkGray, is_sel, inner_w)
             }
@@ -585,7 +619,7 @@ fn render_running_card(
         let r = &app.snapshot.repos[ri].runs[rj];
         let is_sel = focused && idx == sel;
         let (glyph, col) = run_glyph_color(r);
-        let short_repo = short_repo_display(&r.repo_path, &r.repo_label);
+        let short_repo = r.display_repo_name();
         let elapsed = format_duration(r.elapsed_seconds.or(r.age_seconds));
         let eta = r
             .eta_badge()
@@ -685,7 +719,7 @@ fn render_running_card(
 
     if show_footer {
         let footer = if dag_pending > 0 {
-            format!("待续派 {dag_pending} 项（按 1 查看续派队列）")
+            format!("待续派 {dag_pending} 项（按 2 查看续派队列）")
         } else if pulse.queued_runs > 0 {
             format!("容量排队 {} 项 · 无待触发续派", pulse.queued_runs)
         } else {
@@ -711,17 +745,22 @@ fn render_work_chains_card(
     let wc = app.snapshot.work_counts();
     let we = &app.snapshot.eta.work;
 
-    let mut tparts = vec![format!("推进 {} 项", wc.active_pool())];
-    if we.write_chains > 0 {
-        tparts.push(format!("{} 条活跃链", we.write_chains));
-    }
-    if !we.dev_wall_range.is_empty() {
-        tparts.push(format!("剩余 {}", we.dev_wall_range));
-    }
-    if let Some(ref cl) = we.earliest_finish_p50_clock {
-        tparts.push(format!("活跃链预计 {cl}"));
-    }
-    let title_str = format!(" 工作表推进链 ({}) ", tparts.join(" · "));
+    let active_pool = wc.active_pool();
+    let title_str = if active_pool == 0 {
+        " 工作表推进链 (推进 0 项 · 空闲) ".to_string()
+    } else {
+        let mut tparts = vec![format!("推进 {active_pool} 项")];
+        if we.write_chains > 0 {
+            tparts.push(format!("{} 条活跃链", we.write_chains));
+        }
+        if !we.dev_wall_range.is_empty() {
+            tparts.push(format!("剩余 {}", we.dev_wall_range));
+        }
+        if let Some(ref cl) = we.earliest_finish_p50_clock {
+            tparts.push(format!("活跃链预计 {cl}"));
+        }
+        format!(" 工作表推进链 ({}) ", tparts.join(" · "))
+    };
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
 
@@ -734,7 +773,7 @@ fn render_work_chains_card(
     );
 
     let has_footnote = pulse.work_timed > 0 || pulse.work_deferred > 0;
-    let foot_h = usize::from(has_footnote && inner_h >= 3);
+    let foot_h = usize::from(has_footnote && inner_h >= 2);
     let list_h = inner_h.saturating_sub(foot_h);
 
     if rows.is_empty() {
@@ -744,7 +783,7 @@ fn render_work_chains_card(
             let mut lines = vec![Line::from(Span::styled(
                 truncate(
                     &format!(
-                        " 当前无推进中工作链（共完成 {} 项，按 1 查看工作表）",
+                        " 当前无推进中工作链（共完成 {} 项，按 2 查看工作表）",
                         wc.done_total
                     ),
                     inner_w,
@@ -829,10 +868,15 @@ fn render_work_chains_card(
             txt.push_str(&pad_right(&truncate(&w.repo_label, repo_w), repo_w));
             txt.push(' ');
         }
+        let state_badge = app
+            .snapshot
+            .work_stage_tag(w)
+            .map(RunStage::bracketed)
+            .unwrap_or_else(|| w.state_badge());
         txt.push_str(&format!(
             "{} {} {}",
             pad_right(&truncate(w.display_title(), title_w), title_w),
-            pad_right(w.state_badge(), state_w),
+            pad_right(state_badge, state_w),
             truncate(&status_full, status_w),
         ));
         lines.push(style_overview_row(
@@ -868,7 +912,7 @@ fn build_timed_deferred_footnote(app: &App, inner_w: usize) -> Line<'static> {
             None => parts.push(format!("暂缓 {} 项", pulse.work_deferred)),
         }
     }
-    let txt = format!(" 另有 {}（不入 ETA）→ 按 1 详", parts.join(" · "));
+    let txt = format!(" 另有 {}（不入 ETA）→ 按 2 详", parts.join(" · "));
     Line::from(Span::styled(truncate(&txt, inner_w), muted()))
 }
 
@@ -922,7 +966,9 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
         let is_auto_mode = agy.auto_switch.enabled;
         let mut sorted: Vec<&AgyAccountItem> = agy.accounts.iter().collect();
         sorted.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
-        for acct in sorted {
+        // Overview quota card expands only the primary active account; backup accounts fold into 1 compact line
+        // (`备用: gui 7% · jzy 21%`), keeping full multi-account gauges on `3 额度`.
+        if let Some(&acct) = sorted.first() {
             let acct_procs = agy
                 .running_agy
                 .iter()
@@ -1008,6 +1054,9 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
                 lines.push(Line::from(Span::styled("  额度未刷新（按 Q 刷新）", muted())));
             }
         }
+        if sorted.len() > 1 {
+            lines.push(build_backup_accounts_compact_line(app, &sorted[1..], inner_w));
+        }
     }
 
     // Compact 7d purpose + 7d efficiency summary at bottom of card ④
@@ -1047,6 +1096,71 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
+fn build_backup_accounts_compact_line(
+    app: &App,
+    backups: &[&AgyAccountItem],
+    inner_w: usize,
+) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = vec![Span::styled("备用: ", muted())];
+    let mut used = display_width("备用: ");
+    for (idx, acct) in backups.iter().enumerate() {
+        if idx > 0 {
+            if used + 3 >= inner_w {
+                break;
+            }
+            spans.push(Span::styled(" · ", muted()));
+            used += 3;
+        }
+        let disp = acct.display_name(app.is_account_revealed(&acct.id));
+        let short_id = disp
+            .trim_end_matches('…')
+            .split('@')
+            .next()
+            .unwrap_or(&disp);
+        let (chip, color) = if let Some(q) = &acct.quota {
+            if q.identity_mismatch {
+                (format!("{short_id} ⚠"), STATUS_PENDING)
+            } else if q.ok && !q.entries.is_empty() {
+                let entry = q
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.window != "fiveHour" && e.pool.to_ascii_lowercase().contains("gemini")
+                    })
+                    .or_else(|| q.entries.iter().find(|e| e.window != "fiveHour"))
+                    .or_else(|| q.entries.first())
+                    .unwrap();
+                let pct = (entry.remaining_pct_x100 + 50) / 100;
+                (
+                    format!("{short_id} {pct}%"),
+                    quota_bar_color(entry.remaining_pct_x100),
+                )
+            } else {
+                (format!("{short_id} --"), Color::DarkGray)
+            }
+        } else {
+            (format!("{short_id} --"), Color::DarkGray)
+        };
+        let rem = inner_w.saturating_sub(used);
+        if rem < 3 {
+            break;
+        }
+        let clipped = truncate(&chip, rem);
+        used += display_width(&clipped);
+        let style = if color == Color::DarkGray {
+            muted()
+        } else {
+            Style::default().fg(color)
+        };
+        spans.push(Span::styled(clipped, style));
+    }
+    let hint = "  (按 3 详)";
+    if used + display_width(hint) <= inner_w {
+        spans.push(Span::styled(hint, muted()));
+    }
+    Line::from(spans)
+}
+
 /// Format a line count using thousands abbreviations (`542k`, `62.3k`, `1.2M`, `850`).
 pub(crate) fn format_lines_k(n: u64) -> String {
     if n < 1_000 {
@@ -1076,39 +1190,78 @@ pub(crate) fn format_lines_k(n: u64) -> String {
     }
 }
 
-fn build_repo_existing_line(
+fn build_compact_repo_line(
     label: Option<(&str, usize)>,
     counts: &TotalLineCounts,
+    size_budget: Option<RepoSizeBudget>,
     inner_w: usize,
     indent: &str,
 ) -> Line<'static> {
     let head_part = match label {
         Some((name, repo_w)) => {
             let rname = pad_right(&truncate(name, 14), repo_w);
-            format!("{indent}{rname}  现有 {}", format_lines_k(counts.code))
+            format!("{indent}{rname}  {}", format_lines_k(counts.code))
         }
         None => format!("{indent}现有 {}", format_lines_k(counts.code)),
     };
     let tail_part = format!(
-        "（测试 {} · 文档 {}）",
+        " (测{} 文{})",
         format_lines_k(counts.test),
         format_lines_k(counts.docs),
     );
+    // Optional inline remaining gate budget when under limit (exceeded repos get a dedicated bold red line below).
+    let gate_inline = match size_budget {
+        Some(budget) if counts.code <= budget.limit() => {
+            let rem = budget.limit().saturating_sub(counts.code);
+            let style = if budget.prod_allowance > 0
+                && rem.saturating_mul(5) <= budget.prod_allowance
+            {
+                Style::default().fg(STATUS_PENDING)
+            } else {
+                Style::default().fg(STATUS_RUNNING)
+            };
+            Some((format!(" · 剩{}", format_lines_k(rem)), style))
+        }
+        _ => None,
+    };
+
     let head_w = display_width(&head_part);
-    if head_w + display_width(&tail_part) <= inner_w {
-        Line::from(vec![
-            Span::styled(head_part, bold_primary()),
-            Span::styled(tail_part, muted()),
-        ])
-    } else if head_w < inner_w {
-        let rem_w = inner_w - head_w;
-        Line::from(vec![
-            Span::styled(head_part, bold_primary()),
-            Span::styled(truncate(&tail_part, rem_w), muted()),
-        ])
-    } else {
-        Line::from(Span::styled(truncate(&head_part, inner_w), bold_primary()))
+    let tail_w = display_width(&tail_part);
+    let mut spans = vec![Span::styled(
+        truncate(&head_part, inner_w),
+        bold_primary(),
+    )];
+    let used = head_w.min(inner_w);
+    if used < inner_w {
+        let gate_w = gate_inline
+            .as_ref()
+            .map(|(t, _)| display_width(t))
+            .unwrap_or(0);
+        if used + tail_w + gate_w <= inner_w {
+            spans.push(Span::styled(tail_part, muted()));
+            if let Some((gt, gs)) = gate_inline {
+                spans.push(Span::styled(gt, gs));
+            }
+        } else if let Some((gt, gs)) = gate_inline {
+            let avail_tail = inner_w.saturating_sub(used + gate_w);
+            if avail_tail >= 6 {
+                spans.push(Span::styled(truncate(&tail_part, avail_tail), muted()));
+            }
+            let cur_w: usize = spans.iter().map(|s| display_width(&s.content)).sum();
+            let rem_gate = inner_w.saturating_sub(cur_w);
+            if rem_gate >= 3 {
+                spans.push(Span::styled(truncate(&gt, rem_gate), gs));
+            }
+        } else if used + tail_w <= inner_w {
+            spans.push(Span::styled(tail_part, muted()));
+        } else {
+            let rem_w = inner_w - used;
+            if rem_w >= 4 {
+                spans.push(Span::styled(truncate(&tail_part, rem_w), muted()));
+            }
+        }
     }
+    Line::from(spans)
 }
 
 fn build_size_gate_line(
@@ -1116,88 +1269,36 @@ fn build_size_gate_line(
     size_budget: Option<RepoSizeBudget>,
     inner_w: usize,
     indent: &str,
-) -> Line<'static> {
-    match size_budget {
-        Some(budget) => {
-            let limit = budget.limit();
-            if code > limit {
-                // Exceeded gate: N = current code - baseline (lines to trim back to baseline).
-                let need = code.saturating_sub(budget.prod_baseline);
-                let full = format!(
-                    "{indent}  ⚠ 需要整理 {} 行（超门禁线 {}，基线 {}）",
-                    format_lines_k(need),
-                    format_lines_k(limit),
-                    format_lines_k(budget.prod_baseline),
-                );
-                let text = if display_width(&full) <= inner_w {
-                    full
-                } else {
-                    let compact = format!(
-                        "{indent}  ⚠ 需要整理 {} 行（线 {}）",
-                        format_lines_k(need),
-                        format_lines_k(limit),
-                    );
-                    truncate(&compact, inner_w)
-                };
-                Line::from(Span::styled(
-                    text,
-                    Style::default()
-                        .fg(STATUS_FAILED)
-                        .add_modifier(Modifier::BOLD),
-                ))
-            } else {
-                let rem = limit.saturating_sub(code);
-                let prefix = format!(
-                    "{indent}  门禁 基线 {} + 余量 {} = {} · ",
-                    format_lines_k(budget.prod_baseline),
-                    format_lines_k(budget.prod_allowance),
-                    format_lines_k(limit),
-                );
-                let rem_part = format!("还剩 {}", format_lines_k(rem));
-                let rem_style = if budget.prod_allowance > 0
-                    && rem.saturating_mul(5) <= budget.prod_allowance
-                {
-                    Style::default().fg(STATUS_PENDING)
-                } else {
-                    Style::default().fg(STATUS_RUNNING)
-                };
-                if display_width(&prefix) + display_width(&rem_part) <= inner_w {
-                    Line::from(vec![
-                        Span::styled(prefix, muted()),
-                        Span::styled(rem_part, rem_style),
-                    ])
-                } else {
-                    let compact_prefix = format!(
-                        "{indent}  门禁 {}+{}={} · ",
-                        format_lines_k(budget.prod_baseline),
-                        format_lines_k(budget.prod_allowance),
-                        format_lines_k(limit),
-                    );
-                    let compact_rem = format!("剩 {}", format_lines_k(rem));
-                    if display_width(&compact_prefix) + display_width(&compact_rem) <= inner_w {
-                        Line::from(vec![
-                            Span::styled(compact_prefix, muted()),
-                            Span::styled(compact_rem, rem_style),
-                        ])
-                    } else {
-                        Line::from(Span::styled(
-                            truncate(&format!("{compact_prefix}{compact_rem}"), inner_w),
-                            muted(),
-                        ))
-                    }
-                }
-            }
-        }
-        None => {
-            let full = format!("{indent}  未设门禁 · delegate lines baseline");
-            let text = if display_width(&full) <= inner_w {
-                full
-            } else {
-                truncate(&format!("{indent}  delegate lines baseline"), inner_w)
-            };
-            Line::from(Span::styled(text, muted()))
-        }
+) -> Option<Line<'static>> {
+    let budget = size_budget?;
+    let limit = budget.limit();
+    if code <= limit {
+        return None;
     }
+    // Exceeded gate: N = current code - baseline (lines to trim back to baseline).
+    let need = code.saturating_sub(budget.prod_baseline);
+    let full = format!(
+        "{indent}  ⚠ 需要整理 {} 行（超门禁线 {}，基线 {}）",
+        format_lines_k(need),
+        format_lines_k(limit),
+        format_lines_k(budget.prod_baseline),
+    );
+    let text = if display_width(&full) <= inner_w {
+        full
+    } else {
+        let compact = format!(
+            "{indent}  ⚠ 需要整理 {} 行（线 {}）",
+            format_lines_k(need),
+            format_lines_k(limit),
+        );
+        truncate(&compact, inner_w)
+    };
+    Some(Line::from(Span::styled(
+        text,
+        Style::default()
+            .fg(STATUS_FAILED)
+            .add_modifier(Modifier::BOLD),
+    )))
 }
 
 fn build_change_footer_line(ls: &LineStatsSnapshot, inner_w: usize, indent: &str) -> Line<'static> {
@@ -1225,34 +1326,36 @@ fn build_line_stats_lines(ls: &LineStatsSnapshot, inner_w: usize, indent: &str) 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(12);
     match ls.total_lines.as_ref() {
         Some(tl) if !tl.by_repo.is_empty() => {
-            let shown: Vec<&RepoTotalLines> = tl.by_repo.iter().take(4).collect();
+            let shown: Vec<&RepoTotalLines> = tl.by_repo.iter().take(6).collect();
             let repo_w = shown
                 .iter()
                 .map(|r| display_width(&r.repo).min(14))
                 .max()
                 .unwrap_or(4);
             for r in &shown {
-                lines.push(build_repo_existing_line(
+                lines.push(build_compact_repo_line(
                     Some((&r.repo, repo_w)),
                     &r.counts,
-                    inner_w,
-                    indent,
-                ));
-                lines.push(build_size_gate_line(
-                    r.counts.code,
                     r.size_budget,
                     inner_w,
                     indent,
                 ));
+                if let Some(alert_line) = build_size_gate_line(
+                    r.counts.code,
+                    r.size_budget,
+                    inner_w,
+                    indent,
+                ) {
+                    lines.push(alert_line);
+                }
             }
-            if tl.by_repo.len() > 4 {
-                let more = format!("{indent}… 其余 {} 仓", tl.by_repo.len() - 4);
+            if tl.by_repo.len() > 6 {
+                let more = format!("{indent}… 其余 {} 仓", tl.by_repo.len() - 6);
                 lines.push(Line::from(Span::styled(truncate(&more, inner_w), muted())));
             }
         }
         Some(tl) if tl.counts.total > 0 => {
-            lines.push(build_repo_existing_line(None, &tl.counts, inner_w, indent));
-            lines.push(build_size_gate_line(tl.counts.code, None, inner_w, indent));
+            lines.push(build_compact_repo_line(None, &tl.counts, None, inner_w, indent));
         }
         _ => {
             lines.push(Line::from(Span::styled(
@@ -1589,12 +1692,12 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
                     format!(
                         "  ◆ {} {} {}",
                         r.state_badge(),
-                        short_repo_display(&r.repo_path, &r.repo_label),
+                        r.display_repo_name(),
                         r.display_name_with_round()
                     )
                 }
                 OverviewAttentionEntry::StaleFold { count } => {
-                    format!("  ▸ 更早陈旧待处理 {count} 条（按 1 展开）")
+                    format!("  ▸ 更早陈旧待处理 {count} 条（按 2 展开）")
                 }
             };
             lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
@@ -1652,7 +1755,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
             let txt = format!(
                 "  ● {} {} {}{remote_tag} ({elapsed} {eta})",
                 r.state_badge(),
-                short_repo_display(&r.repo_path, &r.repo_label),
+                r.display_repo_name(),
                 r.display_name_with_round()
             );
             lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
@@ -1714,6 +1817,37 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     lines.push(Line::raw(""));
+
+    // 远端/本地 GPU 算力（有状态时展示，无配置/不可达时静默隐藏）
+    if let Some(ref gpu) = app.gpu {
+        let hdr_style = if gpu.is_busy() {
+            Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD)
+        } else if gpu.stale {
+            Style::default().fg(STATUS_PENDING)
+        } else {
+            Style::default().fg(STATUS_QUEUED).add_modifier(Modifier::BOLD)
+        };
+        let hdr_txt = if gpu.is_busy() {
+            "▸ GPU 算力 · 计算中"
+        } else if gpu.stale {
+            "▸ GPU 算力 · 缓存旧"
+        } else {
+            "▸ GPU 算力 · 空闲"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(hdr_txt, inner_w),
+            hdr_style,
+        )));
+        lines.extend(build_gpu_detail_lines(
+            app,
+            gpu,
+            inner_w,
+            current_utc_epoch(),
+        ));
+        lines.push(Line::raw(""));
+    }
 
     // Colab 算力（有状态时展示，无安装/未授权时静默隐藏）
     if let Some(ref colab) = app.colab {
@@ -1797,7 +1931,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     let wrows = app.overview_work_chain_rows();
     if wrows.is_empty() {
         lines.push(Line::from(Span::styled(
-            truncate("  当前无推进中工作链（按 1 查看工作表）", inner_w),
+            truncate("  当前无推进中工作链（按 2 查看工作表）", inner_w),
             muted(),
         )));
     } else {
@@ -1882,7 +2016,8 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_change_footer_line, build_size_gate_line, find_entry_depletion_note, format_lines_k,
+        build_change_footer_line, build_compact_repo_line, build_size_gate_line,
+        find_entry_depletion_note, format_lines_k,
     };
     use crate::model::*;
 
@@ -1959,17 +2094,31 @@ mod tests {
             prod_baseline: 50_000,
             prod_allowance: 5_000,
         };
-        // Exact boundary (code == limit = 55,000): NOT exceeded, shows remaining 0.
-        let at_limit = build_size_gate_line(55_000, Some(budget), 64, "");
+        // Exact boundary (code == limit = 55,000): NOT exceeded, no alert line, inline remaining 0.
+        assert!(build_size_gate_line(55_000, Some(budget), 64, "").is_none());
+        let at_limit = build_compact_repo_line(
+            Some(("api", 6)),
+            &TotalLineCounts {
+                code: 55_000,
+                test: 2_000,
+                docs: 500,
+                total: 57_500,
+            },
+            Some(budget),
+            64,
+            "",
+        );
         let at_limit_str: String = at_limit.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(at_limit_str.contains("基线 50k + 余量 5k = 55k"), "{at_limit_str}");
-        assert!(at_limit_str.contains("还剩 0"), "{at_limit_str}");
+        assert!(at_limit_str.contains("剩0"), "{at_limit_str}");
         assert!(!at_limit_str.contains("需要整理"), "{at_limit_str}");
 
         // 1 line over limit (55,001 > 55,000): exceeded, need trim = 55,001 - 50,000 = 5,001 -> 5k.
-        let over = build_size_gate_line(55_001, Some(budget), 64, "");
+        let over = build_size_gate_line(55_001, Some(budget), 64, "").expect("exceeded alert");
         let over_str: String = over.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(over_str.contains("需要整理 5k 行"), "{over_str}");
+
+        // Unconfigured gate emits no redundant alert line.
+        assert!(build_size_gate_line(10_000, None, 64, "").is_none());
 
         // Negative 7d net change displays U+2212 minus sign.
         let mut ls = LineStatsSnapshot::default();

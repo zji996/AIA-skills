@@ -13,6 +13,10 @@ use delegate_tui::data::{
     discover_repos, home_dir, local_hms, parse_snapshot_json, state_dir, DelegateClient,
 };
 use delegate_tui::dump_html;
+use delegate_tui::gpu::{
+    load_gpu_state_from_file, spawn_gpu_worker, GpuCmd, GpuEvent, GPU_ACTIVE_POLL_SECS,
+    GPU_IDLE_POLL_SECS,
+};
 use delegate_tui::model::{AgyAccountsState, AppSnapshot, LineStatsSnapshot};
 use delegate_tui::ui;
 use ratatui::backend::CrosstermBackend;
@@ -962,7 +966,7 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
     let client = DelegateClient::discover(cli.delegate.clone());
     let delegate_bin = client.bin.clone();
 
-    let (mut snapshot, colab) = if let Some(snap_path) = &cli.snapshot {
+    let (mut snapshot, colab, gpu) = if let Some(snap_path) = &cli.snapshot {
         let raw = std::fs::read_to_string(snap_path)
             .map_err(|e| format!("failed to read snapshot `{}`: {e}", snap_path.display()))?;
         let snap = parse_snapshot_json(&raw, home.as_deref(), Some(&cwd))
@@ -972,7 +976,12 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
         } else {
             None
         };
-        (snap, colab)
+        let gpu = if env::var_os("DELEGATE_GPU_STATUS_FILE").is_some_and(|v| !v.is_empty()) {
+            load_gpu_state_from_file(home.as_deref())
+        } else {
+            None
+        };
+        (snap, colab, gpu)
     } else {
         let auto_discover = cli.repos.is_empty() && cli.root.is_none();
         let snap = if auto_discover {
@@ -987,7 +996,8 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
             client.collect_snapshot(&repos, home.as_deref(), Some(&cwd))
         };
         let colab = load_colab_state_from_file(home.as_deref());
-        (snap, colab)
+        let gpu = load_gpu_state_from_file(home.as_deref());
+        (snap, colab, gpu)
     };
 
     if cli.snapshot.is_none()
@@ -1002,6 +1012,7 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
     let mut app = App::new(snapshot, delegate_bin, cwd, cli.interval);
     app.show_all = cli.show_all;
     app.colab = colab;
+    app.gpu = gpu;
     if let Some(tab) = cli.tab {
         app.tab = tab;
     }
@@ -1072,7 +1083,8 @@ fn main() {
         cwd.clone(),
     );
     let (tx_quota, rx_quota, quota_handle) = spawn_quota_worker(quota_client);
-    let (tx_colab, rx_colab, colab_handle) = spawn_colab_worker(home);
+    let (tx_colab, rx_colab, colab_handle) = spawn_colab_worker(home.clone());
+    let (tx_gpu, rx_gpu, gpu_handle) = spawn_gpu_worker(home);
 
     let initial = AppSnapshot {
         refreshed_at: local_hms(),
@@ -1120,6 +1132,12 @@ fn main() {
     let mut colab_in_flight = true;
     let mut colab_unauthorized_silent = false;
     let _ = tx_colab.send(ColabCmd::Refresh { manual: false });
+    let mut last_gpu_refresh = Instant::now();
+    let mut gpu_in_flight = true;
+    let _ = tx_gpu.send(GpuCmd::Refresh {
+        manual: false,
+        snapshot_hosts: Vec::new(),
+    });
     let mut was_on_overview = false;
     let mut terminal_focused = true;
     let mut print_on_exit: Option<String> = None;
@@ -1291,6 +1309,52 @@ fn main() {
                         Err(err) => app.set_toast(format!("Colab 停机失败 ({label})：{err}")),
                     }
                     app.dirty = true;
+                }
+            }
+        }
+
+        // Sparse background GPU polling (30s with active remoteExec / 300s idle; never blocks render).
+        let gpu_interval = if app.has_active_remote_exec() {
+            Duration::from_secs(GPU_ACTIVE_POLL_SECS)
+        } else {
+            Duration::from_secs(GPU_IDLE_POLL_SECS)
+        };
+        if !gpu_in_flight && last_gpu_refresh.elapsed() >= gpu_interval {
+            gpu_in_flight = true;
+            app.gpu_refreshing = true;
+            last_gpu_refresh = Instant::now();
+            let _ = tx_gpu.send(GpuCmd::Refresh {
+                manual: false,
+                snapshot_hosts: app.snapshot_remote_hosts(),
+            });
+        }
+
+        // Drain completed GPU worker events without blocking UI.
+        while let Ok(gev) = rx_gpu.try_recv() {
+            match gev {
+                GpuEvent::Refreshed {
+                    state,
+                    manual,
+                    error,
+                } => {
+                    gpu_in_flight = false;
+                    app.gpu_refreshing = false;
+                    last_gpu_refresh = Instant::now();
+                    if app.gpu != state {
+                        app.gpu = state;
+                        app.dirty = true;
+                    } else if manual {
+                        app.dirty = true;
+                    }
+                    if manual && app.colab.is_none() {
+                        if let Some(err) = error {
+                            if app.gpu.is_some() {
+                                app.set_toast(format!("GPU 刷新失败（沿用缓存）：{err}"));
+                            }
+                        } else if app.gpu.is_some() {
+                            app.set_toast("GPU 状态已刷新");
+                        }
+                    }
                 }
             }
         }
@@ -1494,6 +1558,15 @@ fn main() {
                                     last_colab_refresh = Instant::now();
                                     let _ = tx_colab.send(ColabCmd::Refresh { manual: false });
                                 }
+                                if !gpu_in_flight {
+                                    gpu_in_flight = true;
+                                    app.gpu_refreshing = true;
+                                    last_gpu_refresh = Instant::now();
+                                    let _ = tx_gpu.send(GpuCmd::Refresh {
+                                        manual: false,
+                                        snapshot_hosts: app.snapshot_remote_hosts(),
+                                    });
+                                }
                                 app.set_toast("刷新中…");
                                 last_refresh = Instant::now();
                             }
@@ -1579,8 +1652,26 @@ fn main() {
                                     last_colab_refresh = Instant::now();
                                     let _ = tx_colab.send(ColabCmd::Refresh { manual: false });
                                 }
+                                if !gpu_in_flight {
+                                    gpu_in_flight = true;
+                                    app.gpu_refreshing = true;
+                                    last_gpu_refresh = Instant::now();
+                                    let _ = tx_gpu.send(GpuCmd::Refresh {
+                                        manual: false,
+                                        snapshot_hosts: app.snapshot_remote_hosts(),
+                                    });
+                                }
                             }
                             AppAction::RefreshColab => {
+                                if !gpu_in_flight {
+                                    gpu_in_flight = true;
+                                    app.gpu_refreshing = true;
+                                    last_gpu_refresh = Instant::now();
+                                    let _ = tx_gpu.send(GpuCmd::Refresh {
+                                        manual: true,
+                                        snapshot_hosts: app.snapshot_remote_hosts(),
+                                    });
+                                }
                                 if app.colab_stopping {
                                     app.set_toast("Colab 停机正在执行中…");
                                 } else if colab_in_flight {
@@ -1630,11 +1721,13 @@ fn main() {
     let _ = tx_worker.send(WorkerCmd::Shutdown);
     let _ = tx_quota.send(QuotaCmd::Shutdown);
     let _ = tx_colab.send(ColabCmd::Shutdown);
+    let _ = tx_gpu.send(GpuCmd::Shutdown);
     drop(_guard);
     // Avoid blocking exit if a slow subprocess is mid-flight; detach cleanly if needed.
     drop(worker_handle);
     drop(quota_handle);
     drop(colab_handle);
+    drop(gpu_handle);
     if let Some(cmd) = print_on_exit {
         println!("{cmd}");
     }

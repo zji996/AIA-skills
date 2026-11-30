@@ -7,6 +7,7 @@ use crate::colab::{
     format_relative_iso, ColabCapsuleKind, ColabIdleAlert, ColabIdleReason, ColabState,
 };
 use crate::data::read_work_brief_markdown;
+use crate::gpu::{format_gpu_capsule_candidates, GpuState};
 use crate::markdown::render_markdown;
 use crate::model::*;
 use crate::ui_overview::render_overview_pane;
@@ -116,8 +117,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
 fn format_alert_message_for_tab(alert: &ActiveAlertItem, tab: ViewTab) -> String {
     let cur_tab_num: u8 = match tab {
-        ViewTab::Work => 1,
-        ViewTab::Overview => 2,
+        ViewTab::Overview => 1,
+        ViewTab::Work => 2,
         ViewTab::Quota => 3,
         ViewTab::Events => 4,
     };
@@ -131,7 +132,7 @@ fn format_alert_message_for_tab(alert: &ActiveAlertItem, tab: ViewTab) -> String
         alert.message.as_str()
     };
     if tab == ViewTab::Work && alert.target_id.is_some() {
-        format!("{stripped}（按 1 定位）")
+        format!("{stripped}（按 2 定位）")
     } else {
         stripped.to_string()
     }
@@ -316,15 +317,37 @@ pub(crate) fn rounded_block<'a>(title: Line<'a>, focused: bool) -> Block<'a> {
         .border_style(border_style)
 }
 
-/// Build the unified 4-tab strip (`1 工作 / 2 总览 / 3 额度 / 4 事件`) used across all
+/// Build the unified 4-tab strip (`1 总览 / 2 工作 / 3 额度 / 4 事件`) used across all
 /// 4 pages so the top bar never jumps or changes structure when switching views.
 fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<'static>> {
     let wide = width >= NARROW_BREAKPOINT;
     let active_style = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
     let work_active = app.snapshot.work_counts().active_pool();
 
+    let overview_label = {
+        let base = if wide { "1 总览" } else { "1总览" };
+        if pulse.p0_alert || pulse.owner_open > 0 {
+            format!(" {base}(!) ")
+        } else {
+            format!(" {base} ")
+        }
+    };
+    let overview_style = if app.tab == ViewTab::Overview {
+        active_style
+    } else if pulse.p0_alert {
+        Style::default()
+            .fg(STATUS_FAILED)
+            .add_modifier(Modifier::BOLD)
+    } else if pulse.owner_open > 0 {
+        Style::default()
+            .fg(STATUS_PENDING)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        muted()
+    };
+
     let work_label = {
-        let base = if wide { "1 工作" } else { "1工作" };
+        let base = if wide { "2 工作" } else { "2工作" };
         if pulse.owner_open > 0 && work_active > 0 {
             if wide {
                 format!(" {base}(等你{}·推进{}) ", pulse.owner_open, work_active)
@@ -346,28 +369,6 @@ fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<
     let work_style = if app.tab == ViewTab::Work {
         active_style
     } else if pulse.owner_open > 0 || pulse.pending_has_urgent {
-        Style::default()
-            .fg(STATUS_PENDING)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        muted()
-    };
-
-    let overview_label = {
-        let base = if wide { "2 总览" } else { "2总览" };
-        if pulse.p0_alert || pulse.owner_open > 0 {
-            format!(" {base}(!) ")
-        } else {
-            format!(" {base} ")
-        }
-    };
-    let overview_style = if app.tab == ViewTab::Overview {
-        active_style
-    } else if pulse.p0_alert {
-        Style::default()
-            .fg(STATUS_FAILED)
-            .add_modifier(Modifier::BOLD)
-    } else if pulse.owner_open > 0 {
         Style::default()
             .fg(STATUS_PENDING)
             .add_modifier(Modifier::BOLD)
@@ -405,8 +406,8 @@ fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<
         spans.push(Span::styled(" delegate ", active_style));
         spans.push(Span::raw(" "));
     }
-    spans.push(Span::styled(work_label, work_style));
     spans.push(Span::styled(overview_label, overview_style));
+    spans.push(Span::styled(work_label, work_style));
     spans.push(Span::styled(quota_label, quota_style));
     spans.push(Span::styled(events_label, events_style));
     spans
@@ -650,6 +651,26 @@ fn fit_colab_idle_capsule(colab: &ColabState, full: &str, max_w: usize) -> Optio
     None
 }
 
+fn top_bar_gpu_capsule(app: &App, max_w: usize) -> Option<(String, Style)> {
+    let gpu = app.gpu.as_ref()?;
+    if gpu.devices.is_empty() || max_w < 8 {
+        return None;
+    }
+    let text = format_gpu_capsule_candidates(gpu)
+        .into_iter()
+        .find(|cand| display_width(cand) <= max_w)?;
+    let style = if gpu.is_busy() {
+        Style::default()
+            .fg(STATUS_RUNNING)
+            .add_modifier(Modifier::BOLD)
+    } else if gpu.stale {
+        muted()
+    } else {
+        Style::default().fg(STATUS_QUEUED)
+    };
+    Some((text, style))
+}
+
 fn counts_prefix_width(items: &[(String, Style)], sep_w: usize) -> usize {
     if items.is_empty() {
         return 0;
@@ -860,6 +881,15 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                 }
             }
         }
+        // Optional ultra-compact GPU capsule on wide screens (>= 135 cols) when slack width remains.
+        // Appended strictly after Colab so Colab is never crowded out, and zero change when `app.gpu` is None.
+        if area.width >= 135 && app.gpu.is_some() {
+            let used_w = counts_prefix_width(&counts, sep_w);
+            let rem = avail_budget.saturating_sub(used_w + sep_w);
+            if let Some(gpu_item) = top_bar_gpu_capsule(app, rem) {
+                counts.push(gpu_item);
+            }
+        }
     }
 
     append_fitting_counts(&mut spans, area.width as usize, counts, sep, filter_badge);
@@ -988,11 +1018,23 @@ fn build_detail_lines(
             .add_modifier(Modifier::REVERSED | Modifier::BOLD),
         None => Style::default().add_modifier(Modifier::REVERSED),
     };
-    let mut head_spans = vec![
-        Span::styled(format!(" {} ", run.state_badge()), badge_style),
-        Span::raw(" "),
-        Span::styled(truncate(&run.run, width.saturating_sub(10)), bold_primary()),
-    ];
+    let mut head_spans = vec![Span::styled(format!(" {} ", run.state_badge()), badge_style)];
+    let mut head_prefix_w = display_width(&run.state_badge()) + 2;
+    if let Some(stage) = run.stage_tag() {
+        let st_col = run_stage_color(stage);
+        let tag = stage.bracketed();
+        head_prefix_w += 1 + display_width(tag);
+        head_spans.push(Span::raw(" "));
+        head_spans.push(Span::styled(
+            tag,
+            Style::default().fg(st_col).add_modifier(Modifier::BOLD),
+        ));
+    }
+    head_spans.push(Span::raw(" "));
+    head_spans.push(Span::styled(
+        truncate(&run.run, width.saturating_sub(head_prefix_w + 2)),
+        bold_primary(),
+    ));
     if run.applied {
         head_spans.push(Span::styled(
             format!(" ({})", run.applied_by.as_deref().unwrap_or("已合入")),
@@ -1430,12 +1472,17 @@ fn build_detail_lines(
             let style = if r.current { primary() } else { muted() };
             push_indented_wrapped(&mut out, "  - ", &header, width, style);
             if let Some(ref p) = r.path {
+                let fname = std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(p.as_str());
                 let stats = match (r.total_lines, r.total_chars) {
-                    (Some(l), Some(c)) => format!("（共 {l} 行 / {c} 字）"),
-                    (None, Some(c)) => format!("（共 {c} 字）"),
+                    (Some(l), Some(c)) => format!(" ({l} 行 / {c} 字)"),
+                    (None, Some(c)) => format!(" ({c} 字)"),
                     _ => String::new(),
                 };
-                push_indented_wrapped(&mut out, "    └ ", &format!("{p}{stats}"), width, muted());
+                push_indented_wrapped(&mut out, "    └ ", &format!("{fname}{stats}"), width, muted());
             }
         }
     }
@@ -1969,14 +2016,14 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             ViewTab::Work => {
                 if area.width >= NARROW_BREAKPOINT {
                     if app.selected_run().is_some() {
-                        " 1-4 切页  jk 选  ← 回工作  Enter 全文  d diff  a/c/s/p 命令  y 复制  u 在跑  / 过滤  ? 帮助  q 退出".to_string()
+                        " 1-4 切页  jk 选  ← 回工作  Enter 全文  d diff  a/c/s/p 命令  y 复制  l 泳道  u 在跑  / 过滤  ? 帮助  q 退出".to_string()
                     } else {
-                        " 1-4 切页  jk 选  →/Enter 展开运行  ← 收起  u 在跑  o 等你  x 已否  / 过滤  y 复制  ? 帮助  q 退出".to_string()
+                        " 1-4 切页  jk 选  →/Enter 展开/详情  ← 收起  l 泳道  u 在跑  o 等你  x 已否  / 过滤  y 复制  ? 帮助  q 退出".to_string()
                     }
                 } else if area.width >= COMPACT_BREAKPOINT {
-                    " 1-4切页 jk选 →/Enter展 ←收 d diff a/c/s/p u在跑 o等你 x已否 /滤 ?助 q退".to_string()
+                    " 1-4切页 jk选 →/Enter展 ←收 d diff l泳道 u在跑 o等你 x已否 /滤 ?助 q退".to_string()
                 } else {
-                    " ↑↓选 Enter展 i卡 u跑 o等 x否 1-4页 q退".to_string()
+                    " ↑↓选 Enter展 i卡 l泳 u跑 o等 x否 1-4页 q退".to_string()
                 }
             }
             ViewTab::Overview => {
@@ -2198,14 +2245,14 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
     frame.render_widget(block, modal);
 
     let rows = [
-        ("1–4 / [ ]", "切换 4 个标签页（工作 / 总览 / 额度 / 事件）"),
+        ("1–4 / [ ]", "切换 4 个标签页（总览 / 工作 / 额度 / 事件）"),
         ("↑↓ / j k / g G", "移动选择 / 滚动焦点区 / 跳顶跳底"),
         ("Tab / Shift+Tab", "切换焦点栏（总览在 4 张交互卡间循环）"),
         ("→ / ← / Space", "展开 / 收起工作项运行子行或折叠组（额度页展模型）"),
         ("Enter", "工作项展开运行 / 运行子行看全文 / 总览下钻（绝不写盘）"),
         ("/ / Esc", "过滤 / 清除过滤或关闭浮层"),
         ("y / r / Q", "复制推荐命令 / 刷新快照 / 刷新额度"),
-        ("u / o / x", "工作页筛选：仅看在跑 / 仅看等你 / 仅看已否"),
+        ("l / u / o / x", "工作页筛选：切仓库泳道 / 仅看在跑 / 仅看等你 / 仅看已否"),
         ("d / t / w / i", "运行子行 Diff / 跳运行子行 / 回父工作项 / 窄屏工作卡"),
         ("a / c / s / p", "运行子行：apply / clean / stop / reply（候选行 p 挑草稿）"),
         ("u / i / a / e", "额度页：手动切号 / 显隐全称 / 确认费率变化 / 展收已确认"),
@@ -2614,7 +2661,7 @@ fn render_event_detail_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     if !ev.run.is_empty() {
         let run_hint = if app.snapshot.find_run_by_id(&ev.run).is_some() {
-            format!("运行: {}（按 t/Enter 跳到「1 工作」）", ev.run)
+            format!("运行: {}（按 t/Enter 跳到「2 工作」）", ev.run)
         } else {
             format!("运行: {}（已清理 · delegate show {}）", ev.run, ev.run)
         };
@@ -2887,6 +2934,17 @@ fn render_candidate_detail_item(
 // ---------------------------------------------------------------------------
 // `2 工作` View: 54:46 Dual-Pane (Left Dependency Tree + Right Live Work Card)
 // ---------------------------------------------------------------------------
+
+pub(crate) fn run_stage_color(stage: RunStage) -> Color {
+    match stage {
+        RunStage::Scout => STATUS_QUEUED,
+        RunStage::Code => STATUS_RUNNING,
+        RunStage::Accept => STATUS_QUEUED,
+        RunStage::Review => STATUS_QUEUED,
+        RunStage::Rework => STATUS_PENDING,
+        RunStage::ReadyMerge => STATUS_PENDING,
+    }
+}
 
 fn work_bucket_color(bucket: WorkBucket) -> Option<Color> {
     match bucket {
@@ -3179,7 +3237,7 @@ fn render_fold_toggle_detail(
 fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane: bool) {
     let focused = (!dual_pane || app.focus == FocusPane::List) && matches!(app.overlay, Overlay::None);
     let compact = !dual_pane && area.width < COMPACT_BREAKPOINT;
-    let c = app.snapshot.work_counts();
+    let c = app.filtered_work_counts();
     let pulse = app.snapshot.effective_pulse();
     let active_pool = c.active_pool();
     let timed_or_def = c.timed + c.deferred;
@@ -3190,11 +3248,14 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
     };
     let work_eta_suffix = if !compact {
         let we = &app.snapshot.eta.work;
-        let clock = we
-            .earliest_finish_p50_clock
-            .as_deref()
-            .map(|cl| format!(" · 活跃链预计 {cl}"))
-            .unwrap_or_default();
+        let clock = if active_pool > 0 && app.work_repo_filter.is_none() {
+            we.earliest_finish_p50_clock
+                .as_deref()
+                .map(|cl| format!(" · 活跃链预计 {cl}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         if timed_or_def > 0 {
             format!(" · 定时/暂缓 {timed_or_def}{clock}")
         } else {
@@ -3231,18 +3292,52 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
 
-    if app.work_rows.is_empty() {
-        let block = rounded_block(
+    let multi_repo = app.available_work_repos().len() > 1;
+    let build_title_line = || -> Line<'static> {
+        let title_style = if focused { bold_primary() } else { muted() };
+        if let Some(ref lane) = app.work_repo_filter {
+            let pill = format!(" 泳道:{} ", truncate(lane, 14));
+            let pill_w = display_width(&pill);
+            let rem = inner_w.saturating_sub(pill_w + 1).max(6);
+            Line::from(vec![
+                Span::styled(
+                    pill,
+                    Style::default()
+                        .fg(STATUS_QUEUED)
+                        .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                ),
+                Span::styled(truncate(&mode_tag, rem), title_style),
+            ])
+        } else if !compact && multi_repo {
+            let hint = " 泳道:全部(l) ";
+            let hint_w = display_width(hint);
+            if display_width(&mode_tag) + hint_w <= inner_w {
+                Line::from(vec![
+                    Span::styled(mode_tag.clone(), title_style),
+                    Span::styled(hint, muted()),
+                ])
+            } else {
+                Line::from(Span::styled(
+                    truncate(&mode_tag, inner_w.max(8)),
+                    title_style,
+                ))
+            }
+        } else {
             Line::from(Span::styled(
                 truncate(&mode_tag, inner_w.max(8)),
-                if focused { bold_primary() } else { muted() },
-            )),
-            focused,
-        );
+                title_style,
+            ))
+        }
+    };
+
+    if app.work_rows.is_empty() {
+        let block = rounded_block(build_title_line(), focused);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let msg = if app.loading {
             "加载中…".to_string()
+        } else if let Some(ref lane) = app.work_repo_filter {
+            format!("泳道「{lane}」下暂无匹配工作项（按 l 切换泳道或 Esc 恢复全部）")
         } else if app.work_filter_mode == WorkFilterMode::RunningOnly {
             "当前没有正在运行的工作项或运行（按 u 或 Esc 恢复全部）".to_string()
         } else if app.work_filter_mode == WorkFilterMode::DroppedOnly {
@@ -3307,13 +3402,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
         String::new()
     };
 
-    let mut block = rounded_block(
-        Line::from(Span::styled(
-            truncate(&mode_tag, inner_w.max(8)),
-            if focused { bold_primary() } else { muted() },
-        )),
-        focused,
-    );
+    let mut block = rounded_block(build_title_line(), focused);
     if !scroll_hint.is_empty() {
         block = block.title_bottom(Line::from(Span::styled(scroll_hint, muted())));
     }
@@ -3409,10 +3498,12 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                 let live = app.snapshot.work_live_status(item);
                 let stale_info = app.snapshot.work_item_stale_info(item);
                 let tokens_total = app.snapshot.work_tokens_total(item);
+                let stage_tag = app.snapshot.work_stage_tag(item);
                 if compact {
                     render_work_item_compact(
                         item,
                         &live,
+                        stage_tag,
                         stale_info,
                         tokens_total,
                         *depth,
@@ -3426,6 +3517,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                     vec![render_work_item_wide(
                         item,
                         &live,
+                        stage_tag,
                         stale_info,
                         tokens_total,
                         *depth,
@@ -3602,6 +3694,34 @@ fn render_work_group_header(
     attached_downstream: usize,
     width: usize,
 ) -> Line<'static> {
+    if bucket == WorkBucket::Owner {
+        let badge = format!(" ◆ 待你拍板 {own_count} 条 ");
+        let badge_w = display_width(&badge);
+        let badge_style = Style::default()
+            .fg(STATUS_PENDING)
+            .add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        let rule_style = Style::default().fg(STATUS_PENDING);
+        if width <= badge_w + 1 {
+            return Line::from(Span::styled(truncate(&badge, width), badge_style));
+        }
+        let mut spans = vec![Span::raw(" "), Span::styled(badge, badge_style)];
+        let mut used = 1 + badge_w;
+        let hint = " Enter 查详情 ";
+        let hint_w = display_width(hint);
+        if used + hint_w + 3 <= width {
+            spans.push(Span::styled(hint, muted()));
+            used += hint_w;
+        } else if used + 1 < width {
+            spans.push(Span::raw(" "));
+            used += 1;
+        }
+        let rem = width.saturating_sub(used);
+        if rem > 0 {
+            spans.push(Span::styled("─".repeat(rem), rule_style));
+        }
+        return Line::from(spans);
+    }
+
     let style = match work_bucket_color(bucket) {
         Some(c) => Style::default().fg(c).add_modifier(Modifier::BOLD),
         None => muted().add_modifier(Modifier::BOLD),
@@ -3849,6 +3969,7 @@ fn dedup_stale_live_status(live_status: &str, has_stale_tag: bool) -> &str {
 fn render_work_item_wide(
     item: &WorkItem,
     live_status: &str,
+    stage_tag: Option<RunStage>,
     stale_info: Option<(u64, bool)>,
     tokens_total: Option<u64>,
     depth: usize,
@@ -3878,7 +3999,10 @@ fn render_work_item_wide(
     // Indent sits before ID and borrows width from the title column so state & live status stay aligned
     let title_w = cols.title_w.saturating_sub(tree_w).max(6);
     let title_col = pad_right(item.display_title(), title_w);
-    let state_col = pad_right(item.state_badge(), cols.state_w);
+    let state_label = stage_tag
+        .map(RunStage::bracketed)
+        .unwrap_or_else(|| item.state_badge());
+    let state_col = pad_right(state_label, cols.state_w);
 
     let extra_tag = if extra_deps > 0 {
         format!(" +{extra_deps}")
@@ -3959,9 +4083,15 @@ fn render_work_item_wide(
         return Line::from(spans);
     }
 
-    let state_style = match status_color {
-        Some(c) => Style::default().fg(c),
-        None => muted(),
+    let state_style = if let Some(stage) = stage_tag {
+        Style::default()
+            .fg(run_stage_color(stage))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        match status_color {
+            Some(c) => Style::default().fg(c),
+            None => muted(),
+        }
     };
     let title_style = if item.state == "done" {
         muted()
@@ -4205,12 +4335,30 @@ fn render_work_run_sub_row(
     let dur_w = if width >= 50 { 5 } else { 0 };
     let tok_w = tokens_w;
 
+    let run_stage = if is_historical_round {
+        None
+    } else {
+        run.stage_tag()
+    };
+
     let left_w = 2 + display_width(&tree_prefix) + 2;
     let right_w = (1 + stage_w)
         + if start_w > 0 { 1 + start_w } else { 0 }
         + if dur_w > 0 { 1 + dur_w } else { 0 }
         + if tok_w > 0 { 1 + tok_w } else { 0 };
-    let name_w = width.saturating_sub(left_w + right_w).max(6);
+    let raw_name_w = width.saturating_sub(left_w + right_w).max(6);
+    let est_tags_w = if extra_tags.is_empty() {
+        0
+    } else {
+        display_width(&format!(" [{}]", extra_tags.join(" ")))
+    };
+    let show_stage_pill = run_stage.is_some()
+        && (raw_name_w >= 32 || raw_name_w >= display_width(&name_base) + est_tags_w + 7);
+    let name_w = if show_stage_pill {
+        raw_name_w.saturating_sub(7).max(6)
+    } else {
+        raw_name_w
+    };
 
     let name_with_tags = if extra_tags.is_empty() {
         truncate(&name_base, name_w)
@@ -4248,10 +4396,15 @@ fn render_work_run_sub_row(
             Span::styled(" ", rev),
             Span::styled(tree_prefix, rev),
             Span::styled(format!("{glyph} "), rev_bold),
-            Span::styled(name_col, rev_bold),
-            Span::styled(" ", rev),
-            Span::styled(stage_col, rev),
         ];
+        if show_stage_pill {
+            if let Some(st) = run_stage {
+                spans.push(Span::styled(format!("{} ", st.bracketed()), rev_bold));
+            }
+        }
+        spans.push(Span::styled(name_col, rev_bold));
+        spans.push(Span::styled(" ", rev));
+        spans.push(Span::styled(stage_col, rev));
         if start_w > 0 {
             spans.push(Span::styled(" ", rev));
             spans.push(Span::styled(start_col, rev));
@@ -4289,10 +4442,20 @@ fn render_work_run_sub_row(
         Span::raw("  "),
         Span::styled(tree_prefix, muted()),
         Span::styled(format!("{glyph} "), state_style.add_modifier(Modifier::BOLD)),
-        Span::styled(name_col, name_style),
-        Span::raw(" "),
-        Span::styled(stage_col, state_style),
     ];
+    if show_stage_pill {
+        if let Some(st) = run_stage {
+            spans.push(Span::styled(
+                format!("{} ", st.bracketed()),
+                Style::default()
+                    .fg(run_stage_color(st))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    spans.push(Span::styled(name_col, name_style));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(stage_col, state_style));
     if start_w > 0 {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(start_col, muted()));
@@ -4322,6 +4485,7 @@ fn render_work_run_sub_row(
 fn render_work_item_compact(
     item: &WorkItem,
     live_status: &str,
+    stage_tag: Option<RunStage>,
     stale_info: Option<(u64, bool)>,
     tokens_total: Option<u64>,
     depth: usize,
@@ -4344,10 +4508,13 @@ fn render_work_item_compact(
         .filter(|&t| t > 0)
         .map(|t| format!("{} ", format_tokens_short(t)))
         .unwrap_or_default();
+    let badge_text = stage_tag
+        .map(RunStage::bracketed)
+        .unwrap_or_else(|| item.state_badge());
     let state_text = if extra_deps > 0 {
-        format!("{tok_part}{} +{extra_deps}", item.state_badge())
+        format!("{tok_part}{badge_text} +{extra_deps}")
     } else {
-        format!("{tok_part}{}", item.state_badge())
+        format!("{tok_part}{badge_text}")
     };
     let state_w = display_width(&state_text);
 
@@ -4526,11 +4693,20 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
     };
 
     // Work item ID is already in the card overlay title (`工作卡 · <ID>`).
-    out.push(Line::from(vec![
-        Span::styled(format!(" {} ", item.state_badge()), badge_style),
-        Span::raw(" "),
-        Span::styled(format!("[{}]", item.repo_label), muted()),
-    ]));
+    let mut card_head = vec![Span::styled(format!(" {} ", item.state_badge()), badge_style)];
+    if let Some(stage) = app.snapshot.work_stage_tag(item) {
+        let st_col = run_stage_color(stage);
+        card_head.push(Span::raw(" "));
+        card_head.push(Span::styled(
+            format!(" 阶段:{} ", stage.label()),
+            Style::default()
+                .fg(st_col)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        ));
+    }
+    card_head.push(Span::raw(" "));
+    card_head.push(Span::styled(format!("[{}]", item.repo_label), muted()));
+    out.push(Line::from(card_head));
     push_wrapped(&mut out, item.display_title(), width, bold_primary());
 
     let mut meta_parts = vec![format!("状态: {}", item.state)];
@@ -5855,10 +6031,23 @@ pub(crate) fn build_colab_detail_lines(
         "-".to_string()
     };
 
-    let summary_txt = format!(
-        "余额 {bal_str} CU · 速率 {rate_str} CU/h · 活跃 {} · {upd_str}",
-        colab.active_assignments
-    );
+    let summary_txt = if inner_w < 44 {
+        let bal_1dp = colab
+            .balance_x100
+            .map(format_balance_1dp)
+            .unwrap_or_else(|| "--".to_string());
+        let rate_1dp = format_rate_1dp(colab.rate_per_hr_x100);
+        if colab.active_assignments > 0 {
+            format!("余 {bal_1dp} CU · {rate_1dp}/h · 活跃 {}", colab.active_assignments)
+        } else {
+            format!("余额 {bal_1dp} CU · {rate_1dp}/h · {upd_str}")
+        }
+    } else {
+        format!(
+            "余额 {bal_str} CU · 速率 {rate_str} CU/h · 活跃 {} · {upd_str}",
+            colab.active_assignments
+        )
+    };
     let summary_style = if colab.idle_alert.is_some() {
         Style::default()
             .fg(STATUS_FAILED)
@@ -5887,8 +6076,13 @@ pub(crate) fn build_colab_detail_lines(
     }
 
     if colab.active_assignments == 0 {
+        let idle_hint = if inner_w < 40 {
+            "无活跃会话 · r/Q/R 刷新"
+        } else {
+            "  当前无活跃 GPU 会话 · r/Q/R 立即刷新"
+        };
         lines.push(Line::from(Span::styled(
-            truncate("  当前无活跃 GPU 会话 · r/Q/R 立即刷新", inner_w),
+            truncate(idle_hint, inner_w),
             muted(),
         )));
     } else if colab.sessions.is_empty() {
@@ -6035,6 +6229,386 @@ pub(crate) fn render_colab_detail_card(frame: &mut Frame, app: &App, area: Rect)
     let lines = build_colab_detail_lines(app, colab, inner.width as usize, now_epoch);
     let visible: Vec<Line> = lines.into_iter().take(inner.height as usize).collect();
     frame.render_widget(Paragraph::new(visible), inner);
+}
+
+pub(crate) fn gpu_card_needed_height(gpu: &GpuState) -> usize {
+    let mut rows = 1usize; // host/freshness summary header
+    rows += gpu.devices.len().clamp(1, 4);
+    if gpu.devices.len() > 4 {
+        rows += 1;
+    }
+    if gpu.last_error.is_some() {
+        rows += 1;
+    }
+    (rows + 2).clamp(4, 9)
+}
+
+pub(crate) fn compute_resource_panel_needed_height(app: &App, area_width: u16) -> usize {
+    match (&app.colab, &app.gpu) {
+        (None, None) => 0,
+        (Some(colab), None) => colab_card_needed_height(colab),
+        (None, Some(gpu)) => gpu_card_needed_height(gpu),
+        (Some(colab), Some(gpu)) => {
+            if area_width >= 48 {
+                colab_card_needed_height(colab).max(gpu_card_needed_height(gpu))
+            } else {
+                (colab_card_needed_height(colab) + gpu_card_needed_height(gpu)).min(12)
+            }
+        }
+    }
+}
+
+fn gpu_freshness_label(app: &App, gpu: &GpuState, now_epoch: i64) -> String {
+    if app.gpu_refreshing {
+        "刷新中…".to_string()
+    } else if gpu.stale {
+        "缓存旧".to_string()
+    } else if let Some(ep) = gpu.updated_at_epoch {
+        format!("{}前", format_duration_short((now_epoch - ep).max(0)))
+    } else {
+        "-".to_string()
+    }
+}
+
+pub(crate) fn build_gpu_detail_lines(
+    app: &App,
+    gpu: &GpuState,
+    inner_w: usize,
+    now_epoch: i64,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let upd_str = gpu_freshness_label(app, gpu, now_epoch);
+
+    let mut unique_hosts: Vec<&str> = Vec::new();
+    for d in &gpu.devices {
+        let h = d.host.trim();
+        if !h.is_empty() && !unique_hosts.contains(&h) {
+            unique_hosts.push(h);
+        }
+    }
+    let single_host = if unique_hosts.len() == 1 {
+        Some(unique_hosts[0])
+    } else {
+        None
+    };
+
+    let host_summary = match single_host {
+        Some(h) => format!("节点 {h} · {} 卡 · {upd_str}", gpu.devices.len()),
+        None if unique_hosts.is_empty() => format!("本机 GPU · {} 卡 · {upd_str}", gpu.devices.len()),
+        None => format!("{} 节点 · {} 卡 · {upd_str}", unique_hosts.len(), gpu.devices.len()),
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&host_summary, inner_w),
+        muted(),
+    )));
+
+    for dev in gpu.devices.iter().take(4) {
+        let metrics = dev.summary_line();
+        let row_style = match dev.util_pct {
+            Some(u) if u >= 75 => Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+            Some(u) if u >= 15 => Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD),
+            _ if gpu.stale => muted(),
+            _ => primary(),
+        };
+        let row_txt = if single_host.is_none() && !dev.host.trim().is_empty() {
+            let with_host = format!("[{}] {metrics}", dev.host.trim());
+            if display_width(&with_host) <= inner_w {
+                with_host
+            } else {
+                metrics
+            }
+        } else {
+            metrics
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(&row_txt, inner_w),
+            row_style,
+        )));
+    }
+    if gpu.devices.len() > 4 {
+        lines.push(Line::from(Span::styled(
+            format!("… 另有 {} 张 GPU", gpu.devices.len() - 4),
+            muted(),
+        )));
+    }
+    if let Some(ref err) = gpu.last_error {
+        lines.push(Line::from(Span::styled(
+            truncate(&format!("⚠ 采样失败: {err}"), inner_w),
+            Style::default().fg(STATUS_PENDING),
+        )));
+    }
+    lines
+}
+
+pub(crate) fn render_gpu_detail_card(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(ref gpu) = app.gpu else {
+        return;
+    };
+    let (title_txt, title_style) = if app.gpu_refreshing {
+        (" GPU 算力 · 刷新中… ", muted())
+    } else if gpu.stale {
+        (" GPU 算力 · 缓存旧 ", Style::default().fg(STATUS_PENDING))
+    } else if gpu.is_busy() {
+        (
+            " GPU 算力 · 计算中 ",
+            Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (" GPU 算力 · 空闲 ", Style::default().fg(STATUS_QUEUED))
+    };
+
+    let block = rounded_block(
+        Line::from(Span::styled(
+            truncate(title_txt, area.width.saturating_sub(2) as usize),
+            title_style,
+        )),
+        false,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let now_epoch = current_utc_epoch();
+    let lines = build_gpu_detail_lines(app, gpu, inner.width as usize, now_epoch);
+    let visible: Vec<Line> = lines.into_iter().take(inner.height as usize).collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
+fn build_compact_colab_column_lines(
+    app: &App,
+    colab: &ColabState,
+    col_w: usize,
+    now_epoch: i64,
+) -> Vec<(String, Style)> {
+    let mut out: Vec<(String, Style)> = Vec::new();
+    let upd_str = if app.colab_stopping {
+        "停机中…".to_string()
+    } else if app.colab_refreshing {
+        "刷新中…".to_string()
+    } else if colab.stale {
+        "旧".to_string()
+    } else if let Some(ep) = colab.updated_at_epoch {
+        format!("{}前", format_duration_short((now_epoch - ep).max(0)))
+    } else {
+        "-".to_string()
+    };
+
+    let (hdr, hdr_style) = if colab.idle_alert.is_some() {
+        (
+            "Colab ⚠ 空转 (按 X 停)".to_string(),
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if colab.active_assignments > 0 {
+        (
+            format!("Colab ⚡ 活跃 {} · {upd_str}", colab.active_assignments),
+            Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (format!("Colab · 空闲 · {upd_str}"), muted())
+    };
+    out.push((truncate(&hdr, col_w), hdr_style));
+
+    let bal_str = colab
+        .balance_x100
+        .map(format_balance_1dp)
+        .unwrap_or_else(|| "--".to_string());
+    let rate_str = format_rate_1dp(colab.rate_per_hr_x100);
+    let summary = format!("余 {bal_str} CU · {rate_str}/h");
+    out.push((
+        truncate(&summary, col_w),
+        if colab.active_assignments > 0 {
+            Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            primary()
+        },
+    ));
+
+    if let Some(ref alert) = colab.idle_alert {
+        out.push((
+            truncate(&format!("⚠ {} 空转 {}m", alert.gpu, alert.idle_mins), col_w),
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if let Some(s) = colab.sessions.first() {
+        let gpu = if s.gpu.trim().is_empty() {
+            "GPU"
+        } else {
+            s.gpu.trim()
+        };
+        let extra = match (s.run_name.as_deref().filter(|r| !r.is_empty()), s.step) {
+            (Some(rn), Some(st)) => format!("{gpu} · {rn} #{st}"),
+            (Some(rn), None) => format!("{gpu} · {rn}"),
+            (None, Some(st)) => format!("{gpu} · step {st}"),
+            (None, None) => gpu.to_string(),
+        };
+        out.push((truncate(&extra, col_w), primary()));
+    }
+    out
+}
+
+fn render_combined_compute_card(
+    frame: &mut Frame,
+    app: &App,
+    gpu: &GpuState,
+    colab: &ColabState,
+    area: Rect,
+) {
+    let (title_txt, title_style, focus_border) = if colab.idle_alert.is_some() {
+        (
+            " 算力资源 · ⚠ Colab 空转 (按 X 停机) ",
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+            true,
+        )
+    } else if gpu.is_busy() || colab.active_assignments > 0 {
+        (
+            " 算力资源 · GPU │ Colab ",
+            Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD),
+            false,
+        )
+    } else {
+        (" 算力资源 · GPU │ Colab ", bold_primary(), false)
+    };
+
+    let block = rounded_block(
+        Line::from(Span::styled(
+            truncate(title_txt, area.width.saturating_sub(2) as usize),
+            title_style,
+        )),
+        focus_border,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 10 || inner.height == 0 {
+        return;
+    }
+
+    let now_epoch = current_utc_epoch();
+    let iw = inner.width as usize;
+    // Left half = GPU (`5090 · 42% · 12/32G · 180W` = 26 cols), spaced divider ` │ ` when room allows, right half = Colab.
+    let (left_w, div_str, right_w) = if iw >= 52 {
+        let lw = (iw.saturating_sub(3) / 2).max(26);
+        let rw = iw.saturating_sub(3 + lw);
+        (lw, " │ ", rw)
+    } else {
+        let lw = iw.saturating_sub(1).div_ceil(2);
+        let rw = iw.saturating_sub(1 + lw);
+        (lw, "│", rw)
+    };
+
+    let mut gpu_cols: Vec<(String, Style)> = Vec::new();
+    let upd_str = gpu_freshness_label(app, gpu, now_epoch);
+    let first_host = gpu
+        .devices
+        .first()
+        .map(|d| d.host.trim())
+        .filter(|h| !h.is_empty());
+    let gpu_hdr = match first_host {
+        Some(h) if gpu.devices.iter().all(|d| d.host.trim() == h) => {
+            format!("GPU · {h} · {upd_str}")
+        }
+        _ => format!("GPU · {} 卡 · {upd_str}", gpu.devices.len()),
+    };
+    gpu_cols.push((
+        truncate(&gpu_hdr, left_w),
+        if gpu.is_busy() {
+            Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(STATUS_QUEUED)
+        },
+    ));
+    for dev in gpu.devices.iter().take(3) {
+        let st = match dev.util_pct {
+            Some(u) if u >= 75 => Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+            Some(u) if u >= 15 => Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD),
+            _ if gpu.stale => muted(),
+            _ => primary(),
+        };
+        gpu_cols.push((truncate(&dev.summary_line(), left_w), st));
+    }
+    if let Some(ref err) = gpu.last_error {
+        gpu_cols.push((
+            truncate(&format!("⚠ {err}"), left_w),
+            Style::default().fg(STATUS_PENDING),
+        ));
+    }
+
+    let colab_cols = build_compact_colab_column_lines(app, colab, right_w, now_epoch);
+    let row_count = gpu_cols
+        .len()
+        .max(colab_cols.len())
+        .min(inner.height as usize);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(row_count);
+    for i in 0..row_count {
+        let (lt, ls) = gpu_cols
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), muted()));
+        let (rt, rs) = colab_cols
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), muted()));
+        lines.push(Line::from(vec![
+            Span::styled(pad_right(&lt, left_w), ls),
+            Span::styled(div_str, muted()),
+            Span::styled(pad_right(&rt, right_w), rs),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Render optional compute resources (local/remote GPU and/or Colab) side by side when both exist.
+/// Silently renders nothing when neither is present (P7).
+pub(crate) fn render_compute_resource_panel(frame: &mut Frame, app: &App, area: Rect) {
+    match (&app.colab, &app.gpu) {
+        (None, None) => {}
+        (Some(_), None) => render_colab_detail_card(frame, app, area),
+        (None, Some(_)) => render_gpu_detail_card(frame, app, area),
+        (Some(colab), Some(gpu)) => {
+            if area.width >= 66 {
+                let halves = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .split(area);
+                render_gpu_detail_card(frame, app, halves[0]);
+                render_colab_detail_card(frame, app, halves[1]);
+            } else if area.width >= 48 {
+                render_combined_compute_card(frame, app, gpu, colab, area);
+            } else {
+                let h_gpu = gpu_card_needed_height(gpu).min((area.height as usize) / 2).max(3);
+                let stacked = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(h_gpu as u16), Constraint::Min(3)])
+                    .split(area);
+                render_gpu_detail_card(frame, app, stacked[0]);
+                render_colab_detail_card(frame, app, stacked[1]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@ pub mod app;
 pub mod colab;
 pub mod data;
 pub mod dump_html;
+pub mod gpu;
 pub mod markdown;
 pub mod model;
 pub mod ui;

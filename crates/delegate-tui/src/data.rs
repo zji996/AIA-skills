@@ -1613,6 +1613,15 @@ fn parse_run_item(
             .map(str::to_string),
         repo_path: repo_path.to_path_buf(),
         repo_label: repo_label.to_string(),
+        target_repo_path: ["worktreeSource", "sourceRepo", "targetRepo", "repo"]
+            .into_iter()
+            .find_map(|k| {
+                v.get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(PathBuf::from),
         state,
         group,
         model,
@@ -4265,19 +4274,23 @@ fn normalize_alert_for_4_tabs(kind: &str, raw_target_tab: u8, raw_message: Strin
         "run_failure" | "premerge_conflict" | "owner_blocked" | "controller_stalled"
         | "disk_stale_slot" => {
             let mut msg = raw_message
-                .replace("→ 按 3 查审查卡处理", "→ 按 1 查审查卡处理")
-                .replace("→ 按 2 处理", "→ 按 1 处理");
+                .replace("→ 按 3 查审查卡处理", "→ 按 2 查审查卡处理")
+                .replace("→ 按 1 查审查卡处理", "→ 按 2 查审查卡处理")
+                .replace("→ 按 1 处理", "→ 按 2 处理");
             if msg.ends_with("→ 按 3") {
                 msg.truncate(msg.len() - "→ 按 3".len());
-                msg.push_str("→ 按 1");
+                msg.push_str("→ 按 2");
+            } else if msg.ends_with("→ 按 1") {
+                msg.truncate(msg.len() - "→ 按 1".len());
+                msg.push_str("→ 按 2");
             }
-            (1, msg)
+            (2, msg)
         }
         "quota_drift" | "quota_depletion" | "quota_low" => {
             let msg = raw_message.replace("→ 按 4 核对", "→ 按 3 核对");
             (3, msg)
         }
-        "disk_critical" | "disk_high" => (2, raw_message),
+        "disk_critical" | "disk_high" => (1, raw_message),
         _ => (raw_target_tab, raw_message),
     }
 }

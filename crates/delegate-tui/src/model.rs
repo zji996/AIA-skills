@@ -764,6 +764,8 @@ pub struct RunItem {
     pub parent: Option<String>,
     pub repo_path: PathBuf,
     pub repo_label: String,
+    /// Real target repository path (from `worktreeSource` / `sourceRepo`) when dispatched cross-repo.
+    pub target_repo_path: Option<PathBuf>,
     pub state: String,
     pub group: GroupKind,
     pub model: String,
@@ -837,6 +839,26 @@ pub struct RunItem {
 }
 
 impl RunItem {
+    /// Real target repository short display name (prefers `target_repo_path` from `worktreeSource`
+    /// when dispatched cross-repo, falling back to `repo_path` basename or `repo_label`).
+    pub fn display_repo_name(&self) -> String {
+        if let Some(ref tp) = self.target_repo_path {
+            if let Some(name) = tp
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+            {
+                return name.to_string();
+            }
+        }
+        self.repo_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.repo_label)
+            .to_string()
+    }
+
     /// Original task name plus `（第 N 轮）` when part of a multi-round reply chain.
     pub fn display_name_with_round(&self) -> String {
         if self.chain_round > 1 {
@@ -1121,6 +1143,64 @@ impl RunItem {
         })
     }
 
+    /// Compact lifecycle stage badge for active / pending runs (`探路` / `编码` / `验收` / `审查` / `返工` / `待合`).
+    pub fn stage_tag(&self) -> Option<RunStage> {
+        if self.applied
+            || self.scout_adopted_by.is_some()
+            || self.superseded_by.is_some()
+            || matches!(
+                self.group,
+                GroupKind::Collected | GroupKind::MergedUncleaned | GroupKind::Stopped
+            )
+        {
+            return None;
+        }
+        let is_live = matches!(self.group, GroupKind::Running | GroupKind::Queued)
+            || matches!(self.state.as_str(), "running" | "starting" | "scouting" | "waiting" | "queued");
+        if is_live {
+            if let Some(rev) = &self.review {
+                if rev.status == "reworking" {
+                    return Some(RunStage::Rework);
+                }
+                if rev.status == "reviewing" {
+                    return Some(RunStage::Review);
+                }
+            }
+            if self
+                .chain_rounds
+                .iter()
+                .rev()
+                .find(|r| r.current)
+                .is_some_and(|r| r.kind == "rework")
+            {
+                return Some(RunStage::Rework);
+            }
+            if self.state == "scouting"
+                || self.tier.as_deref() == Some("scout")
+                || (self.mode == "read-only" && self.tier.as_deref() != Some("review"))
+            {
+                return Some(RunStage::Scout);
+            }
+            if self.tier.as_deref() == Some("review") {
+                return Some(RunStage::Review);
+            }
+            if self
+                .activity
+                .as_ref()
+                .is_some_and(|a| matches!(a.kind.as_str(), "accepting" | "running_accept"))
+            {
+                return Some(RunStage::Accept);
+            }
+            return Some(RunStage::Code);
+        }
+        if !self.question
+            && (self.state == "delivered" || (self.state == "answered" && self.pending_files > 0))
+        {
+            return Some(RunStage::ReadyMerge);
+        }
+        None
+    }
+
     pub fn cache_key(&self) -> String {
         format!(
             "{}::{}::{}::{}",
@@ -1398,6 +1478,41 @@ pub struct WorkArtifact {
     pub path: String,
     pub source_run: String,
     pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunStage {
+    Scout,
+    Code,
+    Accept,
+    Review,
+    Rework,
+    ReadyMerge,
+}
+
+impl RunStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scout => "探路",
+            Self::Code => "编码",
+            Self::Accept => "验收",
+            Self::Review => "审查",
+            Self::Rework => "返工",
+            Self::ReadyMerge => "待合",
+        }
+    }
+
+    /// Fixed 6-column bracketed tag (`[探路]`, `[编码]`, `[验收]`, `[审查]`, `[返工]`, `[待合]`).
+    pub fn bracketed(self) -> &'static str {
+        match self {
+            Self::Scout => "[探路]",
+            Self::Code => "[编码]",
+            Self::Accept => "[验收]",
+            Self::Review => "[审查]",
+            Self::Rework => "[返工]",
+            Self::ReadyMerge => "[待合]",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2416,8 +2531,8 @@ impl AppSnapshot {
                             "run_failure".to_string()
                         },
                         label: "失败/冲突".to_string(),
-                        message: format!("{} {reason} → 按 1 查审查卡处理", r.display_name),
-                        target_tab: 1,
+                        message: format!("{} {reason} → 按 2 查审查卡处理", r.display_name),
+                        target_tab: 2,
                         target_id: Some(r.run.clone()),
                     });
                 } else {
@@ -2503,8 +2618,8 @@ impl AppSnapshot {
                 level: AlertLevel::P1,
                 kind: "owner_blocked".to_string(),
                 label: "等你拍板".to_string(),
-                message: format!("[{}] {}（{detail}）→ 按 1 处理", top.id, top.display_title()),
-                target_tab: 1,
+                message: format!("[{}] {}（{detail}）→ 按 2 处理", top.id, top.display_title()),
+                target_tab: 2,
                 target_id: Some(top.id.clone()),
             });
         }
@@ -2533,8 +2648,8 @@ impl AppSnapshot {
                 level: AlertLevel::P1,
                 kind: "controller_stalled".to_string(),
                 label: format!("卡主控 {dur}"),
-                message: format!("{}{extra} {note} → 按 1", top.display_name),
-                target_tab: 1,
+                message: format!("{}{extra} {note} → 按 2", top.display_name),
+                target_tab: 2,
                 target_id: Some(top.run.clone()),
             });
         }
@@ -2548,7 +2663,7 @@ impl AppSnapshot {
                         kind: "disk_critical".to_string(),
                         label: "磁盘临界".to_string(),
                         message: "磁盘水位临界 → 运行 delegate disk prune".to_string(),
-                        target_tab: 2,
+                        target_tab: 1,
                         target_id: None,
                     },
                 );
@@ -2558,7 +2673,7 @@ impl AppSnapshot {
                     kind: "disk_high".to_string(),
                     label: "磁盘高水位".to_string(),
                     message: "磁盘超过高水位 → 可运行 delegate disk prune".to_string(),
-                    target_tab: 2,
+                    target_tab: 1,
                     target_id: None,
                 });
             }
@@ -2574,7 +2689,7 @@ impl AppSnapshot {
                         top.idle_hours,
                         top.bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     ),
-                    target_tab: 1,
+                    target_tab: 2,
                     target_id: Some(top.run.clone()),
                 });
             }
@@ -2709,6 +2824,27 @@ impl AppSnapshot {
                 GroupKind::Running | GroupKind::Queued
             )
         })
+    }
+
+    /// Derive compact lifecycle stage tag (`探路` / `编码` / `验收` / `审查` / `返工` / `待合`)
+    /// for active / attention / verify engineering work items.
+    pub fn work_stage_tag(&self, item: &WorkItem) -> Option<RunStage> {
+        if item.owner.is_some()
+            || !matches!(item.state.as_str(), "active" | "attention" | "verify")
+        {
+            return None;
+        }
+        if let Some((_, _, run)) = self.find_run_for_work(item) {
+            if let Some(stage) = run.stage_tag() {
+                return Some(stage);
+            }
+        }
+        for (ri, rj) in self.runs_for_work(item).into_iter().rev() {
+            if let Some(stage) = self.repos[ri].runs[rj].stage_tag() {
+                return Some(stage);
+            }
+        }
+        None
     }
 
     /// Total tokens across all runs linked to `item`.
@@ -3605,5 +3741,41 @@ pub fn lane_meter_cells(running: usize, max_heavy: Option<usize>) -> (usize, usi
             };
             (filled, total)
         }
+    }
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+    use crate::data::parse_status_jsonl;
+    use std::path::Path;
+
+    fn parse_one(json: &str) -> RunItem {
+        let g = parse_status_jsonl(Path::new("/tmp/repo"), "repo", json);
+        g.runs.into_iter().next().expect("parsed run")
+    }
+
+    #[test]
+    fn stage_tag_maps_all_six_lifecycle_stages_and_hides_terminal() {
+        let scout = parse_one(r#"{"run":"20261130-010000-a","name":"a","state":"scouting","mode":"read-only","tier":"scout","model":"m"}"#);
+        assert_eq!(scout.stage_tag(), Some(RunStage::Scout));
+
+        let code = parse_one(r#"{"run":"20261130-010001-b","name":"b","state":"running","mode":"write","tier":"write","model":"m"}"#);
+        assert_eq!(code.stage_tag(), Some(RunStage::Code));
+
+        let accept = parse_one(r#"{"run":"20261130-010002-c","name":"c","state":"running","mode":"write","tier":"write","model":"m","activity":{"kind":"running_accept","label":"在跑验收"}}"#);
+        assert_eq!(accept.stage_tag(), Some(RunStage::Accept));
+
+        let review = parse_one(r#"{"run":"20261130-010003-d","name":"d","state":"running","mode":"write","tier":"write","model":"m","review":{"status":"reviewing","round":1}}"#);
+        assert_eq!(review.stage_tag(), Some(RunStage::Review));
+
+        let rework = parse_one(r#"{"run":"20261130-010004-e","name":"e","state":"running","mode":"write","tier":"write","model":"m","review":{"status":"reworking","round":1,"reworkRounds":1}}"#);
+        assert_eq!(rework.stage_tag(), Some(RunStage::Rework));
+
+        let deliv = parse_one(r#"{"run":"20261130-010005-f","name":"f","state":"delivered","mode":"write","tier":"write","model":"m"}"#);
+        assert_eq!(deliv.stage_tag(), Some(RunStage::ReadyMerge));
+
+        let applied = parse_one(r#"{"run":"20261130-010006-g","name":"g","state":"delivered","applied":true,"mode":"write","tier":"write","model":"m"}"#);
+        assert_eq!(applied.stage_tag(), None);
     }
 }

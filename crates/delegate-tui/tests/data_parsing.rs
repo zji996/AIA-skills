@@ -179,6 +179,7 @@ fn folds_stale_pending_and_merged_by_default_and_toggles_on_enter() {
             )
         })
         .expect("UnregisteredHistory fold present");
+    app.tab = delegate_tui::app::ViewTab::Work;
     app.selected_work_row = Some(hist_idx);
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -339,6 +340,7 @@ fn write_actions_only_generate_commands_and_filter_narrows_rows() {
         PathBuf::from("/home/dev/other"),
         5,
     );
+    app.tab = delegate_tui::app::ViewTab::Work;
 
     // Press 'a' -> opens CommandModal with cd prefix (since cwd != repo)
     let action = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
@@ -390,6 +392,7 @@ fn run_appends_counts_parse_and_render_in_detail_pane() {
         PathBuf::from("/home/dev/demo-api"),
         30,
     );
+    app.tab = delegate_tui::app::ViewTab::Work;
     let backend = ratatui::backend::TestBackend::new(120, 32);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal
@@ -470,6 +473,7 @@ fn collected_readonly_and_cleaned_runs_fold_by_default_and_exclude_from_pending(
             )
         })
         .expect("UnregisteredHistory fold present");
+    app.tab = delegate_tui::app::ViewTab::Work;
     app.selected_work_row = Some(hist_idx);
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let visible_expanded = app
@@ -768,28 +772,76 @@ fn parse_alerts_normalizes_legacy_5_tab_hints_and_is_idempotent() {
     ]);
     let parsed = parse_alerts_value(&legacy);
     assert_eq!(parsed.len(), 6);
-    assert_eq!(parsed[0].target_tab, 1);
-    assert!(parsed[0].message.ends_with("→ 按 1 查审查卡处理"));
+    assert_eq!(parsed[0].target_tab, 2);
+    assert!(parsed[0].message.ends_with("→ 按 2 查审查卡处理"));
     assert_eq!(parsed[1].target_tab, 3);
     assert!(parsed[1].message.ends_with("→ 按 3 核对"));
-    assert_eq!(parsed[2].target_tab, 1);
-    assert!(parsed[2].message.ends_with("→ 按 1 处理"));
-    assert_eq!(parsed[3].target_tab, 1);
-    assert!(parsed[3].message.ends_with("→ 按 1"));
-    assert_eq!(parsed[4].target_tab, 2);
-    assert_eq!(parsed[5].target_tab, 1);
+    assert_eq!(parsed[2].target_tab, 2);
+    assert!(parsed[2].message.ends_with("→ 按 2 处理"));
+    assert_eq!(parsed[3].target_tab, 2);
+    assert!(parsed[3].message.ends_with("→ 按 2"));
+    assert_eq!(parsed[4].target_tab, 1);
+    assert_eq!(parsed[5].target_tab, 2);
 
-    // Passing already-4-tab alerts must be idempotent (no double-shifting).
+    // Passing already-4-tab alerts (both 1-Work and 2-Work formats) normalizes cleanly and idempotently.
     let already_4_tab = json!([
         {"level": "P0", "kind": "quota_drift", "label": "额度·登录态漂移", "message": "★a 当前本机登录态与记录不一致 → 按 3 核对", "targetTab": 3, "targetId": "a"},
         {"level": "P1", "kind": "owner_blocked", "label": "等你拍板", "message": "[Q01] 标题（已等 3h）→ 按 1 处理", "targetTab": 1, "targetId": "Q01"},
-        {"level": "P1", "kind": "controller_stalled", "label": "卡主控 40m", "message": "bar 待主控处理 → 按 1", "targetTab": 1, "targetId": "r2"}
+        {"level": "P1", "kind": "controller_stalled", "label": "卡主控 40m", "message": "bar 待主控处理 → 按 2", "targetTab": 2, "targetId": "r2"}
     ]);
     let parsed2 = parse_alerts_value(&already_4_tab);
     assert_eq!(parsed2[0].target_tab, 3);
     assert!(parsed2[0].message.ends_with("→ 按 3 核对"));
-    assert_eq!(parsed2[1].target_tab, 1);
-    assert!(parsed2[1].message.ends_with("→ 按 1 处理"));
-    assert_eq!(parsed2[2].target_tab, 1);
-    assert!(parsed2[2].message.ends_with("→ 按 1"));
+    assert_eq!(parsed2[1].target_tab, 2);
+    assert!(parsed2[1].message.ends_with("→ 按 2 处理"));
+    assert_eq!(parsed2[2].target_tab, 2);
+    assert!(parsed2[2].message.ends_with("→ 按 2"));
+}
+
+#[test]
+fn parses_worktree_source_for_cross_repo_display_name() {
+    let raw = concat!(
+        r#"{"run":"20261130-172243-tui","name":"tui-task","state":"running","worktreeSource":"/home/dev/demo-skills","worktree":"/home/dev/.cache/delegate/worktrees/demo-skills-20261130-172243-tui"}"#,
+        "\n",
+        r#"{"run":"20261130-172244-null-wt","name":"null-wt-task","state":"running","worktreeSource":null,"sourceRepo":"/home/dev/demo-rl"}"#,
+        "\n",
+        r#"{"run":"20261130-172245-empty-wt","name":"empty-wt-task","state":"running","worktreeSource":"   ","targetRepo":"/home/dev/demo-core"}"#,
+    );
+    let group = parse_status_jsonl(Path::new("/home/dev/demo-app"), "~/demo-app", raw);
+    assert_eq!(group.runs.len(), 3);
+
+    let r0 = group
+        .runs
+        .iter()
+        .find(|r| r.run == "20261130-172243-tui")
+        .expect("tui run");
+    assert_eq!(r0.repo_path, Path::new("/home/dev/demo-app"));
+    assert_eq!(
+        r0.target_repo_path.as_deref(),
+        Some(Path::new("/home/dev/demo-skills"))
+    );
+    assert_eq!(r0.display_repo_name(), "demo-skills");
+
+    // Explicit null or blank worktreeSource must fall through to sourceRepo / targetRepo
+    let r1 = group
+        .runs
+        .iter()
+        .find(|r| r.run == "20261130-172244-null-wt")
+        .expect("null-wt run");
+    assert_eq!(
+        r1.target_repo_path.as_deref(),
+        Some(Path::new("/home/dev/demo-rl"))
+    );
+    assert_eq!(r1.display_repo_name(), "demo-rl");
+
+    let r2 = group
+        .runs
+        .iter()
+        .find(|r| r.run == "20261130-172245-empty-wt")
+        .expect("empty-wt run");
+    assert_eq!(
+        r2.target_repo_path.as_deref(),
+        Some(Path::new("/home/dev/demo-core"))
+    );
+    assert_eq!(r2.display_repo_name(), "demo-core");
 }

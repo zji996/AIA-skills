@@ -33,15 +33,15 @@ pub fn parse_dimensions(spec: &str) -> Result<(u16, u16), String> {
     Ok((cols, rows))
 }
 
-/// Parse `--tab` value (`work|overview|quota|events`, or `1|2|3|4`).
+/// Parse `--tab` value (`overview|work|quota|events`, or `1|2|3|4`).
 pub fn parse_tab(spec: &str) -> Result<ViewTab, String> {
     match spec.trim().to_ascii_lowercase().as_str() {
-        "work" | "1" => Ok(ViewTab::Work),
-        "overview" | "2" => Ok(ViewTab::Overview),
+        "overview" | "1" => Ok(ViewTab::Overview),
+        "work" | "2" => Ok(ViewTab::Work),
         "quota" | "accounts" | "3" => Ok(ViewTab::Quota),
         "events" | "4" => Ok(ViewTab::Events),
         other => Err(format!(
-            "invalid --tab `{other}` (expected work|overview|quota|events)"
+            "invalid --tab `{other}` (expected overview|work|quota|events)"
         )),
     }
 }

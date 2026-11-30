@@ -99,24 +99,25 @@ fn snapshot_wide_screen_renders_rounded_borders_bars_relative_time_and_lane_mete
     use delegate_tui::app::ViewTab;
 
     let mut app = make_sample_app();
-    // Default tab is Work (`1 工作`); with no registered work items,「未登记」auto-expands.
-    assert_eq!(app.tab, ViewTab::Work);
+    // Default tab is Overview (`1 总览`); jumping to a run switches to Work (`2 工作`).
+    assert_eq!(app.tab, ViewTab::Overview);
     assert!(app.jump_to_run_by_id("20261122-103000-api-r2"));
+    assert_eq!(app.tab, ViewTab::Work);
     let screen = render_to_string(&mut app, 160, 34);
 
     // Rounded borders & unified 4-tab top bar with fixed pulse counts
     assert!(screen.contains('╭') && screen.contains('╰'), "{screen}");
     assert!(screen.contains("delegate"), "{screen}");
-    assert!(screen.contains("1 工作") && screen.contains("2 总览"), "{screen}");
+    assert!(screen.contains("1 总览") && screen.contains("2 工作"), "{screen}");
     assert!(!screen.contains("3 运行"), "Runs tab must be removed:\n{screen}");
     assert!(screen.contains("待主控 2"), "{screen}");
     assert!(screen.contains("在跑 1"), "{screen}");
     assert!(screen.contains("排队 1"), "{screen}");
 
-    // Unregistered group auto-expanded: active/pending runs on top, converged merged run folded
+    // Unregistered group auto-expanded: active/pending runs on top (multi-round shows current #2 only), converged merged run folded
     assert!(screen.contains("▾ 未登记 5 条"), "{screen}");
     assert!(screen.contains('▎'), "{screen}");
-    assert!(screen.contains("#1") && screen.contains("#2"), "{screen}");
+    assert!(screen.contains("#2"), "{screen}");
     assert!(!screen.contains("第2轮·reply"), "verbose English reply suffix must be removed:\n{screen}");
     assert!(screen.contains("保?"), "{screen}");
     assert!(screen.contains("验✓"), "{screen}");
@@ -219,6 +220,7 @@ fn snapshot_empty_state_is_minimal_and_tiny_terminal_does_not_panic() {
         ..AppSnapshot::default()
     };
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
+    app.tab = delegate_tui::app::ViewTab::Work;
     let empty = render_to_string(&mut app, 80, 24);
     assert!(empty.contains("当前无开放工作项"), "{empty}");
     // No decorative filler in empty detail pane
@@ -255,7 +257,8 @@ fn snapshot_events_tab_liveness_activity_and_dag_queue() {
     };
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/demo-api"), 5);
 
-    // Default Work tab ('1'): shows full liveness badges ("跑命令", "卡住警"), detail "正在做什么", and DAG queue section
+    // Work tab ('2'): shows full liveness badges ("跑命令", "卡住警"), detail "正在做什么", and DAG queue section
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     let runs_screen = render_to_string(&mut app, 140, 32);
     assert!(runs_screen.contains("跑命令"), "{runs_screen}");
     assert!(runs_screen.contains("卡住警"), "{runs_screen}");
@@ -343,6 +346,7 @@ fn snapshot_merges_and_candidates_tabs_and_events() {
         ..AppSnapshot::default()
     };
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/demo-api"), 5);
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
 
     // Top bar has only the 4 tabs (no standalone Runs / Merges / Candidates tabs)
     let work_folded = render_to_string(&mut app, 148, 32);
@@ -441,13 +445,15 @@ fn work_view_renders_grouping_dependency_chains_live_status_at_120_80_50_and_emp
     use delegate_tui::app::ViewTab;
 
     let mut app = make_work_sample_app(None);
-    // Default view is Work (`1 工作`)
+    // Default view is Overview (`1 总览`); press `2` to enter Work (`2 工作`)
+    assert_eq!(app.tab, ViewTab::Overview);
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Work);
 
     // 1. Wide 160 columns: unified 4-tab top bar, fixed pulse right side, 54:46 dual-pane
     let s160 = render_to_string(&mut app, 160, 38);
     let top160 = s160.lines().next().unwrap_or("");
-    assert!(top160.contains("1 工作") && top160.contains("2 总览") && top160.contains("3 额度") && top160.contains("4 事件"), "{top160}");
+    assert!(top160.contains("1 总览") && top160.contains("2 工作") && top160.contains("3 额度") && top160.contains("4 事件"), "{top160}");
     assert!(!top160.contains("3 运行"), "{top160}");
     assert!(!top160.trim_end().ends_with('·'), "top bar must not leave trailing separator: {top160}");
     assert!(top160.contains("等你 4"), "{top160}");
@@ -456,15 +462,15 @@ fn work_view_renders_grouping_dependency_chains_live_status_at_120_80_50_and_emp
     assert!(s160.contains("定时/暂缓 1"), "{s160}");
 
     // Owner items pinned at top in 动手 -> 点头 -> 看卡 -> 方向 order (search inside Work table body, after alert strip)
-    let work_body = &s160[s160.find("▾ 等你 (4)").expect("owner group")..];
+    let work_body = &s160[s160.find("◆ 待你拍板 4 条").expect("owner group")..];
     let pos_q18 = work_body.find("Q18").expect("Q18");
     let pos_q20 = work_body.find("Q20").expect("Q20");
     let pos_q21 = work_body.find("Q21").expect("Q21");
     let pos_d002 = work_body.find("D002").expect("D002");
     assert!(pos_q18 < pos_q20 && pos_q20 < pos_q21 && pos_q21 < pos_d002, "{s160}");
 
-    // Group order: 等你 -> 需处理 -> 推进中 -> 就绪 -> 依赖等待 -> 暂缓折叠 -> 已完成折叠
-    let pos_owner = s160.find("▾ 等你 (4)").expect("owner group");
+    // Group order: 待你拍板 -> 需处理 -> 推进中 -> 就绪 -> 依赖等待 -> 暂缓折叠 -> 已完成折叠
+    let pos_owner = s160.find("◆ 待你拍板 4 条").expect("owner group");
     let pos_need = s160.find("▾ 需处理 (2)").expect("need group");
     let pos_prog = s160.find("▾ 推进中 (2 · 阻下游 3)").expect("prog group with downstream");
     let pos_ready = s160.find("▾ 就绪 (1)").expect("ready group");
@@ -506,7 +512,7 @@ fn work_view_renders_grouping_dependency_chains_live_status_at_120_80_50_and_emp
     let s80 = render_to_string(&mut app, 80, 36);
     assert_lines_fit_width(&s80, 80);
     let top80 = s80.lines().next().unwrap_or("");
-    assert!(top80.contains("1工作") && top80.contains("2总览"), "{top80}");
+    assert!(top80.contains("1总览") && top80.contains("2工作"), "{top80}");
     assert!(s80.contains("W034"), "{s80}");
     assert!(s80.contains("+1"), "{s80}");
 
@@ -533,6 +539,7 @@ fn work_view_renders_grouping_dependency_chains_live_status_at_120_80_50_and_emp
         ..AppSnapshot::default()
     };
     let mut empty_app = App::new(empty_snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
+    empty_app.tab = ViewTab::Work;
     let s_empty = render_to_string(&mut empty_app, 120, 20);
     assert!(s_empty.contains("当前无开放工作项"), "{s_empty}");
     assert!(s_empty.contains("等你 0"), "{s_empty}");
@@ -554,8 +561,8 @@ fn work_card_markdown_rendering_and_bidirectional_run_linkage() {
     .unwrap();
 
     let mut app = make_work_sample_app(Some(&tmp));
-    assert_eq!(app.tab, ViewTab::Work);
-    // Jump directly to W010's run sub-row -> expands W010 and shows run review card with `[W010]` in right pane!
+    assert_eq!(app.tab, ViewTab::Overview);
+    // Jump directly to W010's run sub-row -> switches to Work, expands W010 and shows run review card with `[W010]` in right pane!
     assert!(app.jump_to_run_by_id("20261123-094000-r10"));
     assert_eq!(app.tab, ViewTab::Work);
     let runs_screen = render_to_string(&mut app, 140, 32);
@@ -1120,12 +1127,12 @@ fn snapshot_overview_and_accounts_real_quota_charts_120x40_and_80x24() {
         "[原始]",
     ];
 
-    // 1. Overview ('2') 150x44 (wide 5-card overview: attention, running, work chains, quota summary, recent deliveries)
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // 1. Overview ('1', default) 150x44
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Overview);
     let ov_wide = render_to_string(&mut app, 150, 44);
     assert_lines_fit_width(&ov_wide, 150);
-    assert!(ov_wide.contains("2 总览"), "{ov_wide}");
+    assert!(ov_wide.contains("1 总览"), "{ov_wide}");
     assert!(ov_wide.contains("额度与消耗"), "{ov_wide}");
     assert!(ov_wide.contains("3 分钟前更新"), "{ov_wide}");
     assert!(ov_wide.contains("Gemini 5h"), "{ov_wide}");
@@ -1142,7 +1149,7 @@ fn snapshot_overview_and_accounts_real_quota_charts_120x40_and_80x24() {
     // 2. Overview 80x24 (narrow single-column flow, zero misalignment)
     let ov_narrow = render_to_string(&mut app, 80, 24);
     assert_lines_fit_width(&ov_narrow, 80);
-    assert!(ov_narrow.contains("2总览"), "{ov_narrow}");
+    assert!(ov_narrow.contains("1总览"), "{ov_narrow}");
     assert!(ov_narrow.contains("alp…"), "{ov_narrow}");
     assert!(!ov_narrow.contains("alpha"), "account id should be masked by default:\n{ov_narrow}");
     assert!(!ov_narrow.contains("Preview Tier: experimental pool active"), "{ov_narrow}");
@@ -1226,8 +1233,8 @@ fn quota_estimate_reports_depletion_when_earlier_than_reset() {
         }
     }
 
-    // Overview ('2') keeps the quota card depletion note + `3 额度(!)` tab badge, but does NOT show the top alert strip.
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // Overview ('1', default) keeps the quota card depletion note + `3 额度(!)` tab badge, but does NOT show the top alert strip.
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Overview);
     let ov = render_to_string(&mut app, 150, 40);
     assert_lines_fit_width(&ov, 150);
@@ -1336,6 +1343,7 @@ fn work_view_renders_stale_badges_colors_missing_brief_and_top_bar_count() {
         PathBuf::from("/repo/demo"),
         2,
     );
+    app.tab = ViewTab::Work;
     assert_eq!(app.tab, ViewTab::Work);
 
     // Move selection away from W001..W005 (keep on Q01 at top) so fg colors are not reversed.
@@ -1497,12 +1505,12 @@ fn accounts_default_masked_and_toggle_full_with_i_while_y_copies_full_id() {
     };
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
 
-    // Overview ('2'): accounts masked (`nov…`, `orb…`), no full id / label leaked
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // Overview ('1', default): accounts masked (`nov…`, compact backup `orb`), no full id / label leaked
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Overview);
     let ov = render_to_string(&mut app, 140, 40);
     assert!(ov.contains("nov…"), "{ov}");
-    assert!(ov.contains("orb…"), "{ov}");
+    assert!(ov.contains("备用: orb"), "{ov}");
     assert!(!ov.contains("nova-primary"), "full account name leaked on overview:\n{ov}");
     assert!(!ov.contains("orbit-backup"), "full account name leaked on overview:\n{ov}");
     assert!(!ov.contains("Orbit Tester"), "label leaked on overview:\n{ov}");
@@ -1586,8 +1594,8 @@ fn quota_row_has_space_between_bar_and_text_and_never_overflows_at_80_and_120_co
     };
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
 
-    // 140x40 Overview ('2') & Quota ('3'): bar has 1 space before `剩余`/pct, and nothing trails after `重置`
-    for tab_key in ['2', '3'] {
+    // 140x40 Overview ('1') & Quota ('3'): bar has 1 space before `剩余`/pct, and nothing trails after `重置`
+    for tab_key in ['1', '3'] {
         app.handle_key(KeyEvent::new(KeyCode::Char(tab_key), KeyModifiers::NONE));
         let screen = render_to_string(&mut app, 140, 40);
         assert_lines_fit_width(&screen, 140);
@@ -1608,7 +1616,7 @@ fn quota_row_has_space_between_bar_and_text_and_never_overflows_at_80_and_120_co
     }
 
     // 80x24 Overview & Quota: fits cleanly within 80 cols with no overflow
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Overview);
     let ov80 = render_to_string(&mut app, 80, 24);
     assert_lines_fit_width(&ov80, 80);
@@ -1747,6 +1755,7 @@ fn work_owner_missing_advice_tag_and_waiting_work_section_on_q_card() {
     let snap = parse_snapshot_json(raw, None, None).unwrap();
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/repo/demo"), 2);
 
+    app.tab = delegate_tui::app::ViewTab::Work;
     let list_screen = render_to_string(&mut app, 150, 24);
     let q01_line = list_screen
         .lines()
@@ -1930,8 +1939,8 @@ fn tui_eta_overview_runs_work_and_compact_phone_6col_badges() {
 
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/repo/demo"), 2);
 
-    // 1. Overview ('2') wide (140x40): running & wave ETA card with wave clock + blocked item in attention card
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // 1. Overview ('1', default) wide (140x40): running & wave ETA card with wave clock + blocked item in attention card
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     let ov_wide = render_to_string(&mut app, 140, 40);
     assert_lines_fit_width(&ov_wide, 140);
     assert!(ov_wide.contains("正在运行与波次预估"), "{ov_wide}");
@@ -1944,8 +1953,8 @@ fn tui_eta_overview_runs_work_and_compact_phone_6col_badges() {
     assert!(ov_narrow.contains("正在运行"), "{ov_narrow}");
     assert!(ov_narrow.contains("live-a"), "{ov_narrow}");
 
-    // 3. Work ('1') wide (180x32): shows wide focusBadge, pane title finish clock, and RunSub detail ETA line
-    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    // 3. Work ('2') wide (180x32): shows wide focusBadge, pane title finish clock, and RunSub detail ETA line
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     let work_wide = render_to_string(&mut app, 180, 32);
     assert_lines_fit_width(&work_wide, 180);
     assert!(work_wide.contains("05:10"), "{work_wide}");
@@ -2195,8 +2204,8 @@ fn quota_identity_mismatch_marks_unupdated_in_overview_and_accounts() {
         }
     }
 
-    // Overview ('2') wide (140x40) & narrow (80x24)
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // Overview ('1', default) wide (140x40) & narrow (80x24)
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     let ov_wide = render_to_string(&mut app, 140, 40);
     assert!(ov_wide.contains("身份不符，未更新"), "overview wide missing mismatch badge:\n{ov_wide}");
     let ov_narrow = render_to_string(&mut app, 80, 24);
@@ -2336,15 +2345,16 @@ fn tui_1126_fixes_ephemeral_work_rework_charts_quota_alert_and_stale_folding() {
 
     let snap = parse_snapshot_json(snap_json, Some(Path::new("/home/user")), None).unwrap();
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/user/norvane"), 5);
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
 
-    // 1. Merged Work tab (default '1'):
+    // 1. Merged Work tab ('2'):
     //    - unregistered running tasks (`rw-task` & `cmd-task`, deduplicated from ephemeral `R:cmd-task`)
     //      auto-expand in the 「未登记」 fold at the bottom, showing `跑命令` untruncated and `返工1轮` without English REWORK;
     //    - quota depletion stays out of top alert strip (keeps `3 额度(!)` badge);
     //    - dispatched queue folds by default;
-    //    - registered work items (`W119`, `W120`) show `1 工作(2)`, merged wait sentence, and advancing ETA (~04:40).
+    //    - registered work items (`W119`, `W120`) show `2 工作(2)`, merged wait sentence, and advancing ETA (~04:40).
     let work = render_to_string(&mut app, 180, 40);
-    assert!(work.contains("1 工作(2)"), "work tab count should exclude ephemeral R: row:\n{work}");
+    assert!(work.contains("2 工作(2)"), "work tab count should exclude ephemeral R: row:\n{work}");
     assert!(!work.contains("R:cmd-task"), "ephemeral R: row should not duplicate unregistered runs:\n{work}");
     assert!(work.contains("未登记"), "unregistered fold missing:\n{work}");
     assert!(work.contains("跑命令"), "expected full 跑命令:\n{work}");
@@ -2425,19 +2435,23 @@ fn overview_five_cards_dynamic_height_and_recent_deliveries_180x50_and_100x30() 
     let snap = parse_snapshot_json(&raw, Some(Path::new("/home/dev")), None).unwrap();
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/demo-api"), 5);
 
-    // Switch to Overview tab ('2')
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // Default tab is Overview ('1')
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     let screen180 = render_to_string(&mut app, 180, 50);
     assert_lines_fit_width(&screen180, 180);
     // Healthy state: NO alert strip line
     assert!(!screen180.contains("▲ 告警"), "healthy state must not render alert strip:\n{screen180}");
-    // Empty attention & empty running compress cleanly and show empty hints
-    assert!(screen180.contains("所有者待拍板 0 · 待主控 0"), "{screen180}");
+    // Empty attention compresses to 1-line green strip & empty running shows idle hint
+    assert!(screen180.contains("需要关注：等你 0 · 待主控 0"), "{screen180}");
     assert!(screen180.contains("空闲 · 无在跑或排队运行"), "{screen180}");
-    // Work chain card gets donated height -> shows many items (>= 12) without premature clipping
-    assert!(screen180.contains("W001") && screen180.contains("W012"), "work chain card should receive donated height:\n{screen180}");
-    // Cleaned deliveries appear from recentDeliveries with formatted time (NOT "-"), diff stats, and conclusion!
-    assert!(screen180.contains("已清理交付-01") && screen180.contains("已清理交付-10"), "recentDeliveries missing:\n{screen180}");
+    // Work chain card sits at top-left primary slot and shows work items cleanly
+    let pos_work = screen180.find("工作表推进链").expect("work chain card");
+    let pos_run = screen180.find("正在运行与波次预估").expect("running card");
+    let pos_deliv = screen180.find("最近交付").expect("deliveries card");
+    assert!(pos_work < pos_run && pos_run < pos_deliv, "left column order must be WorkChains -> Running -> Deliveries:\n{screen180}");
+    assert!(screen180.contains("W001") && screen180.contains("W012"), "work chain card should show active work items:\n{screen180}");
+    // Cleaned deliveries appear in bottom-left card with formatted time (NOT "-"), diff stats, and conclusion!
+    assert!(screen180.contains("已清理交付-01") && screen180.contains("已清理交付-08"), "recentDeliveries missing:\n{screen180}");
     assert!(screen180.contains("3f +45/-12 · 12m · 1轮"), "delivery diff/duration/rounds missing:\n{screen180}");
     assert!(screen180.contains("已完成清理后交付回归验证-01"), "delivery conclusion missing:\n{screen180}");
     assert!(screen180.contains("合入 abcdef1"), "delivery commit hash missing:\n{screen180}");
@@ -2455,7 +2469,7 @@ fn overview_five_cards_dynamic_height_and_recent_deliveries_180x50_and_100x30() 
     // Narrow 100x30: single-column flow, every line fits within 100 cols
     let screen100 = render_to_string(&mut app, 100, 30);
     assert_lines_fit_width(&screen100, 100);
-    assert!(screen100.contains("2总览"), "{screen100}");
+    assert!(screen100.contains("1总览"), "{screen100}");
     assert!(screen100.contains("▸ 需要关注"), "{screen100}");
 }
 
@@ -2606,7 +2620,7 @@ fn global_alert_strip_silent_when_healthy_and_visible_across_all_4_tabs_on_p0_p1
     }"#;
     let quota_only_snap = parse_snapshot_json(quota_only_raw, None, None).unwrap();
     let mut quota_only_app = App::new(quota_only_snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
-    quota_only_app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    quota_only_app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     let ov_no_banner = render_to_string(&mut quota_only_app, 180, 50);
     assert_lines_fit_width(&ov_no_banner, 180);
     assert!(
@@ -2797,7 +2811,8 @@ fn work_run_sub_renders_l1_card_risk_section_and_l0_fallback() {
 
     let snap = parse_snapshot_json(&raw, Some(Path::new("/home/dev")), None).unwrap();
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/repo-alpha"), 5);
-    // Default tab is Work ('1'); no registered work items -> 「未登记」 auto-expands chronologically:
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // Work tab ('2'); no registered work items -> 「未登记」 auto-expands chronologically:
     // risk-run (01:00:00) -> l0-only-run (01:03:00) -> clean-run (01:05:00).
     // Initial selection automatically lands on the first RunSub (`risk-run`).
 
@@ -2898,8 +2913,8 @@ fn remote_exec_cross_repo_and_reply_chain_at_80_and_120_cols() {
         5,
     );
 
-    // Overview tab ('2', 120 cols & 80 cols): shows remote run with host alias and collapsed reply chain
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // Overview tab ('1', default, 120 cols & 80 cols): shows remote run with host alias and collapsed reply chain
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     let ov120 = render_to_string(&mut app, 120, 34);
     assert_lines_fit_width(&ov120, 120);
     assert!(ov120.contains("底盘蒸馏 M4"), "remote run missing from 120-col overview:\n{ov120}");
@@ -2913,9 +2928,9 @@ fn remote_exec_cross_repo_and_reply_chain_at_80_and_120_cols() {
     assert!(ov80.contains("@gpu-1"), "remote host alias missing from 80-col overview:\n{ov80}");
     assert!(!ov80.contains("reply to "), "raw reply prefix leaked in 80-col overview:\n{ov80}");
 
-    // Work tab ('1', 120 cols): unregistered fold auto-expands with active running remote run
-    // prioritized above pending reply-chain sub-rows; initial selection lands on the running run.
-    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    // Work tab ('2', 120 cols): unregistered fold auto-expands with active running remote run
+    // prioritized above pending reply-chain sub-row (single current round #3); initial selection lands on the running run.
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     let remote_detail_120 = render_to_string(&mut app, 120, 36);
     assert_lines_fit_width(&remote_detail_120, 120);
     let pos_running = remote_detail_120
@@ -2929,8 +2944,8 @@ fn remote_exec_cross_repo_and_reply_chain_at_80_and_120_cols() {
         "running unregistered run must appear above pending runs:\n{remote_detail_120}"
     );
     assert!(
-        remote_detail_120.contains("模型蒸馏架构 #1") && remote_detail_120.contains("模型蒸馏架构 #3"),
-        "reply rounds (#1/#3) missing in 120-col work:\n{remote_detail_120}"
+        remote_detail_120.contains("模型蒸馏架构 #3") && !remote_detail_120.contains("模型蒸馏架构 #1"),
+        "left list should show only current active round #3 (not historical #1):\n{remote_detail_120}"
     );
     assert!(!remote_detail_120.contains("reply to "), "raw reply prefix leaked in work:\n{remote_detail_120}");
     assert!(remote_detail_120.contains("@gpu-1"), "remote host alias missing in 120-col work:\n{remote_detail_120}");
@@ -2947,12 +2962,13 @@ fn remote_exec_cross_repo_and_reply_chain_at_80_and_120_cols() {
     assert_lines_fit_width(&remote_narrow_80, 80);
     assert!(remote_narrow_80.contains("@gpu-1"), "remote host missing at 80 cols:\n{remote_narrow_80}");
 
-    // Move down to the pending reply chain -> right detail pane shows full 3-round details
-    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // round 1
+    // Move down to the pending reply chain -> right detail pane shows full 3-round details with compact basename paths (no absolute path wrapping)
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     let work120 = render_to_string(&mut app, 120, 36);
     assert_lines_fit_width(&work120, 120);
     assert!(work120.contains("会话轮次与各轮原文 (共 3 轮)"), "expanded reply rounds missing in detail:\n{work120}");
-    assert!(work120.contains("round-2-result.md"), "intra-run rework result path missing in detail:\n{work120}");
+    assert!(work120.contains("round-2-result.md (30 行 / 900 字)"), "compact basename+stats missing in detail:\n{work120}");
+    assert!(!work120.contains("/home/dev/.cache/delegate/archive"), "full absolute path must not clutter round list:\n{work120}");
     assert!(work120.contains("42 行") && work120.contains("1200 字"), "round stats missing in detail:\n{work120}");
 }
 
@@ -3008,8 +3024,8 @@ fn idle_remote_exec_does_not_shadow_review_or_activity_and_narrow_preserves_host
         5,
     );
 
-    // Overview ('2') at 120 cols (narrow left card, act_w == 0): preserves @gpu-2 even with long task name
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // Overview ('1', default) at 120 cols (narrow left card, act_w == 0): preserves @gpu-2 even with long task name
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     let ov120 = render_to_string(&mut app, 120, 30);
     assert_lines_fit_width(&ov120, 120);
     assert!(ov120.contains("[@gpu-2]"), "narrow overview dropped @gpu-2:\n{ov120}");
@@ -3019,8 +3035,8 @@ fn idle_remote_exec_does_not_shadow_review_or_activity_and_narrow_preserves_host
     assert_lines_fit_width(&ov180, 180);
     assert!(ov180.contains("在思考") || ov180.contains("pytest"), "idle remote shadowed local activity in overview:\n{ov180}");
 
-    // Work tab ('1') at 140 cols: unregistered active runs preserve `写·审查中` and `[pytest -q]` instead of shadowing with `[@gpu-1]`
-    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    // Work tab ('2') at 140 cols: unregistered active runs preserve `写·审查中` and `[pytest -q]` instead of shadowing with `[@gpu-1]`
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     let work140 = render_to_string(&mut app, 140, 30);
     assert_lines_fit_width(&work140, 140);
     assert!(work140.contains("写·审查中"), "idle remote shadowed review status:\n{work140}");
@@ -3064,7 +3080,8 @@ fn runs_detail_renders_agy_account_switch_notice() {
     }"#;
     let snap = parse_snapshot_json(raw, Some(Path::new("/home/dev")), None).unwrap();
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/repo-alpha"), 5);
-    // Default Work tab: move from Unregistered fold header to the RunSub
+    // Switch to Work tab ('2'): move from Unregistered fold header to the RunSub
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     let rendered = render_to_string(&mut app, 160, 30);
     assert!(
@@ -3161,7 +3178,8 @@ fn runs_detail_and_quota_tab_render_auto_switch_and_handoff_lines() {
     assert!(snap.agy_accounts.auto_switch.enabled);
     assert_eq!(snap.agy_accounts.auto_switch.refresh_minutes, 15);
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/repo-alpha"), 5);
-    // Default Work tab: move from Unregistered fold header to the RunSub
+    // Switch to Work tab ('2'): move from Unregistered fold header to the RunSub
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     let runs_rendered = render_to_string(&mut app, 160, 30);
     assert!(
@@ -3256,7 +3274,7 @@ fn overview_renders_line_stats_card_wide_and_narrow_and_survives_snapshot_refres
     let mut app = make_sample_app();
     app.snapshot.line_stats = Some(ls.clone());
     app.last_fingerprint = app.snapshot.data_fingerprint();
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Overview);
 
     // Wide overview (right column card)
@@ -3373,37 +3391,36 @@ fn overview_renders_code_size_card_gate_states_under_over_and_unconfigured() {
     app.snapshot.line_stats = Some(ls);
     app.last_fingerprint = app.snapshot.data_fingerprint();
 
-    // 1. Overview wide: card title + 3 gate states + secondary change footer
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // 1. Overview wide: compact 1-row per repo, exceeded gate in red, unconfigured omits redundant baseline prompt
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Overview);
     let wide = render_to_string(&mut app, 150, 48);
     assert_lines_fit_width(&wide, 150);
     assert!(wide.contains("代码量"), "{wide}");
-    // Within budget
-    assert!(wide.contains("demo-core") && wide.contains("现有 542k") && wide.contains("测试 112k") && wide.contains("文档 10k"), "{wide}");
-    assert!(wide.contains("基线 540k + 余量 60k = 600k") && wide.contains("还剩 57.6k"), "{wide}");
+    // Within budget (compact 1 row with inline remaining)
+    assert!(wide.contains("demo-core") && wide.contains("542k") && wide.contains("测112k") && wide.contains("文10k") && wide.contains("剩57.6k"), "{wide}");
     // Exceeded budget (N = 62,345 - 50,000 = 12,345 -> 12.3k)
-    assert!(wide.contains("demo-tools") && wide.contains("现有 62.3k") && wide.contains("测试 8.4k") && wide.contains("文档 1.8k"), "{wide}");
+    assert!(wide.contains("demo-tools") && wide.contains("62.3k") && wide.contains("测8.4k") && wide.contains("文1.8k"), "{wide}");
     assert!(wide.contains("⚠ 需要整理 12.3k 行（超门禁线 55k，基线 50k）"), "{wide}");
-    // Unconfigured
-    assert!(wide.contains("demo-new") && wide.contains("现有 14.2k") && wide.contains("测试 3.1k") && wide.contains("文档 1.2k"), "{wide}");
-    assert!(wide.contains("未设门禁 · delegate lines baseline"), "{wide}");
+    // Unconfigured: compact 1 row, NO repetitive `未设门禁 · delegate lines baseline`
+    assert!(wide.contains("demo-new") && wide.contains("14.2k") && wide.contains("测3.1k") && wide.contains("文1.2k"), "{wide}");
+    assert!(!wide.contains("未设门禁 · delegate lines baseline"), "redundant unconfigured prompt must be removed:\n{wide}");
     // Secondary change line at bottom
     assert!(wide.contains("改动  近 7 天日均 +1.4k · 委派 77% · 41 行/M tok"), "{wide}");
 
-    // 2. Overview narrow: single-column flow also renders all 3 gate states cleanly
+    // 2. Overview narrow: single-column flow also renders compact rows & exceeded gate cleanly
     let narrow = render_to_string(&mut app, 80, 56);
     assert_lines_fit_width(&narrow, 80);
     assert!(narrow.contains("▸ 代码量"), "{narrow}");
-    assert!(narrow.contains("基线 540k + 余量 60k = 600k") && narrow.contains("还剩 57.6k"), "{narrow}");
+    assert!(narrow.contains("剩57.6k"), "{narrow}");
     assert!(narrow.contains("⚠ 需要整理 12.3k 行"), "{narrow}");
-    assert!(narrow.contains("未设门禁 · delegate lines baseline"), "{narrow}");
+    assert!(!narrow.contains("未设门禁"), "{narrow}");
     assert!(narrow.contains("改动  近 7 天日均 +1.4k"), "{narrow}");
 
-    // 3. Compact narrow width: unconfigured hint degrades to command only without overflow
+    // 3. Compact narrow width fits without overflow
     let compact = render_to_string(&mut app, 36, 56);
     assert_lines_fit_width(&compact, 36);
-    assert!(compact.contains("delegate lines baseline"), "{compact}");
+    assert!(compact.contains("demo-core") && compact.contains("demo-new"), "{compact}");
 }
 
 #[test]
@@ -3784,12 +3801,14 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
     let snap = parse_snapshot_json(raw, Some(Path::new("/home/dev")), None).unwrap();
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/demo-api"), 5);
 
-    // 1. Default tab is Work (4 tabs total, no Runs tab).
+    // 1. Default tab is Overview ('1'); switch to Work ('2') (4 tabs total, no Runs tab).
+    assert_eq!(app.tab, ViewTab::Overview);
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Work);
     let initial = render_to_string(&mut app, 150, 32);
     assert_lines_fit_width(&initial, 150);
-    assert!(initial.contains("1 工作(1)"), "count should exclude done & ephemeral:\n{initial}");
-    assert!(initial.contains("2 总览") && initial.contains("3 额度") && initial.contains("4 事件"), "{initial}");
+    assert!(initial.contains("2 工作(1)"), "count should exclude done & ephemeral:\n{initial}");
+    assert!(initial.contains("1 总览") && initial.contains("3 额度") && initial.contains("4 事件"), "{initial}");
     assert!(!initial.contains("3 运行"), "Runs tab must be removed:\n{initial}");
     assert!(!initial.contains("R:ad-hoc-check"), "ephemeral work row must be hidden:\n{initial}");
 
@@ -3895,7 +3914,7 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // expand W101 runs
     let w101_expanded = render_to_string(&mut app, 150, 32);
     assert!(w101_expanded.contains("▾ ✓ W101"), "{w101_expanded}");
-    assert!(w101_expanded.contains("#1") && w101_expanded.contains("#2"), "reply rounds (#1/#2) missing:\n{w101_expanded}");
+    assert!(w101_expanded.contains("#2") && !w101_expanded.contains("补强回退用例 #1"), "multi-round left list shows current round #2 only:\n{w101_expanded}");
     assert!(w101_expanded.contains("已合入"), "merged status missing on applied round:\n{w101_expanded}");
 
     // 7. Expand 「未登记」 fold at the bottom -> reveals ad-hoc unregistered run.
@@ -4029,33 +4048,33 @@ fn w320_rework_overview_4_tab_hints_active_pool_and_historical_applied_round() {
     let snap = parse_snapshot_json(raw, Some(Path::new("/home/dev")), None).unwrap();
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/demo-api"), 5);
 
-    // 1. Work tab (default '1'): historical round with state="applied" displays "已合入" (not "历史"),
-    //    and round 2 displays tokensDelta (50.0K), NOT session-cumulative 90.0K.
+    // 1. Work tab ('2'): multi-round run shows current active round #2 with tokensDelta (50.0K),
+    //    NOT session-cumulative 90.0K, and avoids cluttering left list with historical round #1.
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     let work_screen = render_to_string(&mut app, 150, 30);
-    assert!(work_screen.contains("写·已合入"), "historical applied round should display 写·已合入:\n{work_screen}");
-    assert!(work_screen.contains("50.0K"), "reply round should display tokensDelta 50.0K:\n{work_screen}");
+    assert!(work_screen.contains("#2") && work_screen.contains("50.0K"), "reply round should display tokensDelta 50.0K:\n{work_screen}");
     assert!(!work_screen.contains("90.0K"), "reply round must not display cumulative 90.0K:\n{work_screen}");
 
-    // 2. Overview tab ('2'): all hints point to 4-tab layout (按 1 / 按 3), zero old 按 2/按 4/按 3 查看,
-    //    and card ③ header counts wc.active_pool() == 0 (excluding ephemeral R:hist-r2).
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    // 2. Overview tab ('1'): all hints point to 4-tab layout (按 2 / 按 3), zero old 按 1 查看/按 4/按 3 查看,
+    //    and WorkChains header counts wc.active_pool() == 0 (excluding ephemeral R:hist-r2) and shows 空闲 (no contradictory 剩余).
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     let ov_wide = render_to_string(&mut app, 180, 44);
     assert_lines_fit_width(&ov_wide, 180);
-    assert!(ov_wide.contains("推进 0 项"), "overview card ③ must exclude ephemeral items (wc.active_pool=0):\n{ov_wide}");
-    assert!(ov_wide.contains("按 1 查看工作表"), "empty work chain hint should point to tab 1:\n{ov_wide}");
-    assert!(ov_wide.contains("按 1 详"), "deferred footnote hint should point to tab 1:\n{ov_wide}");
-    assert!(ov_wide.contains("按 1 查看续派队列"), "dagQueue hint should point to tab 1:\n{ov_wide}");
-    assert!(ov_wide.contains("按 1 查看"), "stale pending fold hint should point to tab 1:\n{ov_wide}");
+    assert!(ov_wide.contains("推进 0 项 · 空闲"), "overview WorkChains must exclude ephemeral items & show 空闲 when 0:\n{ov_wide}");
+    assert!(ov_wide.contains("按 2 查看工作表"), "empty work chain hint should point to tab 2:\n{ov_wide}");
+    assert!(ov_wide.contains("按 2 详"), "deferred footnote hint should point to tab 2:\n{ov_wide}");
+    assert!(ov_wide.contains("按 2 查看续派队列"), "dagQueue hint should point to tab 2:\n{ov_wide}");
+    assert!(ov_wide.contains("按 2 查看"), "stale pending fold hint should point to tab 2:\n{ov_wide}");
     assert!(ov_wide.contains("按 3 核对"), "quota identityMismatch hint should point to tab 3:\n{ov_wide}");
     assert!(ov_wide.contains("按 3 详"), "7d trend hint should point to tab 3:\n{ov_wide}");
-    assert!(!ov_wide.contains("按 2 查看工作表") && !ov_wide.contains("按 4 核对") && !ov_wide.contains("按 4 详") && !ov_wide.contains("按 3 查看"), "stale 5-tab hint leaked in wide overview:\n{ov_wide}");
+    assert!(!ov_wide.contains("按 1 查看工作表") && !ov_wide.contains("按 4 核对") && !ov_wide.contains("按 4 详") && !ov_wide.contains("按 3 查看"), "stale hint leaked in wide overview:\n{ov_wide}");
 
     let ov_narrow = render_to_string(&mut app, 96, 56);
     assert_lines_fit_width(&ov_narrow, 96);
-    assert!(ov_narrow.contains("推进 0 ·"), "narrow overview card ③ must exclude ephemeral items:\n{ov_narrow}");
-    assert!(ov_narrow.contains("按 1 展开"), "narrow stale fold hint should point to tab 1:\n{ov_narrow}");
-    assert!(ov_narrow.contains("按 1 查看工作表"), "narrow empty work chain hint should point to tab 1:\n{ov_narrow}");
-    assert!(!ov_narrow.contains("按 2 查看工作表") && !ov_narrow.contains("按 3 展开"), "stale 5-tab hint leaked in narrow overview:\n{ov_narrow}");
+    assert!(ov_narrow.contains("推进 0 ·"), "narrow overview WorkChains must exclude ephemeral items:\n{ov_narrow}");
+    assert!(ov_narrow.contains("按 2 展开"), "narrow stale fold hint should point to tab 2:\n{ov_narrow}");
+    assert!(ov_narrow.contains("按 2 查看工作表"), "narrow empty work chain hint should point to tab 2:\n{ov_narrow}");
+    assert!(!ov_narrow.contains("按 1 查看工作表") && !ov_narrow.contains("按 3 展开"), "stale hint leaked in narrow overview:\n{ov_narrow}");
 }
 
 #[test]
@@ -4139,7 +4158,7 @@ fn colab_capsule_detail_card_confirm_modal_and_silent_hidden_p7() {
         updated_at_epoch: Some(now),
         ..ColabState::default()
     });
-    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     let ov_running = render_to_string(&mut app, 180, 42);
     assert_lines_fit_width(&ov_running, 180);
     assert!(
@@ -4252,6 +4271,7 @@ fn colab_multi_session_stop_modal_targets_alerting_session_and_top_bar_fits_medi
     use delegate_tui::colab::{ColabIdleAlert, ColabIdleReason, ColabSession, ColabState};
 
     let mut app = make_sample_app();
+    app.tab = delegate_tui::app::ViewTab::Work;
     let now = current_utc_epoch();
 
     // 1. Multi-session: sessions[0] is healthy (`train-a` L4), sessions[1] is alerting (`train-b` A100).
@@ -4536,8 +4556,9 @@ fn unregistered_runs_prioritize_active_and_fold_converged_history_with_space_and
     )
     .expect("snapshot parses");
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/app"), 5);
+    app.tab = delegate_tui::app::ViewTab::Work;
 
-    // Default first screen (120x24): running runs at very top, pending below them, all 12 converged
+    // Work first screen (120x24): running runs at very top, pending below them, all 12 converged
     // historical runs collapsed under `▸ 历史已收敛 12 条（Space 展开）` (not crowding first screen).
     let screen = render_to_string(&mut app, 120, 24);
     assert_lines_fit_width(&screen, 120);
@@ -4653,6 +4674,7 @@ fn deferred_and_candidates_fold_labels_drop_expand_hint_when_expanded() {
     )
     .expect("snapshot parses");
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/app"), 5);
+    app.tab = delegate_tui::app::ViewTab::Work;
 
     // 1. Collapsed `暂缓 1 条`: left shows `▸ 暂缓 1 条（最早 17:42 · Space 展开）`
     let def_idx = app
@@ -4870,6 +4892,7 @@ fn seven_second_opinion_fixes_semantics_alignment_alerts_folds_and_dates() {
     assert_eq!(stopped_applied.state_badge(), "已合入");
 
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/app"), 5);
+    app.tab = ViewTab::Work;
     app.work_deferred_expanded = true;
     app.work_unregistered_expanded = Some(true);
     app.work_unregistered_history_expanded = true;
@@ -4886,10 +4909,10 @@ fn seven_second_opinion_fixes_semantics_alignment_alerts_folds_and_dates() {
     let screen = render_to_string(&mut app, 120, 38);
     assert_lines_fit_width(&screen, 120);
 
-    // Fix 1a: historical question round renders muted `·` + `写·曾提问`, NOT `?` / `等决定`.
+    // Multi-round left list shows current round #2 only (no duplicate historical #1 row) and never shows active `写·等决定`.
     assert!(
-        screen.contains("· 阶段 2 · T1.1 #1") && screen.contains("写·曾提问"),
-        "historical question round should render muted 曾提问:\n{screen}"
+        screen.contains("阶段 2 · T1.1 #2") && !screen.contains("阶段 2 · T1.1 #1"),
+        "left list should show current round #2 only without historical round #1:\n{screen}"
     );
     assert!(
         !screen.contains("写·等决定"),
@@ -4952,16 +4975,16 @@ fn seven_second_opinion_fixes_semantics_alignment_alerts_folds_and_dates() {
         "run token column right edge must vertically align with header 用量:\nheader: {header_left_pane}\nrun:    {run_left_pane}"
     );
 
-    // Fix 3: on tab 1 (`1 工作`), alert strip must NOT display dead `→ 按 1`; shows `按 1 定位`.
+    // Fix 3: on tab 2 (`2 工作`), alert strip must NOT display dead `→ 按 2`; shows `按 2 定位`.
     let alert_line = screen
         .lines()
         .find(|l| l.contains("▲ 告警(1)"))
         .expect("alert strip visible");
     assert!(
-        !alert_line.contains("→ 按 1") && alert_line.contains("按 1 定位"),
-        "same-tab alert strip must replace dead `→ 按 1` with locate hint:\n{alert_line}"
+        !alert_line.contains("→ 按 2") && alert_line.contains("按 2 定位"),
+        "same-tab alert strip must replace dead `→ 按 2` with locate hint:\n{alert_line}"
     );
-    // On Overview tab (`2 总览`), alert strip keeps `→ 按 1`.
+    // On Overview tab (`1 总览`), alert strip keeps `→ 按 2`.
     app.tab = ViewTab::Overview;
     let ov_screen = render_to_string(&mut app, 120, 38);
     let ov_alert = ov_screen
@@ -4969,8 +4992,8 @@ fn seven_second_opinion_fixes_semantics_alignment_alerts_folds_and_dates() {
         .find(|l| l.contains("▲ 告警(1)"))
         .expect("overview alert strip visible");
     assert!(
-        ov_alert.contains("→ 按 1"),
-        "non-Work tab alert strip must keep `→ 按 1`:\n{ov_alert}"
+        ov_alert.contains("→ 按 2"),
+        "non-Work tab alert strip must keep `→ 按 2`:\n{ov_alert}"
     );
     app.tab = ViewTab::Work;
 
@@ -5000,12 +5023,12 @@ fn seven_second_opinion_fixes_semantics_alignment_alerts_folds_and_dates() {
         "expanded fold detail pane must show summary and consistent hints:\n{screen}"
     );
 
-    // Fix 3 interaction: pressing `1` while already on `1 工作` jumps directly to the alerting run!
-    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    // Fix 3 interaction: pressing `2` while already on `2 工作` jumps directly to the alerting run!
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(
         app.selected_run().map(|r| r.run.as_str()),
         Some("20261130-100000-line-b-b0-reproject"),
-        "pressing `1` on Work tab must jump to the active Work alert target"
+        "pressing `2` on Work tab must jump to the active Work alert target"
     );
 
     // Fix 6: detail pane round list uses Chinese `续复` instead of English `reply`.
@@ -5096,4 +5119,426 @@ fn dump_html_cli_and_all_tabs_render_self_contained_dark_html() {
     assert!(stdout_html.contains("<pre class=\"tui-screen\" data-cols=\"80\" data-rows=\"24\">"));
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn board_ux_owner_pinned_section_repo_lane_filter_and_stage_tags() {
+    use delegate_tui::app::{FocusPane, Overlay, ViewTab};
+    use delegate_tui::data::parse_snapshot_json;
+
+    let raw = r#"{
+        "schemaVersion": 1,
+        "todayYmd": "2026-11-30",
+        "repos": [
+            {
+                "path": "/home/dev/demo-app",
+                "label": "demo-app",
+                "runs": [
+                    {"run":"20261130-100001-scout","name":"scout-arch","state":"scouting","mode":"read-only","tier":"scout","model":"m","workId":"W1"},
+                    {"run":"20261130-100002-code","name":"impl-kernel","state":"running","mode":"write","tier":"write","model":"m","workId":"W2"},
+                    {"run":"20261130-100003-acc","name":"verify-gpu","state":"running","mode":"write","tier":"write","model":"m","activity":{"kind":"running_accept","label":"在跑验收"},"workId":"W3"},
+                    {"run":"20261130-100004-rev","name":"review-net","state":"running","mode":"write","tier":"write","model":"m","review":{"status":"reviewing","round":1},"workId":"W4"},
+                    {"run":"20261130-100005-rew","name":"fix-race","state":"running","mode":"write","tier":"write","model":"m","review":{"status":"reworking","round":1,"reworkRounds":1},"workId":"W5"},
+                    {"run":"20261130-100006-deliv","name":"ready-land","state":"delivered","mode":"write","tier":"write","model":"m","changes":{"files":2,"added":15,"deleted":3},"workId":"W6","worktreeSource":"/home/dev/demo-skills"}
+                ]
+            },
+            {
+                "path": "/home/dev/demo-skills",
+                "label": "demo-skills",
+                "runs": []
+            }
+        ],
+        "work": [
+            {"id":"Q01","title":"决定发版策略","repo":"/home/dev/demo-skills","repoLabel":"demo-skills","state":"ready","owner":{"kind":"nod","ask":"是否本周切到 v2","recommendation":"先灰度 10%","ifUndecided":"暂不切流","cost":"零成本"},"createdAt":"2026-11-30T01:00:00Z","updatedAt":"2026-11-30T01:00:00Z"},
+            {"id":"W1","title":"探路架构","repo":"/home/dev/demo-app","repoLabel":"demo-app","state":"active","runs":["20261130-100001-scout"],"createdAt":"2026-11-30T01:00:00Z","updatedAt":"2026-11-30T01:00:00Z"},
+            {"id":"W2","title":"编写核函数","repo":"/home/dev/demo-app","repoLabel":"demo-app","state":"active","runs":["20261130-100002-code"],"createdAt":"2026-11-30T01:00:00Z","updatedAt":"2026-11-30T01:00:00Z"},
+            {"id":"W3","title":"跑通验收","repo":"/home/dev/demo-app","repoLabel":"demo-app","state":"active","runs":["20261130-100003-acc"],"createdAt":"2026-11-30T01:00:00Z","updatedAt":"2026-11-30T01:00:00Z"},
+            {"id":"W4","title":"网络层审查","repo":"/home/dev/demo-app","repoLabel":"demo-app","state":"active","runs":["20261130-100004-rev"],"createdAt":"2026-11-30T01:00:00Z","updatedAt":"2026-11-30T01:00:00Z"},
+            {"id":"W5","title":"修竞态返工","repo":"/home/dev/demo-app","repoLabel":"demo-app","state":"active","runs":["20261130-100005-rew"],"createdAt":"2026-11-30T01:00:00Z","updatedAt":"2026-11-30T01:00:00Z"},
+            {"id":"W6","title":"合入前校验","repo":"/home/dev/demo-app","repoLabel":"demo-app","state":"attention","runs":["20261130-100006-deliv"],"createdAt":"2026-11-30T01:00:00Z","updatedAt":"2026-11-30T01:00:00Z"}
+        ],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": []
+    }"#;
+
+    let snap = parse_snapshot_json(raw, None, None).expect("parse board ux snapshot");
+    let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
+    assert_eq!(app.tab, ViewTab::Overview);
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert_eq!(app.tab, ViewTab::Work);
+
+    // 1. Pinned Owner section (`◆ 待你拍板 1 条`) at top + all 6 stage tags visible
+    let s140 = render_to_string(&mut app, 140, 42);
+    assert_lines_fit_width(&s140, 140);
+    assert!(s140.contains("◆ 待你拍板 1 条"), "pinned owner section missing:\n{s140}");
+    assert!(s140.contains("泳道:全部(l)"), "lane hint missing in title bar:\n{s140}");
+    for tag in ["[探路]", "[编码]", "[验收]", "[审查]", "[返工]", "[待合]"] {
+        assert!(s140.contains(tag), "missing stage tag {tag}:\n{s140}");
+    }
+
+    // Pressing Enter on Q01 in wide screen focuses detail pane directly
+    assert_eq!(app.selected_work_item().map(|w| w.id.as_str()), Some("Q01"));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.focus, FocusPane::Detail);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.focus, FocusPane::List);
+
+    // Pressing Enter on Q01 in narrow screen opens WorkCard overlay directly
+    let _ = render_to_string(&mut app, 90, 30);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.overlay, Overlay::WorkCard { ref work_id, .. } if work_id == "Q01"));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Selecting W3 shows `阶段:验收` in right-hand WorkCard header; selecting its RunSub shows `[验收]` in detail header
+    assert!(app.jump_to_work_id("W3"));
+    let s_w3 = render_to_string(&mut app, 140, 36);
+    assert!(s_w3.contains("阶段:验收"), "work card header missing stage pill:\n{s_w3}");
+    assert!(app.jump_to_run_by_id("20261130-100003-acc"));
+    let s_r3 = render_to_string(&mut app, 140, 36);
+    assert!(s_r3.contains("[验收]"), "run detail header missing stage pill:\n{s_r3}");
+
+    // 2. Repo lane quick switch (`l` key): 全部 -> demo-app -> demo-skills -> 全部
+    assert_eq!(
+        app.available_work_repos(),
+        vec!["demo-app".to_string(), "demo-skills".to_string()]
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    assert_eq!(app.work_repo_filter.as_deref(), Some("demo-app"));
+    let s_app = render_to_string(&mut app, 120, 30);
+    assert_lines_fit_width(&s_app, 120);
+    assert!(s_app.contains("泳道:demo-app"), "{s_app}");
+    // demo-app lane has 0 owner items -> `◆ 待你拍板` takes ZERO space and excludes Q01!
+    let app_body = &s_app[s_app.find("泳道:demo-app").expect("demo-app header")..];
+    assert!(
+        !app_body.contains("待你拍板"),
+        "0 owner items in lane must take zero space:\n{s_app}"
+    );
+    assert!(app_body.contains("W2") && !app_body.contains("Q01"), "{s_app}");
+
+    // Switch to demo-skills lane: only Q01 visible
+    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    assert_eq!(app.work_repo_filter.as_deref(), Some("demo-skills"));
+    let s_skills = render_to_string(&mut app, 120, 30);
+    assert_lines_fit_width(&s_skills, 120);
+    assert!(s_skills.contains("泳道:demo-skills"), "{s_skills}");
+    assert!(
+        s_skills.contains("Q01") && !s_skills.contains("W2"),
+        "demo-skills lane leaked demo-app work:\n{s_skills}"
+    );
+
+    // Cross-repo jump_to_run_by_id: W6 belongs to demo-app while its run's worktreeSource is
+    // demo-skills; jumping to that run while filtered to demo-skills must clear the lane filter
+    // so parent work item W6 is not filtered out and the run is actually selected.
+    assert!(app.jump_to_run_by_id("20261130-100006-deliv"));
+    assert_eq!(app.work_repo_filter, None);
+    assert_eq!(
+        app.selected_run().map(|r| r.run.as_str()),
+        Some("20261130-100006-deliv")
+    );
+
+    // Esc resets lane filter back to All
+    app.work_repo_filter = Some("demo-skills".to_string());
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.work_repo_filter, None);
+    let s_reset = render_to_string(&mut app, 120, 30);
+    assert!(s_reset.contains("Q01") && s_reset.contains("W2"), "{s_reset}");
+}
+
+#[test]
+fn gpu_and_colab_side_by_side_compute_card_and_wide_top_bar_capsule() {
+    use delegate_tui::app::ViewTab;
+    use delegate_tui::colab::ColabState;
+    use delegate_tui::gpu::{GpuDevice, GpuState};
+    use std::process::Command;
+
+    let mut app = make_work_sample_app(None);
+    assert!(app.gpu.is_none());
+
+    // 1. P7: when gpu is None, zero GPU chrome anywhere
+    app.tab = ViewTab::Overview;
+    let ov_no_gpu = render_to_string(&mut app, 140, 38);
+    assert!(!ov_no_gpu.contains("GPU"), "P7 violation:\n{ov_no_gpu}");
+
+    // 2. Attach both remote GPU (5090 on gpu-1) and Colab (idle 2499.8 CU)
+    app.colab = Some(ColabState {
+        cli_available: true,
+        balance_x100: Some(249_980),
+        rate_per_hr_x100: 0,
+        active_assignments: 0,
+        updated_at_epoch: Some(1_700_000_000),
+        ..ColabState::default()
+    });
+    app.gpu = Some(GpuState {
+        devices: vec![GpuDevice {
+            host: "gpu-1".to_string(),
+            name: "NVIDIA GeForce RTX 5090".to_string(),
+            short_name: "5090".to_string(),
+            util_pct: Some(42),
+            mem_used_mib: Some(12288),
+            mem_total_mib: Some(32607),
+            power_w: Some(180),
+        }],
+        updated_at_epoch: Some(1_700_000_000),
+        stale: false,
+        last_error: None,
+    });
+
+    // Overview at 120x38: combined side-by-side compute card shows both GPU and Colab cleanly;
+    // top bar (< 135 cols) keeps Colab and does NOT crowd it out with GPU capsule.
+    let ov120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&ov120, 120);
+    let top120 = ov120.lines().next().unwrap_or("");
+    assert!(
+        top120.contains("Colab 2.5k") || top120.contains("Colab 2499.8"),
+        "120-col top bar must preserve Colab:\n{top120}"
+    );
+    assert!(!top120.contains("GPU 5090"), "top bar < 135 cols must not insert GPU capsule:\n{top120}");
+    assert!(
+        ov120.contains("5090 · 42% · 12/32G · 180W"),
+        "120-col overview missing full GPU telemetry:\n{ov120}"
+    );
+    assert!(
+        ov120.contains("Colab"),
+        "120-col overview missing side-by-side Colab:\n{ov120}"
+    );
+
+    // Overview at 160x45: wide top bar (>= 135 cols) shows BOTH Colab AND GPU capsule;
+    // body renders two side-by-side bordered cards (`GPU 算力` + `Colab 算力`).
+    let ov160 = render_to_string(&mut app, 160, 45);
+    assert_lines_fit_width(&ov160, 160);
+    let top160 = ov160.lines().next().unwrap_or("");
+    assert!(
+        top160.contains("Colab") && top160.contains("GPU 5090 42%"),
+        "160-col top bar should show both Colab and GPU capsule:\n{top160}"
+    );
+    assert!(
+        ov160.contains("GPU 算力") && ov160.contains("Colab 算力") && ov160.contains("5090 · 42% · 12/32G · 180W"),
+        "160-col overview should render side-by-side GPU and Colab cards:\n{ov160}"
+    );
+
+    // Quota tab (`3 额度`) at 120x38: renders GPU + Colab side by side
+    app.tab = ViewTab::Quota;
+    let q120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&q120, 120);
+    assert!(
+        q120.contains("5090 · 42% · 12/32G · 180W") && q120.contains("Colab"),
+        "120-col quota tab missing GPU + Colab compute cards:\n{q120}"
+    );
+
+    // Narrow Overview (< 110 cols) shows GPU section cleanly
+    app.tab = ViewTab::Overview;
+    let ov80 = render_to_string(&mut app, 80, 40);
+    assert_lines_fit_width(&ov80, 80);
+    assert!(
+        ov80.contains("5090 · 42% · 12/32G · 180W"),
+        "80-col narrow overview missing GPU metrics:\n{ov80}"
+    );
+
+    // End-to-end `--dump-html --snapshot` with `DELEGATE_GPU_STATUS_FILE`
+    let tmp = std::env::temp_dir().join(format!(
+        "delegate-tui-gpu-dump-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let snap_path = tmp.join("snap.json");
+    let gpu_path = tmp.join("gpu-status.json");
+    std::fs::write(
+        &snap_path,
+        r#"{"schemaVersion":1,"repos":[],"work":[],"events":[],"lane":{},"dagQueue":[],"merges":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &gpu_path,
+        r#"{"updatedAt":"2026-11-30T09:00:00Z","host":"gpu-1","gpus":[{"name":"NVIDIA GeForce RTX 5090","utilPct":42,"memUsedMiB":12288,"memTotalMiB":32607,"powerW":180}]}"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_delegate-tui");
+    let out = Command::new(bin)
+        .env("DELEGATE_GPU_STATUS_FILE", &gpu_path)
+        .args([
+            "--dump-html",
+            "120x38",
+            "--tab",
+            "overview",
+            "--snapshot",
+            snap_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run dump-html with DELEGATE_GPU_STATUS_FILE");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let html = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        html.contains("5090")
+            && html.contains("42%")
+            && html.contains("12/32G")
+            && html.contains("180W")
+            && html.contains("gpu-1"),
+        "dump-html should render GPU telemetry from DELEGATE_GPU_STATUS_FILE"
+    );
+    // Isolation: --snapshot without DELEGATE_GPU_STATUS_FILE does not render host GPU status
+    let out_isolated = Command::new(bin)
+        .env_remove("DELEGATE_GPU_STATUS_FILE")
+        .args([
+            "--dump-html",
+            "120x38",
+            "--tab",
+            "overview",
+            "--snapshot",
+            snap_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run isolated dump-html");
+    assert!(out_isolated.status.success());
+    let iso_html = String::from_utf8_lossy(&out_isolated.stdout);
+    assert!(
+        !iso_html.contains("5090"),
+        "isolated --snapshot dump-html must not leak host GPU status"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn overview_4_quadrant_cross_repo_zero_contradiction_quota_titles_and_events_hint() {
+    use delegate_tui::app::ViewTab;
+    use delegate_tui::data::parse_snapshot_json;
+
+    let raw = r#"{
+        "schemaVersion": 1,
+        "todayYmd": "2026-11-30",
+        "repos": [{
+            "path": "/home/dev/demo-app",
+            "runs": [
+                {
+                    "run": "20261130-164703-distill",
+                    "name": "line-b-stage2",
+                    "state": "running",
+                    "mode": "write",
+                    "modelName": "neon",
+                    "elapsedSeconds": 3400,
+                    "worktreeSource": "/home/dev/demo-app/tools/demo-rl"
+                },
+                {
+                    "run": "20261130-172243-tui-ux",
+                    "name": "delegate-tui-board",
+                    "state": "running",
+                    "mode": "write",
+                    "modelName": "neon",
+                    "elapsedSeconds": 1080,
+                    "worktreeSource": "/home/dev/demo-lib"
+                },
+                {
+                    "run": "20261130-171849-web",
+                    "name": "web-clear-screen",
+                    "state": "running",
+                    "mode": "write",
+                    "modelName": "neon",
+                    "elapsedSeconds": 1260,
+                    "worktreeSource": "/home/dev/demo-app"
+                }
+            ]
+        }],
+        "work": [],
+        "eta": {
+            "work": {
+                "writeChains": 1,
+                "devWallRange": "<5m",
+                "earliestFinishP50Clock": "18:00"
+            }
+        },
+        "events": [
+            {"seq": 1, "at": "2026-11-30T09:22:43Z", "run": "20261130-172243-tui-ux", "repo": "/home/dev/demo-app", "kind": "started", "payload": {"name": "delegate-tui-board"}}
+        ],
+        "agyAccounts": {
+            "active": "alpha-primary",
+            "accounts": [
+                {
+                    "id": "alpha-primary",
+                    "email": "alpha-primary@example.test",
+                    "active": true,
+                    "quota": {
+                        "fetchedAt": "2026-11-30T10:00:00Z",
+                        "ok": true,
+                        "ageSeconds": 240,
+                        "entries": [
+                            {"pool": "Gemini Models", "window": "weekly", "remainingPct": 70.0, "resetInSeconds": 518400},
+                            {"pool": "Gemini Models", "window": "fiveHour", "remainingPct": 93.0, "resetInSeconds": 12000}
+                        ]
+                    }
+                },
+                {
+                    "id": "beta-backup",
+                    "email": "beta@example.test",
+                    "active": false,
+                    "quota": {
+                        "fetchedAt": "2026-11-30T10:00:00Z",
+                        "ok": true,
+                        "ageSeconds": 240,
+                        "entries": [
+                            {"pool": "Gemini Models", "window": "weekly", "remainingPct": 7.0, "resetInSeconds": 200000}
+                        ]
+                    }
+                },
+                {
+                    "id": "gamma-backup",
+                    "email": "gamma@example.test",
+                    "active": false,
+                    "quota": {
+                        "fetchedAt": "2026-11-30T10:00:00Z",
+                        "ok": true,
+                        "ageSeconds": 240,
+                        "entries": [
+                            {"pool": "Gemini Models", "window": "weekly", "remainingPct": 21.0, "resetInSeconds": 200000}
+                        ]
+                    }
+                }
+            ]
+        },
+        "analytics": {
+            "daily7d": [
+                {"ymd": "2026-11-30", "date": "11-30", "mergedCount": 42, "medianMergeSecs": 1320, "totalChains": 50, "firstRoundPass": 39}
+            ]
+        },
+        "lane": {},
+        "dagQueue": [],
+        "merges": []
+    }"#;
+
+    let snap = parse_snapshot_json(raw, None, None).expect("parse 4-quadrant snapshot");
+    let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/demo-app"), 5);
+    assert_eq!(app.tab, ViewTab::Overview);
+
+    // 1. Overview 120x38:
+    //    - `工作表推进链 (推进 0 项 · 空闲)` never contradicts itself with `剩余 <5m`
+    //    - Cross-repo runs show real repo names (`demo-rl`, `demo-lib`, `demo-app`)
+    //    - Backup accounts fold into compact `备用: bet 7% · gam 21%`
+    let ov120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&ov120, 120);
+    assert!(ov120.contains("工作表推进链 (推进 0 项 · 空闲)"), "zero active items must show 空闲:\n{ov120}");
+    assert!(!ov120.contains("推进 0 项 · 剩余"), "contradictory 推进 0 项 · 剩余 leaked:\n{ov120}");
+    assert!(
+        ov120.contains("demo-rl") && ov120.contains("demo-lib") && ov120.contains("demo-app"),
+        "running card must display real target repo names from worktreeSource:\n{ov120}"
+    );
+    assert!(
+        ov120.contains("备用: bet 7% · gam 21%"),
+        "backup accounts should fold into compact summary line on Overview:\n{ov120}"
+    );
+
+    // 2. Quota tab (`3 额度`) at 120x38: right-pane titles fit with zero ellipsis truncation
+    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    let q120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&q120, 120);
+    let title_24h = q120.lines().find(|l| l.contains("24h 走势")).expect("24h title");
+    assert!(!title_24h.contains("走势…") && !title_24h.contains("更新…"), "24h title truncated:\n{title_24h}");
+    let title_7d = q120.lines().find(|l| l.contains("近 7 天交付效率")).expect("7d eff title");
+    assert!(!title_7d.contains('…'), "7d efficiency title truncated at 120 cols:\n{title_7d}");
+
+    // 3. Events tab (`4 事件`) at 120x38: jump hint points to `「2 工作」`
+    app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    let ev120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&ev120, 120);
+    assert!(ev120.contains("跳到「2 工作」"), "events jump hint must point to 2 工作:\n{ev120}");
 }

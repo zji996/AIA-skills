@@ -1,5 +1,6 @@
 use crate::colab::{format_idle_reason_detail, ColabState};
 use crate::data::extract_result_excerpt;
+use crate::gpu::GpuState;
 use crate::model::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{HashMap, HashSet};
@@ -24,8 +25,8 @@ pub enum ViewTab {
 
 impl ViewTab {
     pub const ALL: [ViewTab; 4] = [
-        ViewTab::Work,
         ViewTab::Overview,
+        ViewTab::Work,
         ViewTab::Quota,
         ViewTab::Events,
     ];
@@ -44,16 +45,16 @@ impl ViewTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewFocus {
     Attention,
-    Running,
     WorkChains,
+    Running,
     Deliveries,
 }
 
 impl OverviewFocus {
     pub const ALL: [OverviewFocus; 4] = [
         OverviewFocus::Attention,
-        OverviewFocus::Running,
         OverviewFocus::WorkChains,
+        OverviewFocus::Running,
         OverviewFocus::Deliveries,
     ];
 
@@ -296,12 +297,15 @@ pub struct App {
     pub colab: Option<ColabState>,
     pub colab_refreshing: bool,
     pub colab_stopping: bool,
+    pub gpu: Option<GpuState>,
+    pub gpu_refreshing: bool,
     pub show_lane_events: bool,
     pub hidden_lane_events: usize,
     pub work_rows: Vec<WorkRow>,
     pub selected_work_row: Option<usize>,
     pub work_scroll_line: usize,
     pub work_filter_mode: WorkFilterMode,
+    pub work_repo_filter: Option<String>,
     pub work_item_expanded: HashMap<String, bool>,
     pub work_unregistered_expanded: Option<bool>,
     pub work_unregistered_history_expanded: bool,
@@ -340,7 +344,7 @@ impl App {
             last_fingerprint: fp,
             detail_scroll: 0,
             focus: FocusPane::List,
-            tab: ViewTab::Work,
+            tab: ViewTab::Overview,
             filtered_events: Vec::new(),
             selected_event: None,
             events_scroll: 0,
@@ -377,12 +381,15 @@ impl App {
             colab: None,
             colab_refreshing: false,
             colab_stopping: false,
+            gpu: None,
+            gpu_refreshing: false,
             show_lane_events: false,
             hidden_lane_events: 0,
             work_rows: Vec::new(),
             selected_work_row: None,
             work_scroll_line: 0,
             work_filter_mode: WorkFilterMode::All,
+            work_repo_filter: None,
             work_item_expanded: HashMap::new(),
             work_unregistered_expanded: None,
             work_unregistered_history_expanded: false,
@@ -729,9 +736,14 @@ impl App {
         for &(repo_idx, run_idx) in runs {
             let run = &self.snapshot.repos[repo_idx].runs[run_idx];
             if run.chain_rounds.len() > 1 {
-                for r_idx in 0..run.chain_rounds.len() {
-                    flat.push((repo_idx, run_idx, Some(r_idx)));
-                }
+                // Show only the current active round in the left list to avoid multi-round row clutter;
+                // full round history remains visible in the right-hand detail card.
+                let cur_idx = run
+                    .chain_rounds
+                    .iter()
+                    .rposition(|cr| cr.current)
+                    .unwrap_or(run.chain_rounds.len() - 1);
+                flat.push((repo_idx, run_idx, Some(cur_idx)));
             } else {
                 flat.push((repo_idx, run_idx, None));
             }
@@ -844,6 +856,141 @@ impl App {
         }
     }
 
+    /// Normalize a repository label or path into a concise lane key (e.g. `~/demo-app` -> `demo-app`).
+    pub fn repo_lane_key(raw: &str) -> String {
+        let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_string()
+    }
+
+    fn matches_work_repo_lane(&self, raw_label: &str) -> bool {
+        let Some(ref target) = self.work_repo_filter else {
+            return true;
+        };
+        Self::repo_lane_key(raw_label) == *target
+    }
+
+    /// Sorted, deduplicated repository lane keys available for quick filtering on `2 工作`.
+    pub fn available_work_repos(&self) -> Vec<String> {
+        let mut set: Vec<String> = Vec::new();
+        let mut push = |raw: &str| {
+            let key = Self::repo_lane_key(raw);
+            if !key.is_empty() && !set.iter().any(|x| x == &key) {
+                set.push(key);
+            }
+        };
+        for w in &self.snapshot.work {
+            if !w.ephemeral {
+                push(&w.repo_label);
+            }
+        }
+        for repo in &self.snapshot.repos {
+            for r in &repo.runs {
+                let dname = r.display_repo_name();
+                push(&dname);
+            }
+        }
+        for c in &self.snapshot.candidates {
+            push(&c.repo_label);
+        }
+        for q in &self.snapshot.dag_queue {
+            if q.status != "cancelled" {
+                push(&q.repo);
+            }
+        }
+        for m in &self.snapshot.merges {
+            push(&m.repo_label);
+        }
+        set.sort();
+        set
+    }
+
+    /// Cycle `work_repo_filter`: `None (全部) -> repo[0] -> repo[1] -> ... -> None`.
+    pub fn cycle_work_repo_filter(&mut self) -> Option<String> {
+        let repos = self.available_work_repos();
+        if repos.is_empty() {
+            self.work_repo_filter = None;
+        } else {
+            self.work_repo_filter = match &self.work_repo_filter {
+                None => Some(repos[0].clone()),
+                Some(cur) => repos
+                    .iter()
+                    .position(|r| r == cur)
+                    .and_then(|pos| repos.get(pos + 1).cloned()),
+            };
+        }
+        self.work_scroll_line = 0;
+        self.detail_scroll = 0;
+        self.rebuild_work_rows(None);
+        self.dirty = true;
+        self.work_repo_filter.clone()
+    }
+
+    /// Work counts scoped to the active repository lane filter (or global when `work_repo_filter` is `None`).
+    pub fn filtered_work_counts(&self) -> WorkCounts {
+        if self.work_repo_filter.is_none() {
+            return self.snapshot.work_counts();
+        }
+        let mut c = WorkCounts::default();
+        for w in &self.snapshot.work {
+            if w.ephemeral || !self.matches_work_repo_lane(&w.repo_label) {
+                continue;
+            }
+            if self.snapshot.work_item_stale_info(w).is_some() {
+                c.stale += 1;
+            }
+            match w.bucket() {
+                WorkBucket::Owner => c.owner += 1,
+                WorkBucket::NeedsAction => c.needs_action += 1,
+                WorkBucket::InProgress => c.in_progress += 1,
+                WorkBucket::Ready => c.ready += 1,
+                WorkBucket::Waiting => c.waiting += 1,
+                WorkBucket::TimedWait => c.timed += 1,
+                WorkBucket::Deferred => c.deferred += 1,
+                WorkBucket::Done => {
+                    c.done_total += 1;
+                    if self.snapshot.is_done_today(w) {
+                        c.done_today += 1;
+                    }
+                }
+                WorkBucket::Dropped => c.dropped_total += 1,
+            }
+        }
+        c
+    }
+
+    /// True if any run in the snapshot currently has an active remote execution.
+    pub fn has_active_remote_exec(&self) -> bool {
+        self.snapshot
+            .repos
+            .iter()
+            .flat_map(|g| &g.runs)
+            .any(|r| r.remote_exec.as_ref().is_some_and(|re| re.active))
+    }
+
+    /// Collect unique remote execution hosts observed in the current snapshot.
+    pub fn snapshot_remote_hosts(&self) -> Vec<String> {
+        let mut hosts = Vec::new();
+        for repo in &self.snapshot.repos {
+            for r in &repo.runs {
+                if let Some(re) = &r.remote_exec {
+                    let h = re.host.trim();
+                    if !h.is_empty() && !hosts.iter().any(|x| x == h) {
+                        hosts.push(h.to_string());
+                    }
+                }
+            }
+        }
+        hosts
+    }
+
     /// Rebuild the unified Work + Runs row list with status grouping, owner pinning,
     /// dependency chain indentation (`work_closed` / `run_applied`), expandable chronological
     /// run sub-rows (running items default-expanded, finished default-collapsed), and bottom
@@ -861,6 +1008,9 @@ impl App {
             .enumerate()
             .filter(|(_, w)| {
                 if w.ephemeral {
+                    return false;
+                }
+                if !self.matches_work_repo_lane(&w.repo_label) {
                     return false;
                 }
                 let mode_ok = match mode {
@@ -1118,15 +1268,21 @@ impl App {
         }
 
         // 4. Folded Radar Candidates (侦察候选) section — completely hidden when 0!
-        if mode == WorkFilterMode::All && !self.filtered_candidates.is_empty() {
+        let lane_candidates: Vec<usize> = self
+            .filtered_candidates
+            .iter()
+            .copied()
+            .filter(|&ci| self.matches_work_repo_lane(&self.snapshot.candidates[ci].repo_label))
+            .collect();
+        if mode == WorkFilterMode::All && !lane_candidates.is_empty() {
             let expanded = self.work_candidates_expanded || filtering;
             rows.push(WorkRow::FoldToggle {
                 kind: WorkFoldKind::Candidates,
-                count: self.filtered_candidates.len(),
+                count: lane_candidates.len(),
                 expanded,
             });
             if expanded {
-                for &cand_idx in &self.filtered_candidates {
+                for cand_idx in lane_candidates {
                     rows.push(WorkRow::Candidate { cand_idx });
                 }
             }
@@ -1190,6 +1346,9 @@ impl App {
                 .into_iter()
                 .filter(|&(ri, rj)| {
                     let r = &self.snapshot.repos[ri].runs[rj];
+                    if !self.matches_work_repo_lane(&r.display_repo_name()) {
+                        return false;
+                    }
                     if mode == WorkFilterMode::RunningOnly
                         && !matches!(r.group, GroupKind::Running | GroupKind::Queued)
                     {
@@ -1260,7 +1419,10 @@ impl App {
             let mut active_queue: Vec<usize> = Vec::new();
             let mut dispatched_queue: Vec<usize> = Vec::new();
             for (i, q) in self.snapshot.dag_queue.iter().enumerate() {
-                if q.status == "cancelled" || !q.matches_filter(&query) {
+                if q.status == "cancelled"
+                    || !self.matches_work_repo_lane(&q.repo)
+                    || !q.matches_filter(&query)
+                {
                     continue;
                 }
                 if q.status == "dispatched" {
@@ -1299,15 +1461,21 @@ impl App {
         }
 
         // 9. Optional Merges (合入批次) section — hidden when 0
-        if mode == WorkFilterMode::All && !self.filtered_merges.is_empty() {
+        let lane_merges: Vec<usize> = self
+            .filtered_merges
+            .iter()
+            .copied()
+            .filter(|&idx| self.matches_work_repo_lane(&self.snapshot.merges[idx].repo_label))
+            .collect();
+        if mode == WorkFilterMode::All && !lane_merges.is_empty() {
             let expanded = self.work_merges_expanded || filtering;
             rows.push(WorkRow::FoldToggle {
                 kind: WorkFoldKind::Merges,
-                count: self.filtered_merges.len(),
+                count: lane_merges.len(),
                 expanded,
             });
             if expanded {
-                for &idx in &self.filtered_merges {
+                for idx in lane_merges {
                     rows.push(WorkRow::MergeEntry { idx });
                 }
             }
@@ -1500,7 +1668,7 @@ impl App {
         true
     }
 
-    /// Jump directly to a Run by ID inside `1 工作`, expanding its owning work item (or the
+    /// Jump directly to a Run by ID inside `2 工作`, expanding its owning work item (or the
     ///「未登记」group) and selecting the matching `WorkRow::RunSub`.
     pub fn jump_to_run_by_id(&mut self, run_id: &str) -> bool {
         let Some((_, _, run_ref)) = self.snapshot.find_run_by_id(run_id) else {
@@ -1511,10 +1679,16 @@ impl App {
         if !self.filter.is_empty() && !run_ref.matches_filter(&self.filter.trim().to_lowercase()) {
             self.filter.clear();
         }
+        if !self.matches_work_repo_lane(&run_ref.display_repo_name()) {
+            self.work_repo_filter = None;
+        }
         self.work_filter_mode = WorkFilterMode::All;
 
         if let Some(wid) = owner_wid {
             if let Some(w) = self.snapshot.work_item_by_id(&wid).cloned() {
+                if !self.matches_work_repo_lane(&w.repo_label) {
+                    self.work_repo_filter = None;
+                }
                 if w.state == "deferred" {
                     self.work_deferred_expanded = true;
                 } else if w.state == "done" {
@@ -1584,6 +1758,9 @@ impl App {
                 self.work_done_expanded = true;
             }
         }
+        if !self.matches_work_repo_lane(&item.repo_label) {
+            self.work_repo_filter = None;
+        }
         self.work_filter_mode = WorkFilterMode::All;
         self.rebuild_work_rows(Some(work_id.to_string()));
         self.tab = ViewTab::Work;
@@ -1593,13 +1770,13 @@ impl App {
         true
     }
 
-    /// Jump to the first (or next, if already selected) active alert targeting `1 工作`.
+    /// Jump to the first (or next, if already selected) active alert targeting `2 工作`.
     pub fn jump_to_work_alert(&mut self) -> bool {
         let targets: Vec<String> = self
             .snapshot
             .effective_alerts()
             .into_iter()
-            .filter(|a| a.target_tab == 1)
+            .filter(|a| a.target_tab == 2)
             .filter_map(|a| a.target_id)
             .collect();
         if targets.is_empty() {
@@ -2397,7 +2574,7 @@ impl App {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) -> AppAction {
-        // Unified 4-tab navigation: `1`..=`4` (`工作 / 总览 / 额度 / 事件`) and `[` / `]`.
+        // Unified 4-tab navigation: `1`..=`4` (`总览 / 工作 / 额度 / 事件`) and `[` / `]`.
         let switch_tab = |app: &mut App, next: ViewTab| -> AppAction {
             if app.tab != next {
                 app.tab = next;
@@ -2412,7 +2589,8 @@ impl App {
             AppAction::None
         };
         match key.code {
-            KeyCode::Char('1') => {
+            KeyCode::Char('1') => return switch_tab(self, ViewTab::Overview),
+            KeyCode::Char('2') => {
                 if self.tab == ViewTab::Work {
                     if self.jump_to_work_alert() {
                         if self.needs_selected_result() {
@@ -2424,7 +2602,6 @@ impl App {
                 }
                 return switch_tab(self, ViewTab::Work);
             }
-            KeyCode::Char('2') => return switch_tab(self, ViewTab::Overview),
             KeyCode::Char('3') => return switch_tab(self, ViewTab::Quota),
             KeyCode::Char('4') => return switch_tab(self, ViewTab::Events),
             KeyCode::Char('[') => {
@@ -2821,6 +2998,26 @@ impl App {
                         AppAction::Redraw
                     } else if self.selected_run().is_some() {
                         AppAction::OpenFullResult
+                    } else if self.selected_work_item().is_some_and(|w| w.owner.is_some()) {
+                        if self.last_terminal_width < 110 {
+                            if let Some(w) = self.selected_work_item().cloned() {
+                                self.overlay = Overlay::WorkCard {
+                                    work_id: w.id,
+                                    scroll: 0,
+                                };
+                                self.dirty = true;
+                                AppAction::Redraw
+                            } else {
+                                AppAction::None
+                            }
+                        } else {
+                            self.focus = match self.focus {
+                                FocusPane::List => FocusPane::Detail,
+                                FocusPane::Detail => FocusPane::List,
+                            };
+                            self.dirty = true;
+                            AppAction::Redraw
+                        }
                     } else if self.set_selected_work_item_runs_expanded(None) {
                         AppAction::Redraw
                     } else if self.last_terminal_width < 110 {
@@ -2967,6 +3164,28 @@ impl App {
                         AppAction::Redraw
                     } else {
                         AppAction::None
+                    }
+                }
+                KeyCode::Char('l') => {
+                    let repos = self.available_work_repos();
+                    if repos.len() <= 1 && self.work_repo_filter.is_none() {
+                        self.set_toast("当前仅单个仓库，无需切换泳道");
+                    } else {
+                        match self.cycle_work_repo_filter() {
+                            Some(repo) => {
+                                self.set_toast(format!(
+                                    "泳道筛选：{repo}（再按 l 切下一仓 · Esc 恢复全部）"
+                                ));
+                            }
+                            None => {
+                                self.set_toast("泳道筛选：全部仓库");
+                            }
+                        }
+                    }
+                    if self.needs_selected_result() {
+                        AppAction::LoadSelectedResult
+                    } else {
+                        AppAction::Redraw
                     }
                 }
                 KeyCode::Char('u') => {
@@ -3129,9 +3348,13 @@ impl App {
                     AppAction::Redraw
                 }
                 KeyCode::Esc => {
-                    if !self.filter.is_empty() || self.work_filter_mode != WorkFilterMode::All {
+                    if !self.filter.is_empty()
+                        || self.work_filter_mode != WorkFilterMode::All
+                        || self.work_repo_filter.is_some()
+                    {
                         self.filter.clear();
                         self.work_filter_mode = WorkFilterMode::All;
+                        self.work_repo_filter = None;
                         self.rebuild_rows(None);
                         self.dirty = true;
                         AppAction::Redraw
