@@ -37,7 +37,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     let alerts = app.snapshot.effective_alerts();
-    let alert_h: u16 = compute_alert_strip_height(&alerts, area.width);
+    let alert_h: u16 = compute_alert_strip_height(&alerts, app.tab, area.width);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -51,7 +51,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     render_top_bar(frame, app, chunks[0]);
     if alert_h > 0 {
-        render_alert_strip(frame, &alerts, chunks[1]);
+        render_alert_strip(frame, &alerts, app.tab, chunks[1]);
     }
 
     let body_area = chunks[2];
@@ -114,7 +114,30 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn compute_alert_strip_height(alerts: &[ActiveAlertItem], width: u16) -> u16 {
+fn format_alert_message_for_tab(alert: &ActiveAlertItem, tab: ViewTab) -> String {
+    let cur_tab_num: u8 = match tab {
+        ViewTab::Work => 1,
+        ViewTab::Overview => 2,
+        ViewTab::Quota => 3,
+        ViewTab::Events => 4,
+    };
+    if alert.target_tab != cur_tab_num {
+        return alert.message.clone();
+    }
+    let needle = format!("→ 按 {cur_tab_num}");
+    let stripped = if let Some(pos) = alert.message.find(&needle) {
+        alert.message[..pos].trim_end()
+    } else {
+        alert.message.as_str()
+    };
+    if tab == ViewTab::Work && alert.target_id.is_some() {
+        format!("{stripped}（按 1 定位）")
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn compute_alert_strip_height(alerts: &[ActiveAlertItem], tab: ViewTab, width: u16) -> u16 {
     if alerts.is_empty() {
         return 0;
     }
@@ -125,8 +148,16 @@ fn compute_alert_strip_height(alerts: &[ActiveAlertItem], width: u16) -> u16 {
         return 1;
     }
     let prefix = format!(" ▲ 告警({})  ", alerts.len());
-    let first = format!("[{}] {}", alerts[0].label, alerts[0].message);
-    let second = format!("[{}] {}", alerts[1].label, alerts[1].message);
+    let first = format!(
+        "[{}] {}",
+        alerts[0].label,
+        format_alert_message_for_tab(&alerts[0], tab)
+    );
+    let second = format!(
+        "[{}] {}",
+        alerts[1].label,
+        format_alert_message_for_tab(&alerts[1], tab)
+    );
     let extra = if alerts.len() > 2 {
         format!("  + 另有 {} 条", alerts.len() - 2)
     } else {
@@ -144,7 +175,7 @@ fn compute_alert_strip_height(alerts: &[ActiveAlertItem], width: u16) -> u16 {
     }
 }
 
-fn render_alert_strip(frame: &mut Frame, alerts: &[ActiveAlertItem], area: Rect) {
+fn render_alert_strip(frame: &mut Frame, alerts: &[ActiveAlertItem], tab: ViewTab, area: Rect) {
     if alerts.is_empty() || area.height == 0 || area.width == 0 {
         return;
     }
@@ -164,7 +195,8 @@ fn render_alert_strip(frame: &mut Frame, alerts: &[ActiveAlertItem], area: Rect)
         } else {
             STATUS_PENDING
         };
-        (format!("[{}] {}", a.label, a.message), c)
+        let msg = format_alert_message_for_tab(a, tab);
+        (format!("[{}] {msg}", a.label), c)
     };
 
     if area.height == 1 {
@@ -1356,7 +1388,7 @@ fn build_detail_lines(
             let kind_zh = match r.kind.as_str() {
                 "rework" => "返工",
                 "append" => "追加",
-                "reply" => "reply",
+                "reply" => "续复",
                 _ => "初稿",
             };
             let st_zh = if r.question {
@@ -2923,13 +2955,22 @@ fn render_work_detail_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         render_candidate_detail_item(frame, app, &cand, area, focused);
         return;
     }
+    if let Some(&WorkRow::FoldToggle {
+        kind,
+        count,
+        expanded,
+    }) = app.selected_work_row.and_then(|i| app.work_rows.get(i))
+    {
+        render_fold_toggle_detail(frame, app, kind, count, expanded, area, focused);
+        return;
+    }
     let Some(item) = app.selected_work_item().cloned() else {
         let block = rounded_block(Line::from(Span::styled(" 工作卡 / 审查卡 ", muted())), focused);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " 选择左侧工作项、运行子行或展开折叠组查看详情",
+                " 选择左侧工作项或运行子行查看详情",
                 muted(),
             ))),
             inner,
@@ -2974,6 +3015,164 @@ fn render_work_detail_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         .skip(app.detail_scroll)
         .take(inner_h)
         .collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
+fn render_fold_toggle_detail(
+    frame: &mut Frame,
+    app: &App,
+    kind: WorkFoldKind,
+    count: usize,
+    expanded: bool,
+    area: Rect,
+    focused: bool,
+) {
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let group_name = match kind {
+        WorkFoldKind::Deferred => "暂缓",
+        WorkFoldKind::Candidates => "侦察候选",
+        WorkFoldKind::Done => "已完成",
+        WorkFoldKind::Dropped => "已否/已放弃",
+        WorkFoldKind::Unregistered => "未登记运行",
+        WorkFoldKind::UnregisteredHistory => "历史已收敛",
+        WorkFoldKind::DagQueue => "续派队列",
+        WorkFoldKind::Merges => "合入批次",
+    };
+    let title_str = format!(" 分组摘要 · {group_name} ({count} 条) ");
+    let block = rounded_block(
+        Line::from(Span::styled(
+            truncate(&title_str, inner_w.saturating_sub(2)),
+            if focused { bold_primary() } else { muted() },
+        )),
+        focused,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let state_label = if expanded { "已展开" } else { "已折叠" };
+    let state_style = if expanded {
+        Style::default().fg(STATUS_RUNNING).add_modifier(Modifier::BOLD)
+    } else {
+        muted()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" 状态：", muted()),
+        Span::styled(state_label, state_style),
+        Span::styled(format!("  ·  共 {count} 条"), primary()),
+    ]));
+
+    let counts = app.snapshot.work_counts();
+    match kind {
+        WorkFoldKind::Deferred => {
+            if let Some(cl) = app.snapshot.eta.work.earliest_deferred_clock.as_deref() {
+                lines.push(Line::from(vec![
+                    Span::styled(" 最早唤醒：", muted()),
+                    Span::styled(cl.to_string(), Style::default().fg(STATUS_QUEUED)),
+                ]));
+            }
+            let deferred_items: Vec<&WorkItem> = app
+                .snapshot
+                .work
+                .iter()
+                .filter(|w| !w.ephemeral && w.state == "deferred")
+                .collect();
+            if !deferred_items.is_empty() {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(" 暂缓清单预览", bold_primary())));
+                for w in deferred_items.iter().take(6) {
+                    let live = app.snapshot.work_live_status(w);
+                    let wake = live.strip_prefix("暂缓至 ").unwrap_or(&live);
+                    let row = format!("  · {}  {}  {}", w.id, wake, w.display_title());
+                    lines.push(Line::from(Span::styled(truncate(&row, inner_w), primary())));
+                }
+                if deferred_items.len() > 6 {
+                    lines.push(Line::from(Span::styled(
+                        format!("  … 另有 {} 条", deferred_items.len() - 6),
+                        muted(),
+                    )));
+                }
+            }
+        }
+        WorkFoldKind::Candidates => {
+            let ready = app.snapshot.candidates.iter().filter(|c| c.picked_at.is_empty() && c.brief_ready).count();
+            let refine = app.snapshot.candidates.iter().filter(|c| c.picked_at.is_empty() && !c.brief_ready).count();
+            lines.push(Line::from(vec![
+                Span::styled(" 概况：", muted()),
+                Span::styled(format!("可直派 {ready} 条"), Style::default().fg(STATUS_RUNNING)),
+                Span::styled(format!(" · 需细化 {refine} 条"), Style::default().fg(STATUS_PENDING)),
+            ]));
+            if !app.snapshot.candidates.is_empty() {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(" 候选预览", bold_primary())));
+                for c in app.snapshot.candidates.iter().take(5) {
+                    let row = format!("  · {} [{}] {}", c.id, c.repo_label, c.title);
+                    lines.push(Line::from(Span::styled(truncate(&row, inner_w), primary())));
+                }
+            }
+        }
+        WorkFoldKind::Done => {
+            lines.push(Line::from(vec![
+                Span::styled(" 今日完成：", muted()),
+                Span::styled(format!("{} 条", counts.done_today), primary()),
+            ]));
+        }
+        WorkFoldKind::Dropped => {
+            lines.push(Line::from(Span::styled(
+                " 包含已否定或已放弃的历史工作项。",
+                muted(),
+            )));
+        }
+        WorkFoldKind::Unregistered => {
+            lines.push(Line::from(Span::styled(
+                " 未关联工作项的独立运行（活跃与待主控置顶，历史已收敛默认折叠）。",
+                muted(),
+            )));
+        }
+        WorkFoldKind::UnregisteredHistory => {
+            lines.push(Line::from(Span::styled(
+                " 已合入、已采图、已收取或已续作收敛的未登记历史运行。",
+                muted(),
+            )));
+        }
+        WorkFoldKind::DagQueue => {
+            lines.push(Line::from(Span::styled(
+                " 等待前置完成后自动派发的续派队列项。",
+                muted(),
+            )));
+        }
+        WorkFoldKind::Merges => {
+            lines.push(Line::from(Span::styled(
+                " 批量合入记录与冲突检查状态。",
+                muted(),
+            )));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(" 操作提示", bold_primary())));
+    if expanded {
+        lines.push(Line::from(vec![
+            Span::styled("  j / ↓  ", Style::default().fg(STATUS_QUEUED)),
+            Span::styled("进入首项查看详情", primary()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  Space  ", Style::default().fg(STATUS_QUEUED)),
+            Span::styled("折叠此分组（Enter 同效）", primary()),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("  Space  ", Style::default().fg(STATUS_QUEUED)),
+            Span::styled("展开此分组（Enter / → 同效）", primary()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  j / ↓  ", Style::default().fg(STATUS_QUEUED)),
+            Span::styled("移动到下一项", primary()),
+        ]));
+    }
+
+    let visible: Vec<Line> = lines.into_iter().take(inner_h).collect();
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
@@ -3259,6 +3458,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                     *is_last,
                     selected,
                     &app.snapshot.today_ymd,
+                    cols.tokens_w,
                     inner_w,
                 )]
             }
@@ -3345,7 +3545,7 @@ impl WorkColWidths {
             0
         };
         let state_w = 6;
-        let tokens_w = if width >= 64 { 6 } else { 0 };
+        let tokens_w = if width >= 62 { 6 } else { 0 };
         let status_w = if width >= 116 {
             30
         } else if width >= 94 {
@@ -3376,11 +3576,18 @@ fn render_work_col_header(cols: WorkColWidths, width: usize) -> Line<'static> {
         s.push_str(&pad_right("仓库", cols.repo_w));
         s.push(' ');
     }
+    let status_header = if cols.status_w >= 19 {
+        "此刻在干什么 / 预估"
+    } else if cols.status_w >= 12 {
+        "此刻在干什么"
+    } else {
+        "当前动态"
+    };
     s.push_str(&format!(
         "{} {} {}",
         pad_right("标题", cols.title_w),
         pad_right("状态", cols.state_w),
-        pad_right("此刻在干什么 / 预估", cols.status_w),
+        pad_right(status_header, cols.status_w),
     ));
     if cols.tokens_w > 0 {
         s.push(' ');
@@ -3684,7 +3891,23 @@ fn render_work_item_wide(
     let tail_w: usize = tail_tags.iter().map(|(t, _)| display_width(t)).sum();
     let extra_w = display_width(&extra_tag);
     let status_avail = cols.status_w.saturating_sub(extra_w + tail_w);
-    let status_core = truncate(live_status, status_avail);
+    // State column already displays `暂缓`; strip redundant `"暂缓至 "` prefix so cross-day
+    // wakeups (`MM-DD HH:MM`) fit inside 14-col dual-pane status columns without truncation.
+    let display_live = if item.state == "deferred" {
+        if let Some(after) = live_status.strip_prefix("暂缓至 ") {
+            let with_zhi = format!("至 {after}");
+            if display_width(&with_zhi) <= status_avail {
+                with_zhi
+            } else {
+                after.to_string()
+            }
+        } else {
+            live_status.to_string()
+        }
+    } else {
+        live_status.to_string()
+    };
+    let status_core = truncate(&display_live, status_avail);
     let tail_plain: String = tail_tags.iter().map(|(t, _)| t.as_str()).collect();
     let status_full = format!("{status_core}{extra_tag}{tail_plain}");
     let status_pad = cols.status_w.saturating_sub(display_width(&status_full));
@@ -3815,15 +4038,18 @@ fn render_work_run_sub_row(
     is_last: bool,
     selected: bool,
     today_ymd: &str,
+    tokens_w: usize,
     width: usize,
 ) -> Line<'static> {
     let round_info = round_idx.and_then(|i| run.chain_rounds.get(i));
     let is_historical_round = round_info.is_some_and(|cr| !cr.current);
 
-    let (glyph, status_color, stage_status, start_clock, dur_text, tok_opt, merged_text, merged_color) =
+    let (glyph, status_color, stage_status, start_clock, dur_text, tok_opt) =
         if let Some(cr) = round_info.filter(|_| is_historical_round) {
             let (g, col) = if cr.question {
-                ("?", Some(STATUS_PENDING))
+                ("·", None)
+            } else if cr.applied {
+                ("✓", Some(STATUS_RUNNING))
             } else {
                 match cr.state.as_str() {
                     "rejected" | "failed" => ("✕", Some(STATUS_FAILED)),
@@ -3840,7 +4066,9 @@ fn render_work_run_sub_row(
                 _ => run.role_short().to_string(),
             };
             let st_zh = if cr.question {
-                "等决定"
+                "曾提问"
+            } else if cr.applied {
+                "已合入"
             } else {
                 match cr.state.as_str() {
                     "rejected" => "未通过",
@@ -3855,13 +4083,6 @@ fn render_work_run_sub_row(
             };
             let start = format_run_start_clock(cr.started_at.as_deref(), &cr.run, today_ymd, true);
             let dur = format_duration(cr.elapsed_seconds);
-            let (m_txt, m_col) = if cr.applied {
-                ("已合", Some(STATUS_RUNNING))
-            } else if run.mode == "write" || run.tier.as_deref() == Some("write") {
-                ("未合", None)
-            } else {
-                (" -  ", None)
-            };
             (
                 g,
                 col,
@@ -3869,8 +4090,6 @@ fn render_work_run_sub_row(
                 start,
                 dur,
                 cr.tokens_total,
-                m_txt,
-                m_col,
             )
         } else {
             let (g, col) = run_glyph_color(run);
@@ -3897,22 +4116,15 @@ fn render_work_run_sub_row(
                 } else {
                     format_duration(run.queued_seconds.or(run.age_seconds))
                 }
-            } else {
+            } else if run.group == GroupKind::Running {
                 format_duration(run.elapsed_seconds.or(run.age_seconds))
+            } else {
+                format_duration(run.elapsed_seconds)
             };
             let tok = if let Some(cr) = round_info {
                 cr.tokens_total.or(run.tokens_total)
             } else {
                 run.effective_tokens_total()
-            };
-            let (m_txt, m_col) = if run.applied {
-                ("已合", Some(STATUS_RUNNING))
-            } else if run.superseded_by.is_some() {
-                ("续作", None)
-            } else if run.mode == "write" || run.tier.as_deref() == Some("write") {
-                ("未合", Some(STATUS_PENDING))
-            } else {
-                (" -  ", None)
             };
             (
                 g,
@@ -3921,20 +4133,13 @@ fn render_work_run_sub_row(
                 start,
                 dur,
                 tok,
-                m_txt,
-                m_col,
             )
         };
 
-    // Build run name with concise round / review / protect / accept tags when space allows
+    // Build run name with concise round / review / protect / accept tags when space allows.
+    // Stage column already displays `复N`/`返N`/`追N`/`写`; keep name suffix ultra-short (`#N`).
     let name_base = if let Some(cr) = round_info {
-        let kind_zh = match cr.kind.as_str() {
-            "reply" => "reply",
-            "rework" => "返工",
-            "append" => "追加",
-            _ => "初稿",
-        };
-        format!("{} (第{}轮·{kind_zh})", run.display_name, cr.round)
+        format!("{} #{}", run.display_name, cr.round)
     } else {
         run.display_name.clone()
     };
@@ -3973,7 +4178,7 @@ fn render_work_run_sub_row(
             extra_tags.push("源!".to_string());
         } else if !run.protect_violation.is_empty() {
             extra_tags.push("保!".to_string());
-        } else if !run.prompt_protected_paths.is_empty() {
+        } else if !run.prompt_protected_paths.is_empty() && !run.applied {
             extra_tags.push("保?".to_string());
         }
         match run.accept {
@@ -3998,21 +4203,13 @@ fn render_work_run_sub_row(
     let stage_w = if width >= 54 { 10 } else { 8 };
     let start_w = if width >= 58 { 5 } else { 0 };
     let dur_w = if width >= 50 { 5 } else { 0 };
-    let tok_w = if width >= 66 {
-        6
-    } else if width >= 60 {
-        5
-    } else {
-        0
-    };
-    let merge_w = if width >= 44 { 4 } else { 0 };
+    let tok_w = tokens_w;
 
     let left_w = 2 + display_width(&tree_prefix) + 2;
     let right_w = (1 + stage_w)
         + if start_w > 0 { 1 + start_w } else { 0 }
         + if dur_w > 0 { 1 + dur_w } else { 0 }
-        + if tok_w > 0 { 1 + tok_w } else { 0 }
-        + if merge_w > 0 { 1 + merge_w } else { 0 };
+        + if tok_w > 0 { 1 + tok_w } else { 0 };
     let name_w = width.saturating_sub(left_w + right_w).max(6);
 
     let name_with_tags = if extra_tags.is_empty() {
@@ -4038,7 +4235,6 @@ fn render_work_run_sub_row(
         .map(format_tokens_short)
         .unwrap_or_else(|| "-".to_string());
     let tok_col = pad_left(&truncate(&tok_raw, tok_w), tok_w);
-    let merge_col = pad_left(&truncate(merged_text, merge_w), merge_w);
 
     if selected {
         let rev = Style::default().add_modifier(Modifier::REVERSED);
@@ -4068,10 +4264,6 @@ fn render_work_run_sub_row(
             spans.push(Span::styled(" ", rev));
             spans.push(Span::styled(tok_col, rev));
         }
-        if merge_w > 0 {
-            spans.push(Span::styled(" ", rev));
-            spans.push(Span::styled(merge_col, rev_bold));
-        }
         let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
         if used < width {
             spans.push(Span::styled(" ".repeat(width - used), rev));
@@ -4091,10 +4283,6 @@ fn render_work_run_sub_row(
         muted()
     } else {
         primary()
-    };
-    let merge_style = match merged_color {
-        Some(c) => Style::default().fg(c),
-        None => muted(),
     };
 
     let mut spans = vec![
@@ -4123,10 +4311,6 @@ fn render_work_run_sub_row(
                 muted()
             },
         ));
-    }
-    if merge_w > 0 {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(merge_col, merge_style));
     }
     Line::from(spans)
 }

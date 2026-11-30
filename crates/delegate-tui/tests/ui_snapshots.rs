@@ -116,12 +116,14 @@ fn snapshot_wide_screen_renders_rounded_borders_bars_relative_time_and_lane_mete
     // Unregistered group auto-expanded: active/pending runs on top, converged merged run folded
     assert!(screen.contains("▾ 未登记 5 条"), "{screen}");
     assert!(screen.contains('▎'), "{screen}");
-    assert!(screen.contains("第1轮·初稿") && screen.contains("第2轮·reply"), "{screen}");
+    assert!(screen.contains("#1") && screen.contains("#2"), "{screen}");
+    assert!(!screen.contains("第2轮·reply"), "verbose English reply suffix must be removed:\n{screen}");
     assert!(screen.contains("保?"), "{screen}");
     assert!(screen.contains("验✓"), "{screen}");
     assert!(screen.contains("保!"), "{screen}");
     assert!(screen.contains("验✗"), "{screen}");
-    assert!(screen.contains("未合"), "{screen}");
+    assert!(screen.contains("复2·待合入"), "{screen}");
+    assert!(!screen.contains("未合"), "redundant trailing 未合 column must be removed:\n{screen}");
     assert!(
         screen.contains("▸ 历史已收敛 1 条（Space 展开）"),
         "converged merged run should default-fold under 历史已收敛:\n{screen}"
@@ -2926,7 +2928,10 @@ fn remote_exec_cross_repo_and_reply_chain_at_80_and_120_cols() {
         pos_running < pos_pending,
         "running unregistered run must appear above pending runs:\n{remote_detail_120}"
     );
-    assert!(remote_detail_120.contains("第1轮") && remote_detail_120.contains("第3轮"), "reply rounds missing in 120-col work:\n{remote_detail_120}");
+    assert!(
+        remote_detail_120.contains("模型蒸馏架构 #1") && remote_detail_120.contains("模型蒸馏架构 #3"),
+        "reply rounds (#1/#3) missing in 120-col work:\n{remote_detail_120}"
+    );
     assert!(!remote_detail_120.contains("reply to "), "raw reply prefix leaked in work:\n{remote_detail_120}");
     assert!(remote_detail_120.contains("@gpu-1"), "remote host alias missing in 120-col work:\n{remote_detail_120}");
     assert!(remote_detail_120.contains("远端执行: @gpu-1"), "remote detail header missing:\n{remote_detail_120}");
@@ -3799,7 +3804,7 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
     assert!(initial.contains("45.0K") && initial.contains("210.0K"), "sub-row tokens missing:\n{initial}");
     // Start clock is formatted as HH:MM in local time (e.g. 02:00 UTC or 10:00 UTC+8)
     assert!(initial.contains(":00") && initial.contains(":20"), "start times missing:\n{initial}");
-    assert!(initial.contains("未合"), "unmerged status missing:\n{initial}");
+    assert!(!initial.contains("未合"), "redundant trailing 未合 column must be removed:\n{initial}");
     assert!(initial.contains("未登记 1 条"), "unregistered fold missing at bottom:\n{initial}");
     assert!(!initial.contains("临时基准检查"), "non-running unregistered fold should default-collapse:\n{initial}");
 
@@ -3890,8 +3895,8 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // expand W101 runs
     let w101_expanded = render_to_string(&mut app, 150, 32);
     assert!(w101_expanded.contains("▾ ✓ W101"), "{w101_expanded}");
-    assert!(w101_expanded.contains("第1轮") && w101_expanded.contains("第2轮"), "reply rounds missing:\n{w101_expanded}");
-    assert!(w101_expanded.contains("已合"), "merged status missing on applied round:\n{w101_expanded}");
+    assert!(w101_expanded.contains("#1") && w101_expanded.contains("#2"), "reply rounds (#1/#2) missing:\n{w101_expanded}");
+    assert!(w101_expanded.contains("已合入"), "merged status missing on applied round:\n{w101_expanded}");
 
     // 7. Expand 「未登记」 fold at the bottom -> reveals ad-hoc unregistered run.
     let unreg_idx = app
@@ -4712,4 +4717,383 @@ fn deferred_and_candidates_fold_labels_drop_expand_hint_when_expanded() {
             && !cand_line.contains("Space 展开"),
         "expanded candidates fold line must not contradict right-side Space 折叠:\n{cand_line}"
     );
+}
+
+#[test]
+fn seven_second_opinion_fixes_semantics_alignment_alerts_folds_and_dates() {
+    use delegate_tui::app::{ViewTab, WorkFoldKind, WorkRow};
+    use delegate_tui::model::format_run_start_clock;
+    use delegate_tui::width::display_width;
+
+    // 7a. Unit-level check on 5-col start clock: same-day HH:MM vs cross-day MM-DD.
+    assert_eq!(
+        format_run_start_clock(None, "20261130-091500-today", "2026-11-30", true),
+        "09:15"
+    );
+    assert_eq!(
+        format_run_start_clock(None, "20261127-021600-older", "2026-11-30", true),
+        "11-27"
+    );
+
+    let snap_raw = r#"{
+        "schemaVersion": 1,
+        "generatedEpoch": 1796052900,
+        "eta": {
+            "work": {
+                "earliestDeferredClock": "12-01 09:00"
+            }
+        },
+        "alerts": [
+            {
+                "level": "P1",
+                "kind": "controller_stalled",
+                "label": "卡主控 3h16m",
+                "message": "line-b-b0-reproject 待主控处理 → 按 1",
+                "targetTab": 1,
+                "targetId": "20261130-100000-line-b-b0-reproject"
+            }
+        ],
+        "repos": [{
+            "path": "/home/dev/app",
+            "runs": [
+                {
+                    "run": "20261130-100000-line-b-b0-reproject",
+                    "name": "line-b-b0-reproject",
+                    "state": "delivered",
+                    "mode": "write",
+                    "applied": false,
+                    "ageSeconds": 11760,
+                    "elapsedSeconds": 240,
+                    "tokens": {"total": 29500000},
+                    "promptProtectedPaths": ["AGENTS.md"]
+                },
+                {
+                    "run": "20261127-021600-stopped-applied",
+                    "name": "agy新会话自动选号",
+                    "state": "stopped",
+                    "mode": "write",
+                    "applied": true,
+                    "ageSeconds": 306000,
+                    "promptProtectedPaths": ["AGENTS.md"]
+                },
+                {
+                    "run": "20261129-190400-t11-r1",
+                    "name": "阶段 2 · T1.1",
+                    "state": "delivered",
+                    "mode": "write",
+                    "question": true,
+                    "applied": true,
+                    "elapsedSeconds": 240,
+                    "tokens": {"total": 900000}
+                },
+                {
+                    "run": "20261129-191000-t11-r2",
+                    "name": "reply to 阶段 2 · T1.1",
+                    "parent": "20261129-190400-t11-r1",
+                    "chainName": "阶段 2 · T1.1",
+                    "state": "delivered",
+                    "mode": "write",
+                    "applied": true,
+                    "chainRound": 2,
+                    "elapsedSeconds": 180,
+                    "tokens": {"total": 1800000},
+                    "authorRounds": [
+                        {
+                            "round": 1,
+                            "run": "20261129-190400-t11-r1",
+                            "kind": "initial",
+                            "path": "/home/dev/app/.local/run/delegate/20261129-190400-t11-r1/result.md",
+                            "totalLines": 20,
+                            "totalChars": 600,
+                            "current": false
+                        },
+                        {
+                            "round": 2,
+                            "run": "20261129-191000-t11-r2",
+                            "kind": "reply",
+                            "path": "/home/dev/app/.local/run/delegate/20261129-191000-t11-r2/result.md",
+                            "totalLines": 35,
+                            "totalChars": 1200,
+                            "current": true
+                        }
+                    ]
+                },
+                {
+                    "run": "20261130-004700-collected-write",
+                    "name": "rpi-aia-v032-smoke",
+                    "state": "answered",
+                    "mode": "write",
+                    "applied": false,
+                    "resultReadAt": "2026-11-30T01:00:00Z",
+                    "elapsedSeconds": 840,
+                    "tokens": {"total": 4000000}
+                }
+            ]
+        }],
+        "work": [
+            {
+                "id": "W318",
+                "title": "跨天暂缓验证任务",
+                "repo": "/home/dev/app",
+                "repoLabel": "app",
+                "state": "deferred",
+                "deferReason": "等早间窗口",
+                "deferUntil": "2026-12-01T09:00:00Z",
+                "focus": "暂缓至 12-01 09:00",
+                "next": "work show W318",
+                "createdAt": "2026-11-30T01:00:00Z",
+                "updatedAt": "2026-11-30T01:00:00Z",
+                "stateSince": "2026-11-30T01:00:00Z"
+            }
+        ],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": []
+    }"#;
+
+    let mut snap = delegate_tui::data::parse_snapshot_json(
+        snap_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/app")),
+    )
+    .expect("snapshot parses");
+    snap.today_ymd = "2026-11-30".to_string();
+
+    // Fix 1b: stopped && applied badge is "已合入", not "已停止".
+    let stopped_applied = snap
+        .repos[0]
+        .runs
+        .iter()
+        .find(|r| r.run == "20261127-021600-stopped-applied")
+        .expect("stopped_applied run");
+    assert_eq!(stopped_applied.state_badge(), "已合入");
+
+    let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/app"), 5);
+    app.work_deferred_expanded = true;
+    app.work_unregistered_expanded = Some(true);
+    app.work_unregistered_history_expanded = true;
+    app.rebuild_work_rows(None);
+
+    // Put cursor on expanded Deferred fold toggle (Fix 5).
+    let def_fold_idx = app
+        .work_rows
+        .iter()
+        .position(|r| matches!(r, WorkRow::FoldToggle { kind: WorkFoldKind::Deferred, .. }))
+        .expect("Deferred fold row");
+    app.selected_work_row = Some(def_fold_idx);
+
+    let screen = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&screen, 120);
+
+    // Fix 1a: historical question round renders muted `·` + `写·曾提问`, NOT `?` / `等决定`.
+    assert!(
+        screen.contains("· 阶段 2 · T1.1 #1") && screen.contains("写·曾提问"),
+        "historical question round should render muted 曾提问:\n{screen}"
+    );
+    assert!(
+        !screen.contains("写·等决定"),
+        "historical round must not show active 等决定:\n{screen}"
+    );
+
+    // Fix 1b & 1c: stopped+applied shows `写·已合入` and `-` duration (not `3d13h`), cross-day `11-27`, and hides `[保?]`.
+    let stopped_line = screen
+        .lines()
+        .find(|l| l.contains("agy新会话自动选号"))
+        .expect("stopped_applied line visible");
+    assert!(
+        stopped_line.contains("写·已合入"),
+        "stopped+applied must show 写·已合入:\n{stopped_line}"
+    );
+    assert!(
+        !stopped_line.contains("3d"),
+        "terminal run missing elapsedSeconds must not fall back to ageSeconds:\n{stopped_line}"
+    );
+    assert!(
+        stopped_line.contains("11-27"),
+        "cross-day run must show MM-DD:\n{stopped_line}"
+    );
+    assert!(
+        !stopped_line.contains("保?"),
+        "applied run must hide pre-merge [保?]:\n{stopped_line}"
+    );
+
+    // Fix 7b: unapplied run keeps `[保?]`, and same-day run shows `HH:MM`.
+    let unapplied_line = screen
+        .lines()
+        .find(|l| l.contains("line-b-b0-reproj") && l.contains("写·待合入"))
+        .expect("unapplied line visible");
+    assert!(
+        unapplied_line.contains("保?") && unapplied_line.contains("10:00"),
+        "unapplied same-day run should keep [保?] and HH:MM:\n{unapplied_line}"
+    );
+
+    // Fix 2: no redundant trailing `未合` column, and `用量` header aligns vertically with `29.5M`!
+    assert!(
+        !screen.contains("未合"),
+        "redundant trailing 未合 must not appear on run sub-rows:\n{screen}"
+    );
+    let header_line = screen
+        .lines()
+        .find(|l| l.contains("ID") && l.contains("状态") && l.contains("用量"))
+        .expect("work table header line visible");
+    let header_left_pane = header_line.split('│').nth(1).expect("header left pane");
+    let run_left_pane = unapplied_line.split('│').nth(1).expect("run left pane");
+    let header_tok_end = header_left_pane
+        .find("用量")
+        .map(|b| display_width(&header_left_pane[..b]) + display_width("用量"))
+        .expect("用量 in header");
+    let run_tok_end = run_left_pane
+        .find("29.5M")
+        .map(|b| display_width(&run_left_pane[..b]) + display_width("29.5M"))
+        .expect("29.5M in run row");
+    assert_eq!(
+        header_tok_end, run_tok_end,
+        "run token column right edge must vertically align with header 用量:\nheader: {header_left_pane}\nrun:    {run_left_pane}"
+    );
+
+    // Fix 3: on tab 1 (`1 工作`), alert strip must NOT display dead `→ 按 1`; shows `按 1 定位`.
+    let alert_line = screen
+        .lines()
+        .find(|l| l.contains("▲ 告警(1)"))
+        .expect("alert strip visible");
+    assert!(
+        !alert_line.contains("→ 按 1") && alert_line.contains("按 1 定位"),
+        "same-tab alert strip must replace dead `→ 按 1` with locate hint:\n{alert_line}"
+    );
+    // On Overview tab (`2 总览`), alert strip keeps `→ 按 1`.
+    app.tab = ViewTab::Overview;
+    let ov_screen = render_to_string(&mut app, 120, 38);
+    let ov_alert = ov_screen
+        .lines()
+        .find(|l| l.contains("▲ 告警(1)"))
+        .expect("overview alert strip visible");
+    assert!(
+        ov_alert.contains("→ 按 1"),
+        "non-Work tab alert strip must keep `→ 按 1`:\n{ov_alert}"
+    );
+    app.tab = ViewTab::Work;
+
+    // Fix 4: at 120 cols (status_w = 14), header has no ellipsis and deferred item shows full `12-01 09:00`.
+    assert!(
+        header_left_pane.contains("此刻在干什么") && !header_left_pane.contains("..."),
+        "120-col header must not truncate with ellipsis:\n{header_left_pane}"
+    );
+    let deferred_line = screen
+        .lines()
+        .find(|l| l.contains("W318"))
+        .expect("W318 deferred row visible");
+    assert!(
+        deferred_line.contains("至 12-01 09:00") && !deferred_line.contains("暂缓至 "),
+        "deferred row must strip duplicate 暂缓至 prefix and show full wakeup time:\n{deferred_line}"
+    );
+
+    // Fix 5: right pane shows fold summary when cursor is on expanded Deferred fold toggle,
+    // and never tells user to expand an already-expanded fold.
+    assert!(
+        screen.contains("分组摘要 · 暂缓")
+            && screen.contains("已展开")
+            && screen.contains("最早唤醒")
+            && screen.contains("进入首项查看详情")
+            && screen.contains("折叠此分组")
+            && !screen.contains("展开折叠组"),
+        "expanded fold detail pane must show summary and consistent hints:\n{screen}"
+    );
+
+    // Fix 3 interaction: pressing `1` while already on `1 工作` jumps directly to the alerting run!
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    assert_eq!(
+        app.selected_run().map(|r| r.run.as_str()),
+        Some("20261130-100000-line-b-b0-reproject"),
+        "pressing `1` on Work tab must jump to the active Work alert target"
+    );
+
+    // Fix 6: detail pane round list uses Chinese `续复` instead of English `reply`.
+    assert!(app.jump_to_run_by_id("20261129-191000-t11-r2"));
+    let r2_screen = render_to_string(&mut app, 130, 38);
+    assert!(
+        r2_screen.contains("阶段 2 · T1.1 #2") && !r2_screen.contains("(第2轮·reply)"),
+        "multi-round sub-row should use compact #2 suffix:\n{r2_screen}"
+    );
+    assert!(
+        r2_screen.contains("续复") && !r2_screen.contains("·reply"),
+        "detail pane round list must use Chinese 续复:\n{r2_screen}"
+    );
+}
+
+#[test]
+fn dump_html_cli_and_all_tabs_render_self_contained_dark_html() {
+    use delegate_tui::app::ViewTab;
+    use delegate_tui::dump_html::render_app_to_html;
+    use std::process::Command;
+
+    // 1. Library rendering across all 4 tabs
+    let mut app = make_sample_app();
+    for tab in [ViewTab::Work, ViewTab::Overview, ViewTab::Quota, ViewTab::Events] {
+        app.tab = tab;
+        let html = render_app_to_html(&mut app, 120, 38).expect("render_app_to_html succeeds");
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("<pre class=\"tui-screen\" data-cols=\"120\" data-rows=\"38\">"));
+        assert!(html.contains("class=\"c2"));
+        assert!(html.contains("background:#") || html.contains("background: #0d1117"));
+    }
+
+    // 2. Binary CLI end-to-end test (`--dump-html --tab --snapshot --out`) without a TTY
+    let tmp = std::env::temp_dir().join(format!(
+        "delegate-tui-dump-html-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let snap_path = tmp.join("snap.json");
+    let out_path = tmp.join("out.html");
+    std::fs::write(
+        &snap_path,
+        r#"{"schemaVersion":1,"repos":[],"work":[],"events":[],"lane":{},"dagQueue":[],"merges":[]}"#,
+    )
+    .expect("write snapshot fixture");
+
+    let bin = env!("CARGO_BIN_EXE_delegate-tui");
+    let output = Command::new(bin)
+        .args([
+            "--dump-html",
+            "100x30",
+            "--tab",
+            "work",
+            "--snapshot",
+            snap_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run delegate-tui --dump-html");
+    assert!(
+        output.status.success(),
+        "delegate-tui --dump-html failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let html = std::fs::read_to_string(&out_path).expect("read dumped html");
+    assert!(html.contains("<pre class=\"tui-screen\" data-cols=\"100\" data-rows=\"30\">"));
+    assert!(html.contains("delegate"));
+
+    // Also test stdout mode (without --out)
+    let out_stdout = Command::new(bin)
+        .args([
+            "--dump-html",
+            "80x24",
+            "--tab",
+            "overview",
+            "--snapshot",
+            snap_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run delegate-tui --dump-html to stdout");
+    assert!(
+        out_stdout.status.success(),
+        "stdout mode failed: {}",
+        String::from_utf8_lossy(&out_stdout.stderr)
+    );
+    let stdout_html = String::from_utf8_lossy(&out_stdout.stdout);
+    assert!(stdout_html.contains("<pre class=\"tui-screen\" data-cols=\"80\" data-rows=\"24\">"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

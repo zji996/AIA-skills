@@ -1092,14 +1092,15 @@ impl RunItem {
                 }
             }
         }
+        if self.applied {
+            return Cow::Borrowed("已合入");
+        }
         Cow::Borrowed(match self.state.as_str() {
             "running" => "运行中",
             "scouting" => "探路中",
             "starting" => "启动中",
             "waiting" | "queued" => "排队中",
-            "delivered" if self.applied => "已合入",
             "delivered" => "待合入",
-            "answered" if self.applied => "已合入",
             "answered" if self.pending_files > 0 => "待合入",
             "answered" if self.group == GroupKind::Collected => "已收取",
             "answered" => "已答复",
@@ -3217,14 +3218,20 @@ pub fn run_id_to_sort_iso(run_id: &str) -> Option<String> {
     ))
 }
 
-/// Format a run/round start time compactly (`HH:MM` when today or compact, `MM-DD HH:MM` otherwise).
+/// Format a run/round start time (`HH:MM` when today; `MM-DD` when cross-day and `compact_5col`
+/// is true, or `MM-DD HH:MM` when `compact_5col` is false).
 /// Prefers explicit ISO `started_at`, falling back to `YYYYMMDD-HHMMSS` prefix in `run_id`.
-pub fn format_run_start_clock(started_at: Option<&str>, run_id: &str, today_ymd: &str, compact_hhmm: bool) -> String {
+pub fn format_run_start_clock(
+    started_at: Option<&str>,
+    run_id: &str,
+    today_ymd: &str,
+    compact_5col: bool,
+) -> String {
     if let Some(iso) = started_at.filter(|s| !s.trim().is_empty()) {
         if let Some(short) = format_iso_local_short(iso, today_ymd) {
-            if compact_hhmm && short.len() > 5 {
-                if let Some((_, hhmm)) = short.split_once(' ') {
-                    return hhmm.to_string();
+            if compact_5col && short.len() > 5 {
+                if let Some((mmdd, _)) = short.split_once(' ') {
+                    return mmdd.to_string();
                 }
             }
             return short;
@@ -3238,8 +3245,11 @@ pub fn format_run_start_clock(started_at: Option<&str>, run_id: &str, today_ymd:
     {
         let ymd = format!("{}-{}-{}", &run_id[0..4], &run_id[4..6], &run_id[6..8]);
         let hhmm = format!("{}:{}", &run_id[9..11], &run_id[11..13]);
-        if compact_hhmm || today_ymd.is_empty() || ymd == today_ymd {
+        if today_ymd.is_empty() || ymd == today_ymd {
             return hhmm;
+        }
+        if compact_5col {
+            return format!("{}-{}", &run_id[4..6], &run_id[6..8]);
         }
         return format!("{}-{} {hhmm}", &run_id[4..6], &run_id[6..8]);
     }

@@ -6,9 +6,13 @@ use crossterm::terminal::{
 };
 use delegate_tui::app::{copy_to_clipboard, App, AppAction, Overlay, ViewTab};
 use delegate_tui::colab::{
-    spawn_colab_worker, ColabCmd, ColabEvent, COLAB_ACTIVE_POLL_SECS, COLAB_IDLE_POLL_SECS,
+    load_colab_state_from_file, spawn_colab_worker, ColabCmd, ColabEvent, COLAB_ACTIVE_POLL_SECS,
+    COLAB_IDLE_POLL_SECS,
 };
-use delegate_tui::data::{discover_repos, home_dir, local_hms, state_dir, DelegateClient};
+use delegate_tui::data::{
+    discover_repos, home_dir, local_hms, parse_snapshot_json, state_dir, DelegateClient,
+};
+use delegate_tui::dump_html;
 use delegate_tui::model::{AgyAccountsState, AppSnapshot, LineStatsSnapshot};
 use delegate_tui::ui;
 use ratatui::backend::CrosstermBackend;
@@ -32,6 +36,10 @@ struct CliArgs {
     delegate: Option<PathBuf>,
     interval: u64,
     show_all: bool,
+    dump_html: Option<(u16, u16)>,
+    tab: Option<ViewTab>,
+    snapshot: Option<PathBuf>,
+    out: Option<PathBuf>,
 }
 
 fn print_help() {
@@ -41,15 +49,19 @@ fn print_help() {
          Usage:\n\
          \x20 delegate-tui [OPTIONS]\n\n\
          Options:\n\
-         \x20 --repo <PATH>       Monitor specific repository (repeatable)\n\
-         \x20 --root <DIR>        Scan root directory for repos (default: $HOME)\n\
-         \x20 --delegate <PATH>   Path to delegate binary\n\
-         \x20 --interval <SECS>   Auto-refresh interval in seconds (default: 5)\n\
-         \x20 --all               Show stale repos (>7d inactive) and dispatched queue entries expanded\n\
-         \x20 --version           Print version\n\
-         \x20 -h, --help          Show this help\n\n\
+         \x20 --repo <PATH>           Monitor specific repository (repeatable)\n\
+         \x20 --root <DIR>            Scan root directory for repos (default: $HOME)\n\
+         \x20 --delegate <PATH>       Path to delegate binary\n\
+         \x20 --interval <SECS>       Auto-refresh interval in seconds (default: 5)\n\
+         \x20 --all                   Show stale repos (>7d inactive) and dispatched queue entries expanded\n\
+         \x20 --dump-html <COLSxROWS> Render non-interactively via TestBackend to self-contained dark HTML and exit 0\n\
+         \x20 --tab <TAB>             Initial tab for --dump-html (work|overview|quota|events)\n\
+         \x20 --snapshot <JSON>       Read snapshot JSON from file instead of live delegate snapshot\n\
+         \x20 --out <HTML>            Write --dump-html output to file instead of stdout\n\
+         \x20 --version               Print version\n\
+         \x20 -h, --help              Show this help\n\n\
          Keys:\n\
-         \x20 ↑↓/jk select/scroll  0-6/O/w/A tabs  Tab switch pane  Enter full result / confirm switch\n\
+         \x20 ↑↓/jk select/scroll  1-4/[/] tabs  Tab switch pane  Enter full result / confirm switch\n\
          \x20 d diff --stat  / filter  r refresh  Q refresh quota  v toggle chart  a/c/s/p write cmd  y copy  ? help  q quit",
         env!("CARGO_PKG_VERSION")
     );
@@ -61,6 +73,10 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut delegate = None;
     let mut interval: u64 = 5;
     let mut show_all = false;
+    let mut dump_html = None;
+    let mut tab = None;
+    let mut snapshot = None;
+    let mut out = None;
 
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -100,6 +116,30 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     .map_err(|_| format!("invalid --interval: {val}"))?;
                 interval = secs.max(1);
             }
+            "--dump-html" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--dump-html expects <COLS>x<ROWS> (e.g. 120x38)")?;
+                dump_html = Some(dump_html::parse_dimensions(val)?);
+            }
+            "--tab" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--tab expects one of: work|overview|quota|events")?;
+                tab = Some(dump_html::parse_tab(val)?);
+            }
+            "--snapshot" => {
+                i += 1;
+                let val = args.get(i).ok_or("--snapshot expects a JSON file path")?;
+                snapshot = Some(PathBuf::from(val));
+            }
+            "--out" => {
+                i += 1;
+                let val = args.get(i).ok_or("--out expects an HTML file path")?;
+                out = Some(PathBuf::from(val));
+            }
             other => {
                 return Err(format!("unrecognized argument: {other} (try --help)"));
             }
@@ -113,6 +153,10 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         delegate,
         interval,
         show_all,
+        dump_html,
+        tab,
+        snapshot,
+        out,
     }))
 }
 
@@ -912,6 +956,77 @@ fn open_in_pager(
     Ok(())
 }
 
+fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let home = home_dir();
+    let client = DelegateClient::discover(cli.delegate.clone());
+    let delegate_bin = client.bin.clone();
+
+    let (mut snapshot, colab) = if let Some(snap_path) = &cli.snapshot {
+        let raw = std::fs::read_to_string(snap_path)
+            .map_err(|e| format!("failed to read snapshot `{}`: {e}", snap_path.display()))?;
+        let snap = parse_snapshot_json(&raw, home.as_deref(), Some(&cwd))
+            .map_err(|e| format!("failed to parse snapshot `{}`: {e}", snap_path.display()))?;
+        let colab = if env::var_os("DELEGATE_COLAB_STATUS_FILE").is_some_and(|v| !v.is_empty()) {
+            load_colab_state_from_file(home.as_deref())
+        } else {
+            None
+        };
+        (snap, colab)
+    } else {
+        let auto_discover = cli.repos.is_empty() && cli.root.is_none();
+        let snap = if auto_discover {
+            client
+                .fetch_snapshot_fast(&[], home.as_deref(), Some(&cwd))
+                .unwrap_or_else(|| {
+                    let repos = resolve_repos(&cli.repos, cli.root.as_ref(), home.as_ref(), &cwd);
+                    client.collect_snapshot(&repos, home.as_deref(), Some(&cwd))
+                })
+        } else {
+            let repos = resolve_repos(&cli.repos, cli.root.as_ref(), home.as_ref(), &cwd);
+            client.collect_snapshot(&repos, home.as_deref(), Some(&cwd))
+        };
+        let colab = load_colab_state_from_file(home.as_deref());
+        (snap, colab)
+    };
+
+    if cli.snapshot.is_none()
+        && cli.tab == Some(ViewTab::Overview)
+        && snapshot.line_stats.is_none()
+    {
+        if let Ok(stats) = client.fetch_line_stats() {
+            snapshot.line_stats = Some(stats);
+        }
+    }
+
+    let mut app = App::new(snapshot, delegate_bin, cwd, cli.interval);
+    app.show_all = cli.show_all;
+    app.colab = colab;
+    if let Some(tab) = cli.tab {
+        app.tab = tab;
+    }
+
+    let html = dump_html::render_app_to_html(&mut app, cols, rows)?;
+    if let Some(out_path) = &cli.out {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create parent dir `{}`: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        std::fs::write(out_path, html.as_bytes())
+            .map_err(|e| format!("failed to write HTML `{}`: {e}", out_path.display()))?;
+    } else {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(html.as_bytes())
+            .map_err(|e| format!("failed to write HTML to stdout: {e}"))?;
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = match parse_args() {
         Ok(Some(c)) => c,
@@ -921,6 +1036,14 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    if let Some((cols, rows)) = cli.dump_html {
+        if let Err(e) = run_dump_html(&cli, cols, rows) {
+            eprintln!("delegate-tui: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if !io::stdout().is_terminal() {
         eprintln!("delegate-tui: stdout is not a TTY; run interactively in a terminal.");

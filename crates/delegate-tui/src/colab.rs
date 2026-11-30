@@ -242,6 +242,27 @@ pub fn colab_status_path(home: Option<&Path>) -> Option<PathBuf> {
     home.map(|h| h.join(".cache").join("delegate").join("colab-status.json"))
 }
 
+/// Read-only load of `~/.cache/delegate/colab-status.json` (or `DELEGATE_COLAB_STATUS_FILE`)
+/// without spawning the `colab` CLI. Used by non-interactive `--dump-html`.
+pub fn load_colab_state_from_file(home: Option<&Path>) -> Option<ColabState> {
+    let path = colab_status_path(home)?;
+    let raw = fs::read_to_string(path).ok()?;
+    let sf = parse_colab_status_json(&raw)?;
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    merge_colab_state_with(
+        find_colab_bin().is_some(),
+        None,
+        None,
+        Some(sf),
+        None,
+        now_epoch,
+        is_pid_alive,
+    )
+}
+
 pub fn find_colab_bin() -> Option<PathBuf> {
     if let Some(raw) = env::var_os("DELEGATE_COLAB_BIN") {
         if raw.is_empty() {

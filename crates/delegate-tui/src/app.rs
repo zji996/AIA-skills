@@ -1593,6 +1593,35 @@ impl App {
         true
     }
 
+    /// Jump to the first (or next, if already selected) active alert targeting `1 工作`.
+    pub fn jump_to_work_alert(&mut self) -> bool {
+        let targets: Vec<String> = self
+            .snapshot
+            .effective_alerts()
+            .into_iter()
+            .filter(|a| a.target_tab == 1)
+            .filter_map(|a| a.target_id)
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let current_id = self
+            .selected_work_item()
+            .map(|w| w.id.as_str())
+            .or_else(|| self.selected_run().map(|r| r.run.as_str()));
+        let start_idx = current_id
+            .and_then(|cur| targets.iter().position(|t| t == cur))
+            .map(|pos| (pos + 1) % targets.len())
+            .unwrap_or(0);
+        for offset in 0..targets.len() {
+            let tid = &targets[(start_idx + offset) % targets.len()];
+            if self.jump_to_work_id(tid) || self.jump_to_run_by_id(tid) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn selected_run(&self) -> Option<&RunItem> {
         let (repo_idx, run_idx) = self.selected_run_indices()?;
         self.snapshot.repos.get(repo_idx)?.runs.get(run_idx)
@@ -2383,7 +2412,18 @@ impl App {
             AppAction::None
         };
         match key.code {
-            KeyCode::Char('1') => return switch_tab(self, ViewTab::Work),
+            KeyCode::Char('1') => {
+                if self.tab == ViewTab::Work {
+                    if self.jump_to_work_alert() {
+                        if self.needs_selected_result() {
+                            return AppAction::LoadSelectedResult;
+                        }
+                        return AppAction::Redraw;
+                    }
+                    return AppAction::None;
+                }
+                return switch_tab(self, ViewTab::Work);
+            }
             KeyCode::Char('2') => return switch_tab(self, ViewTab::Overview),
             KeyCode::Char('3') => return switch_tab(self, ViewTab::Quota),
             KeyCode::Char('4') => return switch_tab(self, ViewTab::Events),
