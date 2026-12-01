@@ -2329,7 +2329,16 @@ pub struct RepoTotalLines {
     pub path: String,
     pub head: String,
     pub counts: TotalLineCounts,
+    pub prod_code: Option<u64>,
     pub size_budget: Option<RepoSizeBudget>,
+}
+
+impl RepoTotalLines {
+    /// Production code line count used for size-gate comparisons and display;
+    /// falls back to `counts.code` for older `delegate lines --json` snapshots without `prodCode`.
+    pub fn gate_code(&self) -> u64 {
+        self.prod_code.unwrap_or(self.counts.code)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -2341,6 +2350,7 @@ pub struct DailyTotalLinesPoint {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TotalLinesSnapshot {
     pub counts: TotalLineCounts,
+    pub prod_code: Option<u64>,
     pub by_repo: Vec<RepoTotalLines>,
     pub daily_totals: Vec<DailyTotalLinesPoint>,
 }

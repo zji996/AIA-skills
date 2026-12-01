@@ -44,7 +44,7 @@ const TEST_GLOBS: &[&str] = &[
 
 const DAY_SECS: i64 = 86_400;
 const SEVEN_DAYS_SECS: i64 = 7 * DAY_SECS;
-const CACHE_VERSION: u64 = 3;
+const CACHE_VERSION: u64 = 4;
 const MAX_DAILY_TOTAL_POINTS: usize = 90;
 const MINUS_SIGN: char = '\u{2212}'; // U+2212 '−'
 
@@ -225,6 +225,7 @@ impl CommitStat {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TotalLineCounts {
     pub code: u64,
+    pub prod_code: u64,
     pub test: u64,
     pub docs: u64,
 }
@@ -238,6 +239,7 @@ impl TotalLineCounts {
 
     pub fn add(&mut self, other: Self) {
         self.code = self.code.saturating_add(other.code);
+        self.prod_code = self.prod_code.saturating_add(other.prod_code);
         self.test = self.test.saturating_add(other.test);
         self.docs = self.docs.saturating_add(other.docs);
     }
@@ -246,14 +248,17 @@ impl TotalLineCounts {
         json!({
             "total": self.total(),
             "code": self.code,
+            "prodCode": self.prod_code,
             "test": self.test,
             "docs": self.docs,
         })
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
+        let code = v.get("code")?.as_u64()?;
         Some(Self {
-            code: v.get("code")?.as_u64()?,
+            code,
+            prod_code: v.get("prodCode").and_then(Value::as_u64).unwrap_or(code),
             test: v.get("test")?.as_u64()?,
             docs: v.get("docs")?.as_u64()?,
         })
@@ -273,6 +278,7 @@ impl DailyTotalPoint {
             "date": self.date,
             "head": self.head,
             "code": self.counts.code,
+            "prodCode": self.counts.prod_code,
             "test": self.counts.test,
             "docs": self.counts.docs,
         })
@@ -291,6 +297,19 @@ impl DailyTotalPoint {
         let counts = TotalLineCounts::from_json(v)?;
         Some(Self { date, head, counts })
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProdLinesConfig {
+    pub prod_include: Vec<String>,
+    pub prod_exclude: Vec<String>,
+    pub prod_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoLineStatsConfig {
+    pub exclude: Vec<String>,
+    pub prod: ProdLinesConfig,
 }
 
 fn upsert_daily_total(
@@ -316,6 +335,7 @@ fn upsert_daily_total(
 struct RepoCacheEntry {
     head: String,
     exclude_rules: Vec<String>,
+    prod_config: ProdLinesConfig,
     covered_since: i64,
     commits: Vec<CommitStat>,
     total_lines: TotalLineCounts,
@@ -327,6 +347,9 @@ impl RepoCacheEntry {
         json!({
             "head": self.head,
             "excludeRules": self.exclude_rules,
+            "prodInclude": self.prod_config.prod_include,
+            "prodExclude": self.prod_config.prod_exclude,
+            "prodCommand": self.prod_config.prod_command,
             "coveredSince": self.covered_since,
             "commits": self.commits.iter().map(CommitStat::to_json).collect::<Vec<_>>(),
             "totalLines": self.total_lines.to_json(),
@@ -336,16 +359,26 @@ impl RepoCacheEntry {
 
     fn from_json(v: &Value) -> Option<Self> {
         let head = v.get("head")?.as_str()?.to_string();
-        let exclude_rules = v
-            .get("excludeRules")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let read_str_list = |key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let exclude_rules = read_str_list("excludeRules");
+        let prod_config = ProdLinesConfig {
+            prod_include: read_str_list("prodInclude"),
+            prod_exclude: read_str_list("prodExclude"),
+            prod_command: v
+                .get("prodCommand")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        };
         let covered_since = v.get("coveredSince")?.as_i64()?;
         let commits = v
             .get("commits")?
@@ -362,6 +395,7 @@ impl RepoCacheEntry {
         Some(Self {
             head,
             exclude_rules,
+            prod_config,
             covered_since,
             commits,
             total_lines,
@@ -370,7 +404,76 @@ impl RepoCacheEntry {
     }
 }
 
-/// Validate repository-only `lineStats` config: `{"exclude": ["<glob>", "!<glob>"]}`.
+fn validate_glob_list_field(field_path: &str, value: Option<&Value>) -> Res<()> {
+    let Some(v) = value else {
+        return Ok(());
+    };
+    if v.is_null() {
+        return Ok(());
+    }
+    let Some(arr) = v.as_array() else {
+        return Err(format!("{field_path} must be a list of non-empty glob strings"));
+    };
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(raw) = item.as_str() else {
+            return Err(format!("{field_path}[{idx}] must be a string"));
+        };
+        if raw.contains('\0') {
+            return Err(format!("{field_path}[{idx}] must not contain NUL"));
+        }
+        let trimmed = raw.trim();
+        let pattern = trimmed.strip_prefix('!').unwrap_or(trimmed).trim();
+        if pattern.is_empty() {
+            return Err(format!(
+                "{field_path}[{idx}] ({raw:?}) has an empty glob pattern"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_command_field(field_path: &str, value: Option<&Value>) -> Res<()> {
+    let Some(v) = value else {
+        return Ok(());
+    };
+    if v.is_null() {
+        return Ok(());
+    }
+    let Some(raw) = v.as_str() else {
+        return Err(format!("{field_path} must be a non-empty command string"));
+    };
+    if raw.contains('\0') {
+        return Err(format!("{field_path} must not contain NUL"));
+    }
+    if raw.trim().is_empty() {
+        return Err(format!("{field_path} must be a non-empty command string"));
+    }
+    Ok(())
+}
+
+fn extract_trimmed_str_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_trimmed_command(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Validate repository-only `lineStats` config:
+/// `{"exclude": [...], "prodInclude": [...], "prodExclude": [...], "prodCommand": "..."}`.
 /// Fails closed and names the invalid field.
 pub fn validate_line_stats_config(value: Option<&Value>) -> Res<()> {
     let Some(v) = value else {
@@ -380,60 +483,82 @@ pub fn validate_line_stats_config(value: Option<&Value>) -> Res<()> {
         return Ok(());
     }
     let Some(obj) = v.as_object() else {
-        return Err("lineStats must be an object {\"exclude\": [...]}".into());
+        return Err(
+            "lineStats must be an object {\"exclude\": [...], \"prodInclude\": [...], \"prodExclude\": [...], \"prodCommand\": \"...\"}"
+                .into(),
+        );
     };
     for key in obj.keys() {
-        if key != "exclude" {
-            return Err(format!("lineStats: unknown field '{key}'"));
+        if !matches!(
+            key.as_str(),
+            "exclude" | "prodInclude" | "prodExclude" | "prodCommand"
+        ) {
+            return Err(format!(
+                "lineStats: unknown field '{key}' (allowed: exclude, prodInclude, prodExclude, prodCommand)"
+            ));
         }
     }
-    if let Some(excl) = obj.get("exclude") {
-        if excl.is_null() {
-            return Ok(());
-        }
-        let Some(arr) = excl.as_array() else {
-            return Err("lineStats.exclude must be a list of non-empty glob strings".into());
-        };
-        for (idx, item) in arr.iter().enumerate() {
-            let Some(raw) = item.as_str() else {
-                return Err(format!("lineStats.exclude[{idx}] must be a string"));
-            };
-            if raw.contains('\0') {
-                return Err(format!("lineStats.exclude[{idx}] must not contain NUL"));
-            }
-            let trimmed = raw.trim();
-            let pattern = trimmed.strip_prefix('!').unwrap_or(trimmed).trim();
-            if pattern.is_empty() {
-                return Err(format!(
-                    "lineStats.exclude[{idx}] ({raw:?}) has an empty glob pattern"
-                ));
-            }
-        }
-    }
+    validate_glob_list_field("lineStats.exclude", obj.get("exclude"))?;
+    validate_glob_list_field("lineStats.prodInclude", obj.get("prodInclude"))?;
+    validate_glob_list_field("lineStats.prodExclude", obj.get("prodExclude"))?;
+    validate_command_field("lineStats.prodCommand", obj.get("prodCommand"))?;
     Ok(())
 }
 
-/// Load and validate `lineStats.exclude` from `<repo>/.delegate.json`.
-pub fn load_repo_exclude_rules(repo: &Path) -> Res<Vec<String>> {
-    let cfg_path = repo.join(".delegate.json");
-    let Some(doc) = crate::config::read_file(&cfg_path)? else {
-        return Ok(Vec::new());
+/// Load optional `size.prodInclude` / `size.prodExclude` / `size.prodCommand` from
+/// `<repo>/.iteration-speed.json`. Unknown sibling keys are ignored; invalid types on those
+/// known fields fail closed.
+fn load_iteration_speed_prod_config(repo: &Path) -> Res<ProdLinesConfig> {
+    let cfg_path = repo.join(".iteration-speed.json");
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return Ok(ProdLinesConfig::default());
     };
-    validate_line_stats_config(doc.get("lineStats"))
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(ProdLinesConfig::default());
+    };
+    let Some(size_obj) = doc.get("size").and_then(Value::as_object) else {
+        return Ok(ProdLinesConfig::default());
+    };
+    validate_glob_list_field("size.prodInclude", size_obj.get("prodInclude"))
         .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
-    let mut rules = Vec::new();
-    if let Some(arr) = doc
-        .get("lineStats")
-        .and_then(|v| v.get("exclude"))
-        .and_then(Value::as_array)
-    {
-        for item in arr {
-            if let Some(raw) = item.as_str() {
-                rules.push(raw.trim().to_string());
-            }
+    validate_glob_list_field("size.prodExclude", size_obj.get("prodExclude"))
+        .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+    validate_command_field("size.prodCommand", size_obj.get("prodCommand"))
+        .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+    Ok(ProdLinesConfig {
+        prod_include: extract_trimmed_str_list(size_obj, "prodInclude"),
+        prod_exclude: extract_trimmed_str_list(size_obj, "prodExclude"),
+        prod_command: extract_trimmed_command(size_obj, "prodCommand"),
+    })
+}
+
+/// Load and validate `lineStats` from `<repo>/.delegate.json` merged with optional prod口径
+/// overrides from `<repo>/.iteration-speed.json` (`size.prodInclude` / `size.prodExclude` /
+/// `size.prodCommand`). Repository `.delegate.json` takes precedence per field when set.
+pub fn load_repo_line_stats_config(repo: &Path) -> Res<RepoLineStatsConfig> {
+    let mut cfg = RepoLineStatsConfig::default();
+    let cfg_path = repo.join(".delegate.json");
+    if let Some(doc) = crate::config::read_file(&cfg_path)? {
+        validate_line_stats_config(doc.get("lineStats"))
+            .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+        if let Some(obj) = doc.get("lineStats").and_then(Value::as_object) {
+            cfg.exclude = extract_trimmed_str_list(obj, "exclude");
+            cfg.prod.prod_include = extract_trimmed_str_list(obj, "prodInclude");
+            cfg.prod.prod_exclude = extract_trimmed_str_list(obj, "prodExclude");
+            cfg.prod.prod_command = extract_trimmed_command(obj, "prodCommand");
         }
     }
-    Ok(rules)
+    let speed_prod = load_iteration_speed_prod_config(repo)?;
+    if cfg.prod.prod_include.is_empty() {
+        cfg.prod.prod_include = speed_prod.prod_include;
+    }
+    if cfg.prod.prod_exclude.is_empty() {
+        cfg.prod.prod_exclude = speed_prod.prod_exclude;
+    }
+    if cfg.prod.prod_command.is_none() {
+        cfg.prod.prod_command = speed_prod.prod_command;
+    }
+    Ok(cfg)
 }
 
 /// Fast O(path.len()) matcher equivalent to `DEFAULT_EXCLUDE_GLOBS`, avoiding 15 recursive
@@ -516,6 +641,662 @@ pub fn classify_path(path: &str) -> LineCategory {
         return LineCategory::Docs;
     }
     LineCategory::Code
+}
+
+/// Programming-language source extensions eligible for `prodCode` by default.
+/// Excludes non-code data, config, style, markup, fixture, and dotfile assets
+/// (such as `.dxf`, `.svg`, `.csv`, `.tsv`, `.json`, `.toml`, `.yaml`, `.yml`,
+/// `.html`, `.css`, `.sql`, `.md`, `.txt`, `.gitignore`, etc.).
+pub fn is_source_code_extension(base: &str) -> bool {
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "mts"
+            | "cts"
+            | "py"
+            | "pyi"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "groovy"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | "m"
+            | "mm"
+            | "cs"
+            | "fs"
+            | "fsx"
+            | "vb"
+            | "swift"
+            | "rb"
+            | "php"
+            | "lua"
+            | "pl"
+            | "pm"
+            | "zig"
+            | "nim"
+            | "d"
+            | "v"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hrl"
+            | "hs"
+            | "ml"
+            | "mli"
+            | "clj"
+            | "cljs"
+            | "cljc"
+            | "el"
+            | "lisp"
+            | "scm"
+            | "rkt"
+            | "dart"
+            | "r"
+            | "jl"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ps1"
+            | "awk"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "sol"
+            | "move"
+            | "cairo"
+            | "wgsl"
+            | "glsl"
+            | "hlsl"
+            | "metal"
+            | "cu"
+            | "cuh"
+            | "sv"
+            | "vhd"
+            | "vhdl"
+            | "f90"
+            | "f95"
+            | "f03"
+            | "ada"
+            | "adb"
+            | "ads"
+            | "s"
+            | "asm"
+    )
+}
+
+fn has_prod_vendor_dir(norm: &str) -> bool {
+    let Some((dir_part, _)) = norm.rsplit_once('/') else {
+        return false;
+    };
+    dir_part
+        .split('/')
+        .any(|seg| matches!(seg, "node_modules" | "third_party" | "vendor"))
+}
+
+fn is_prod_test_path(norm: &str) -> bool {
+    let (dir_part, base) = match norm.rsplit_once('/') {
+        Some((d, b)) => (Some(d), b),
+        None => (None, norm),
+    };
+    if let Some(d) = dir_part {
+        if d.split('/').any(|seg| {
+            matches!(
+                seg,
+                "tests" | "test" | "e2e" | "test_support" | "test_fixtures" | "testdata" | "__tests__"
+            ) || seg.ends_with("_tests")
+        }) {
+            return true;
+        }
+    }
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => {
+            stem == "tests"
+                || stem.ends_with("_test")
+                || stem.ends_with("_tests")
+                || stem == "test_support"
+                || stem.ends_with("_test_support")
+                || stem == "test_fixtures"
+                || stem.ends_with("_test_fixtures")
+        }
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            stem == "test-setup"
+                || stem
+                    .rsplit_once('.')
+                    .is_some_and(|(_, tag)| matches!(tag, "test" | "spec" | "test-support"))
+        }
+        "py" => stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest",
+        "go" => stem.ends_with("_test"),
+        _ => false,
+    }
+}
+
+fn is_default_prod_tooling_path(norm: &str) -> bool {
+    let (dir_part, _) = match norm.rsplit_once('/') {
+        Some((d, b)) => (Some(d), b),
+        None => (None, norm),
+    };
+    if let Some(d) = dir_part {
+        if d.split('/').any(|seg| seg == "scripts") {
+            return true;
+        }
+    }
+    let mut segs = norm.split('/').filter(|s| !s.is_empty());
+    matches!(
+        (segs.next(), segs.next()),
+        (Some("xtask" | "tools" | "scripts" | "services"), _)
+            | (Some("crates"), Some("testkit" | "workspace-hack"))
+            | (Some("apps"), Some("ui-sandbox"))
+    )
+}
+
+fn pattern_explicitly_targets_tooling_root(pattern: &str) -> bool {
+    let p = pattern.trim_start_matches("./");
+    let mut segs = p.split('/').filter(|s| !s.is_empty());
+    matches!(
+        (segs.next(), segs.next()),
+        (Some("xtask" | "tools" | "scripts" | "services"), _)
+            | (Some("crates"), Some("testkit" | "workspace-hack"))
+            | (Some("apps"), Some("ui-sandbox"))
+    )
+}
+
+/// Determine whether a non-excluded repo-relative path counts toward `prodCode`
+/// (the production code metric compared against `.iteration-speed.json` `size.prodBaseline`).
+pub fn is_prod_code_path(path: &str, prod_cfg: &ProdLinesConfig) -> bool {
+    let norm = path.trim_start_matches("./");
+    let base = norm.rsplit('/').next().unwrap_or(norm);
+
+    let mut is_prod = if prod_cfg.prod_include.is_empty() {
+        is_source_code_extension(base)
+            && !has_prod_vendor_dir(norm)
+            && !is_prod_test_path(norm)
+            && !is_default_prod_tooling_path(norm)
+    } else {
+        let mut matched = false;
+        let mut targeted_tooling = false;
+        for raw in &prod_cfg.prod_include {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (negated, pattern) = match trimmed.strip_prefix('!') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, trimmed),
+            };
+            if pattern.is_empty() {
+                continue;
+            }
+            if review::glob_match(pattern, norm) {
+                matched = !negated;
+                if !negated && pattern_explicitly_targets_tooling_root(pattern) {
+                    targeted_tooling = true;
+                }
+            }
+        }
+        matched
+            && !has_prod_vendor_dir(norm)
+            && !is_prod_test_path(norm)
+            && (targeted_tooling || !is_default_prod_tooling_path(norm))
+    };
+
+    for raw in &prod_cfg.prod_exclude {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (negated, pattern) = match trimmed.strip_prefix('!') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed),
+        };
+        if pattern.is_empty() {
+            continue;
+        }
+        if review::glob_match(pattern, norm) {
+            is_prod = negated;
+        }
+    }
+    is_prod
+}
+
+/// Count physical lines belonging to inline brace-delimited `#[cfg(test)]` /
+/// `#[cfg(all(test, ...))]` modules inside a Rust source file.
+/// Handles line/nested-block comments, normal/raw strings, char literals, and nested braces
+/// without external regex dependencies.
+pub fn split_rust_inline_test_lines(text: &str) -> u64 {
+    let total = text.lines().count();
+    if total == 0 || !text.contains("cfg") {
+        return 0;
+    }
+
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    let mut line_start = true;
+    let mut test_lines = 0usize;
+
+    while offset < bytes.len() {
+        match bytes[offset] {
+            b'\n' => {
+                offset += 1;
+                line_start = true;
+            }
+            b' ' | b'\t' | b'\r' => {
+                offset += 1;
+            }
+            b'/' if bytes[offset..].starts_with(b"//") => {
+                offset = rust_skip_line_comment(bytes, offset);
+                line_start = false;
+            }
+            b'/' if bytes[offset..].starts_with(b"/*") => {
+                let Some(next) = rust_skip_block_comment(bytes, offset) else {
+                    break;
+                };
+                offset = next;
+                line_start = false;
+            }
+            b'"' => {
+                let Some(next) = rust_skip_normal_string(bytes, offset) else {
+                    break;
+                };
+                offset = next;
+                line_start = false;
+            }
+            b'r' if rust_is_raw_string_start(bytes, offset) => {
+                let Some(next) = rust_skip_raw_string(bytes, offset) else {
+                    break;
+                };
+                offset = next;
+                line_start = false;
+            }
+            b'\'' => {
+                if let Some(next) = rust_skip_char_literal(text, offset) {
+                    offset = next;
+                } else {
+                    offset += 1;
+                }
+                line_start = false;
+            }
+            b'#' if line_start => {
+                if rust_matches_cfg_test_attr_start(bytes, offset) {
+                    if let Some(open_brace) = rust_followed_by_inline_module_brace(text, offset) {
+                        let start_line = rust_line_index_at(bytes, offset);
+                        if let Some(close_end) = rust_find_closing_brace(text, open_brace) {
+                            let end_line = rust_line_index_at(bytes, close_end - 1);
+                            test_lines += end_line - start_line + 1;
+                            offset = close_end;
+                            line_start = false;
+                            continue;
+                        }
+                        // Unclosed brace: attribute the rest of the file to the test module.
+                        test_lines += total.saturating_sub(start_line);
+                        break;
+                    }
+                }
+                offset += 1;
+                line_start = false;
+            }
+            _ => {
+                offset += 1;
+                line_start = false;
+            }
+        }
+    }
+
+    test_lines.min(total) as u64
+}
+
+fn rust_line_index_at(bytes: &[u8], pos: usize) -> usize {
+    bytes[..pos].iter().filter(|&&b| b == b'\n').count()
+}
+
+fn rust_skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
+}
+
+/// Match `^#\s*\[\s*cfg\s*\(\s*(?:test\s*\)\s*\]|all\s*\(\s*test\s*[,\)])` at `start`.
+fn rust_matches_cfg_test_attr_start(bytes: &[u8], start: usize) -> bool {
+    let mut i = start;
+    if bytes.get(i) != Some(&b'#') {
+        return false;
+    }
+    i = rust_skip_ws(bytes, i + 1);
+    if bytes.get(i) != Some(&b'[') {
+        return false;
+    }
+    i = rust_skip_ws(bytes, i + 1);
+    if !bytes[i..].starts_with(b"cfg") {
+        return false;
+    }
+    i = rust_skip_ws(bytes, i + 3);
+    if bytes.get(i) != Some(&b'(') {
+        return false;
+    }
+    i = rust_skip_ws(bytes, i + 1);
+    if bytes[i..].starts_with(b"test") {
+        let j = rust_skip_ws(bytes, i + 4);
+        if bytes.get(j) == Some(&b')') {
+            let k = rust_skip_ws(bytes, j + 1);
+            return bytes.get(k) == Some(&b']');
+        }
+        return false;
+    }
+    if bytes[i..].starts_with(b"all") {
+        let mut j = rust_skip_ws(bytes, i + 3);
+        if bytes.get(j) != Some(&b'(') {
+            return false;
+        }
+        j = rust_skip_ws(bytes, j + 1);
+        if !bytes[j..].starts_with(b"test") {
+            return false;
+        }
+        j = rust_skip_ws(bytes, j + 4);
+        return matches!(bytes.get(j), Some(b',' | b')'));
+    }
+    false
+}
+
+/// Match `^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?<ident>\s*\{` at `start`, returning the
+/// byte offset of `{`.
+fn rust_find_inline_module_open_brace(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    if bytes[i..].starts_with(b"pub") {
+        let after_pub = i + 3;
+        let next_is_ident = bytes
+            .get(after_pub)
+            .is_some_and(|&b| rust_is_ident_continue_byte(b));
+        if !next_is_ident {
+            let mut j = rust_skip_ws(bytes, after_pub);
+            let mut had_sep = j > after_pub;
+            if bytes.get(j) == Some(&b'(') {
+                j += 1;
+                while j < bytes.len() && bytes[j] != b')' {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b')') {
+                    return None;
+                }
+                j += 1;
+                let after_paren = rust_skip_ws(bytes, j);
+                had_sep = after_paren > j;
+                j = after_paren;
+            }
+            if had_sep {
+                i = j;
+            }
+        }
+    }
+    if !bytes[i..].starts_with(b"mod") {
+        return None;
+    }
+    let after_mod = i + 3;
+    i = rust_skip_ws(bytes, after_mod);
+    if i == after_mod {
+        return None;
+    }
+    if bytes[i..].starts_with(b"r#") {
+        i += 2;
+    }
+    let mut chars = text.get(i..)?.chars();
+    let first = chars.next()?;
+    if first != '_' && !first.is_alphabetic() {
+        return None;
+    }
+    i += first.len_utf8();
+    for ch in chars {
+        if ch == '_' || ch.is_alphanumeric() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i = rust_skip_ws(bytes, i);
+    (bytes.get(i) == Some(&b'{')).then_some(i)
+}
+
+fn rust_followed_by_inline_module_brace(text: &str, start: usize) -> Option<usize> {
+    let mut offset = rust_attribute_end(text, start)?;
+    loop {
+        offset = rust_skip_trivia(text, offset)?;
+        if text.as_bytes().get(offset) != Some(&b'#') {
+            return rust_find_inline_module_open_brace(text, offset);
+        }
+        offset = rust_attribute_end(text, offset)?;
+    }
+}
+
+fn rust_attribute_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut offset = rust_skip_ws(bytes, start);
+    if bytes.get(offset) != Some(&b'#') {
+        return None;
+    }
+    offset = rust_skip_trivia(text, offset + 1)?;
+    if bytes.get(offset) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 1usize;
+    offset += 1;
+    while offset < bytes.len() {
+        offset = rust_skip_trivia(text, offset)?;
+        match *bytes.get(offset)? {
+            b'"' => offset = rust_skip_normal_string(bytes, offset)?,
+            b'r' if rust_is_raw_string_start(bytes, offset) => {
+                offset = rust_skip_raw_string(bytes, offset)?;
+            }
+            b'\'' => {
+                offset = rust_skip_char_literal(text, offset).unwrap_or(offset + 1);
+            }
+            b'[' => {
+                depth += 1;
+                offset += 1;
+            }
+            b']' => {
+                depth -= 1;
+                offset += 1;
+                if depth == 0 {
+                    return Some(offset);
+                }
+            }
+            _ => offset += 1,
+        }
+    }
+    None
+}
+
+fn rust_skip_trivia(text: &str, mut offset: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    loop {
+        offset = rust_skip_ws(bytes, offset);
+        if bytes[offset..].starts_with(b"//") {
+            offset = rust_skip_line_comment(bytes, offset);
+        } else if bytes[offset..].starts_with(b"/*") {
+            offset = rust_skip_block_comment(bytes, offset)?;
+        } else {
+            return Some(offset);
+        }
+    }
+}
+
+fn rust_find_closing_brace(text: &str, open_brace: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut offset = open_brace + 1;
+    while offset < bytes.len() {
+        match bytes[offset] {
+            b'/' if bytes[offset..].starts_with(b"//") => {
+                offset = rust_skip_line_comment(bytes, offset);
+            }
+            b'/' if bytes[offset..].starts_with(b"/*") => {
+                offset = rust_skip_block_comment(bytes, offset)?;
+            }
+            b'"' => {
+                offset = rust_skip_normal_string(bytes, offset)?;
+            }
+            b'r' if rust_is_raw_string_start(bytes, offset) => {
+                offset = rust_skip_raw_string(bytes, offset)?;
+            }
+            b'\'' => {
+                offset = rust_skip_char_literal(text, offset).unwrap_or(offset + 1);
+            }
+            b'{' => {
+                depth += 1;
+                offset += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                offset += 1;
+                if depth == 0 {
+                    return Some(offset);
+                }
+            }
+            _ => offset += 1,
+        }
+    }
+    None
+}
+
+fn rust_skip_line_comment(bytes: &[u8], offset: usize) -> usize {
+    offset
+        + bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(bytes.len() - offset)
+}
+
+fn rust_skip_block_comment(bytes: &[u8], mut offset: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    offset += 2;
+    while depth > 0 {
+        let tail = bytes.get(offset..)?;
+        if tail.is_empty() {
+            return None;
+        }
+        if tail.starts_with(b"/*") {
+            depth += 1;
+            offset += 2;
+        } else if tail.starts_with(b"*/") {
+            depth -= 1;
+            offset += 2;
+        } else {
+            offset += 1;
+        }
+    }
+    Some(offset)
+}
+
+fn rust_skip_normal_string(bytes: &[u8], offset: usize) -> Option<usize> {
+    let mut index = offset + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = index.checked_add(2)?,
+            b'"' => return Some(index + 1),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn rust_is_ident_continue_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
+}
+
+fn rust_is_raw_string_start(bytes: &[u8], offset: usize) -> bool {
+    if bytes.get(offset) != Some(&b'r') {
+        return false;
+    }
+    if offset > 0 {
+        let prev = bytes[offset - 1];
+        if rust_is_ident_continue_byte(prev) {
+            let valid_prefix = matches!(prev, b'b' | b'c')
+                && (offset < 2 || !rust_is_ident_continue_byte(bytes[offset - 2]));
+            if !valid_prefix {
+                return false;
+            }
+        }
+    }
+    let mut index = offset + 1;
+    while bytes.get(index) == Some(&b'#') {
+        index += 1;
+    }
+    bytes.get(index) == Some(&b'"')
+}
+
+fn rust_skip_raw_string(bytes: &[u8], offset: usize) -> Option<usize> {
+    let mut index = offset + 1;
+    while bytes.get(index) == Some(&b'#') {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'"') {
+        return None;
+    }
+    let hashes = index - (offset + 1);
+    index += 1;
+    while index < bytes.len() {
+        if bytes[index] == b'"' {
+            let close_end = index + 1 + hashes;
+            if close_end <= bytes.len()
+                && bytes[index + 1..close_end].iter().all(|&b| b == b'#')
+            {
+                return Some(close_end);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn rust_skip_char_literal(text: &str, offset: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(offset) != Some(&b'\'') {
+        return None;
+    }
+    if bytes.get(offset + 1) == Some(&b'\\') {
+        let mut index = offset + 3;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\'' => return Some(index + 1),
+                b'\n' => return None,
+                _ => index += 1,
+            }
+        }
+        return None;
+    }
+    let ch = text.get(offset + 1..)?.chars().next()?;
+    if ch == '\'' || ch == '\n' || ch == '\r' {
+        return None;
+    }
+    let end_quote = offset + 1 + ch.len_utf8();
+    (bytes.get(end_quote) == Some(&b'\'')).then_some(end_quote + 1)
 }
 
 /// Extract `Delegate-Run: <run>` trailer values from a commit message.
@@ -1028,15 +1809,22 @@ fn filter_git_attr_excluded(
     }
 }
 
-const BLOB_CACHE_HEADER: &str = "# v1";
+const BLOB_CACHE_HEADER: &str = "# v2";
 const CHAIN_CACHE_VERSION: u64 = 1;
+const MAX_RUST_INLINE_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BlobCounts {
+    lines: u64,
+    rust_inline_test: u64,
+}
 
 /// Persistent content-addressed git blob line-count cache (`<state>/line-blob-cache.tsv`).
-/// Maps blob OID -> `Some(line_count)` for text blobs or `None` for binary blobs (NUL in first 8KB).
+/// Maps blob OID -> `Some(BlobCounts)` for text blobs or `None` for binary blobs (NUL in first 8KB).
 /// Because git blob OIDs are content-addressed hashes, entries never expire and require no hard cap.
 #[derive(Debug, Default)]
 struct BlobLineCache {
-    counts: HashMap<String, Option<u64>>,
+    counts: HashMap<String, Option<BlobCounts>>,
     dirty: bool,
     hits: usize,
     misses: usize,
@@ -1058,7 +1846,11 @@ impl BlobLineCache {
         }
         let mut counts = HashMap::new();
         for line in lines {
-            let Some((oid, val)) = line.split_once(' ') else {
+            let mut parts = line.split(' ');
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            let Some(val) = parts.next() else {
                 continue;
             };
             if oid.is_empty() {
@@ -1067,7 +1859,18 @@ impl BlobLineCache {
             if val == "-" {
                 counts.insert(oid.to_string(), None);
             } else if let Ok(n) = val.parse::<u64>() {
-                counts.insert(oid.to_string(), Some(n));
+                let inline_test = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .min(n);
+                counts.insert(
+                    oid.to_string(),
+                    Some(BlobCounts {
+                        lines: n,
+                        rust_inline_test: inline_test,
+                    }),
+                );
             }
         }
         Self {
@@ -1083,13 +1886,16 @@ impl BlobLineCache {
             return;
         }
         use std::fmt::Write as _;
-        let mut out = String::with_capacity(self.counts.len() * 48 + 8);
+        let mut out = String::with_capacity(self.counts.len() * 52 + 8);
         out.push_str(BLOB_CACHE_HEADER);
         out.push('\n');
         for (oid, val) in &self.counts {
             match val {
-                Some(n) => {
-                    let _ = writeln!(out, "{oid} {n}");
+                Some(bc) if bc.rust_inline_test > 0 => {
+                    let _ = writeln!(out, "{oid} {} {}", bc.lines, bc.rust_inline_test);
+                }
+                Some(bc) => {
+                    let _ = writeln!(out, "{oid} {}", bc.lines);
                 }
                 None => {
                     let _ = writeln!(out, "{oid} -");
@@ -1180,11 +1986,49 @@ fn repo_may_have_gitattributes(repo: &Path, ls_tree_raw: &[u8]) -> bool {
     false
 }
 
+fn accumulate_file_counts(
+    totals: &mut TotalLineCounts,
+    path: &str,
+    counts: BlobCounts,
+    prod_cfg: &ProdLinesConfig,
+) {
+    match classify_path(path) {
+        LineCategory::Code => {
+            let inline_test = if path.ends_with(".rs") {
+                counts.rust_inline_test.min(counts.lines)
+            } else {
+                0
+            };
+            let code_lines = counts.lines.saturating_sub(inline_test);
+            totals.code = totals.code.saturating_add(code_lines);
+            totals.test = totals.test.saturating_add(inline_test);
+            if is_prod_code_path(path, prod_cfg) {
+                totals.prod_code = totals.prod_code.saturating_add(code_lines);
+            }
+        }
+        LineCategory::Test => {
+            totals.test = totals.test.saturating_add(counts.lines);
+            if !prod_cfg.prod_exclude.is_empty() && is_prod_code_path(path, prod_cfg) {
+                totals.prod_code = totals.prod_code.saturating_add(counts.lines);
+            }
+        }
+        LineCategory::Docs => {
+            totals.docs = totals.docs.saturating_add(counts.lines);
+            if (!prod_cfg.prod_include.is_empty() || !prod_cfg.prod_exclude.is_empty())
+                && is_prod_code_path(path, prod_cfg)
+            {
+                totals.prod_code = totals.prod_code.saturating_add(counts.lines);
+            }
+        }
+    }
+}
+
 /// Stream-count lines of candidate blobs using `blob_cache` first, invoking `git cat-file --batch`
 /// only for unique uncached blob OIDs. Skips blobs containing NUL in the first 8KB.
 fn count_blobs_lines_with_cache(
     repo: &Path,
     entries: &[(String, String)],
+    prod_cfg: &ProdLinesConfig,
     blob_cache: &mut BlobLineCache,
 ) -> Res<TotalLineCounts> {
     if entries.is_empty() {
@@ -1192,23 +2036,28 @@ fn count_blobs_lines_with_cache(
     }
     let mut totals = TotalLineCounts::default();
     let mut missing_oids: Vec<String> = Vec::new();
-    let mut missing_seen: HashSet<&str> = HashSet::new();
+    let mut missing_oid_index: HashMap<&str, usize> = HashMap::new();
+    let mut missing_needs_rust_scan: Vec<bool> = Vec::new();
     let mut pending_entries: Vec<(&str, &str)> = Vec::new();
 
     for (oid, path) in entries {
         if let Some(&cached) = blob_cache.counts.get(oid) {
             blob_cache.hits += 1;
-            if let Some(file_lines) = cached {
-                match classify_path(path) {
-                    LineCategory::Code => totals.code = totals.code.saturating_add(file_lines),
-                    LineCategory::Test => totals.test = totals.test.saturating_add(file_lines),
-                    LineCategory::Docs => totals.docs = totals.docs.saturating_add(file_lines),
-                }
+            if let Some(bc) = cached {
+                accumulate_file_counts(&mut totals, path, bc, prod_cfg);
             }
         } else {
             blob_cache.misses += 1;
-            if missing_seen.insert(oid.as_str()) {
+            let is_rs = path.ends_with(".rs");
+            if let Some(&idx) = missing_oid_index.get(oid.as_str()) {
+                if is_rs {
+                    missing_needs_rust_scan[idx] = true;
+                }
+            } else {
+                let idx = missing_oids.len();
+                missing_oid_index.insert(oid.as_str(), idx);
                 missing_oids.push(oid.clone());
+                missing_needs_rust_scan.push(is_rs);
             }
             pending_entries.push((oid.as_str(), path.as_str()));
         }
@@ -1249,8 +2098,9 @@ fn count_blobs_lines_with_cache(
     let mut reader = BufReader::with_capacity(64 * 1024, stdout);
     let mut hdr = String::new();
     let mut buf = [0u8; 65536];
+    let mut rust_buf: Vec<u8> = Vec::new();
 
-    for oid in &missing_oids {
+    for (idx, oid) in missing_oids.iter().enumerate() {
         hdr.clear();
         let n = reader
             .read_line(&mut hdr)
@@ -1270,6 +2120,12 @@ fn count_blobs_lines_with_cache(
             continue;
         };
 
+        let capture_rust = missing_needs_rust_scan[idx] && size <= MAX_RUST_INLINE_SCAN_BYTES;
+        if capture_rust {
+            rust_buf.clear();
+            rust_buf.reserve(size as usize);
+        }
+
         let mut remaining = size;
         let mut seen: u64 = 0;
         let mut is_binary = false;
@@ -1285,10 +2141,16 @@ fn count_blobs_lines_with_cache(
                 let check_len = want.min((8192 - seen) as usize);
                 if buf[..check_len].contains(&0u8) {
                     is_binary = true;
+                    if capture_rust {
+                        rust_buf.clear();
+                    }
                 }
             }
             if !is_binary {
                 newlines += buf[..want].iter().filter(|&&b| b == b'\n').count() as u64;
+                if capture_rust {
+                    rust_buf.extend_from_slice(&buf[..want]);
+                }
             }
             last_byte = buf[want - 1];
             seen += want as u64;
@@ -1302,7 +2164,17 @@ fn count_blobs_lines_with_cache(
         let val = if is_binary {
             None
         } else {
-            Some(newlines + u64::from(seen > 0 && last_byte != b'\n'))
+            let lines = newlines + u64::from(seen > 0 && last_byte != b'\n');
+            let rust_inline_test = if capture_rust && !rust_buf.is_empty() {
+                let text = String::from_utf8_lossy(&rust_buf);
+                split_rust_inline_test_lines(&text).min(lines)
+            } else {
+                0
+            };
+            Some(BlobCounts {
+                lines,
+                rust_inline_test,
+            })
         };
         blob_cache.counts.insert(oid.clone(), val);
         blob_cache.dirty = true;
@@ -1326,23 +2198,68 @@ fn count_blobs_lines_with_cache(
     }
 
     for (oid, path) in pending_entries {
-        if let Some(&Some(file_lines)) = blob_cache.counts.get(oid) {
-            match classify_path(path) {
-                LineCategory::Code => totals.code = totals.code.saturating_add(file_lines),
-                LineCategory::Test => totals.test = totals.test.saturating_add(file_lines),
-                LineCategory::Docs => totals.docs = totals.docs.saturating_add(file_lines),
-            }
+        if let Some(&Some(bc)) = blob_cache.counts.get(oid) {
+            accumulate_file_counts(&mut totals, path, bc, prod_cfg);
         }
     }
     Ok(totals)
 }
 
-/// Compute total tracked non-binary, non-excluded lines at `head_sha` using the same 3-category
-/// classification (`code` / `test` / `docs`) and exclusion rules as diff line stats.
+fn parse_prod_command_output(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return Some(n);
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(n) = val.as_u64() {
+            return Some(n);
+        }
+        if let Some(obj) = val.as_object() {
+            for key in ["prodCode", "prodLines", "prod_lines", "prod"] {
+                if let Some(n) = obj.get(key).and_then(Value::as_u64) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_prod_command(repo: &Path, cmd: &str) -> Res<u64> {
+    let out = std::process::Command::new("sh")
+        .args(["-c", cmd])
+        .current_dir(repo)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("prodCommand 启动失败（{cmd}）：{e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("prodCommand 失败（退出码 {:?}）：{cmd}", out.status.code())
+        } else {
+            format!("prodCommand 失败（{cmd}）：{stderr}")
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_prod_command_output(&stdout).ok_or_else(|| {
+        format!(
+            "prodCommand 输出无法解析为生产代码行数（期望整数或含 prodCode/prodLines/prod 的 JSON）：{:?}",
+            stdout.trim()
+        )
+    })
+}
+
+/// Compute total tracked non-binary, non-excluded lines at `head_sha` using the 3-category
+/// classification (`code` / `test` / `docs`) plus production code (`prod_code`) aligned with
+/// `.iteration-speed.json` size budgets.
 fn compute_repo_total_lines(
     repo: &Path,
     head_sha: &str,
     exclude_rules: &[String],
+    prod_cfg: &ProdLinesConfig,
     blob_cache: &mut BlobLineCache,
 ) -> Res<TotalLineCounts> {
     let out = git_command()
@@ -1365,7 +2282,11 @@ fn compute_repo_total_lines(
     } else {
         candidates
     };
-    count_blobs_lines_with_cache(repo, &filtered, blob_cache)
+    let mut totals = count_blobs_lines_with_cache(repo, &filtered, prod_cfg, blob_cache)?;
+    if let Some(ref cmd) = prod_cfg.prod_command {
+        totals.prod_code = run_prod_command(repo, cmd)?;
+    }
+    Ok(totals)
 }
 
 fn cache_path(state: &Path) -> PathBuf {
@@ -2500,17 +3421,20 @@ fn render_human(
             let budget_note = match r.size_budget {
                 Some(b) => {
                     let limit = b.limit();
-                    if r.counts.code > limit {
-                        let need = r.counts.code.saturating_sub(b.prod_baseline);
+                    let prod = r.counts.prod_code;
+                    if prod > limit {
+                        let need = prod.saturating_sub(b.prod_baseline);
                         format!(
-                            "；超出门禁 {}，需整理 {} 行",
+                            "；生产 {} 超出门禁 {}，需整理 {} 行",
+                            format_commas(prod),
                             format_commas(limit),
                             format_commas(need)
                         )
                     } else {
-                        let rem = limit.saturating_sub(r.counts.code);
+                        let rem = limit.saturating_sub(prod);
                         format!(
-                            "；门禁 {} + {} = {}，还剩 {}",
+                            "；生产 {} / 门禁 {} + {} = {}，还剩 {}",
+                            format_commas(prod),
                             format_commas(b.prod_baseline),
                             format_commas(b.prod_allowance),
                             format_commas(limit),
@@ -2612,6 +3536,7 @@ fn render_json(
                 "head": r.head,
                 "total": r.counts.total(),
                 "code": r.counts.code,
+                "prodCode": r.counts.prod_code,
                 "test": r.counts.test,
                 "docs": r.counts.docs,
                 "sizeBudget": r.size_budget.map(SizeBudget::to_json),
@@ -2626,6 +3551,7 @@ fn render_json(
                 "date": d.date,
                 "total": d.counts.total(),
                 "code": d.counts.code,
+                "prodCode": d.counts.prod_code,
                 "test": d.counts.test,
                 "docs": d.counts.docs,
             })
@@ -2634,6 +3560,7 @@ fn render_json(
     let total_lines_json = json!({
         "total": totals.counts.total(),
         "code": totals.counts.code,
+        "prodCode": totals.counts.prod_code,
         "test": totals.counts.test,
         "docs": totals.counts.docs,
         "byRepo": total_by_repo_json,
@@ -2685,22 +3612,28 @@ fn command_baseline(args: &[String]) -> Res<i32> {
         .map_err(|_| format!("{} 不是有效的 git 仓库", start_dir.display()))?;
     let repo_root = PathBuf::from(top.trim());
 
-    let exclude_rules = load_repo_exclude_rules(&repo_root)?;
+    let repo_cfg = load_repo_line_stats_config(&repo_root)?;
     let head_opt = resolve_default_branch_head(&repo_root)?;
     let state = state_dir();
     let (head_sha, counts) = match head_opt {
         Some(sha) => {
             let mut blob_cache = BlobLineCache::load(&state);
-            let c = compute_repo_total_lines(&repo_root, &sha, &exclude_rules, &mut blob_cache)?;
+            let c = compute_repo_total_lines(
+                &repo_root,
+                &sha,
+                &repo_cfg.exclude,
+                &repo_cfg.prod,
+                &mut blob_cache,
+            )?;
             blob_cache.save(&state);
             (sha, c)
         }
         None => (String::new(), TotalLineCounts::default()),
     };
 
-    let allowance = compute_allowance(counts.code, crate::value(&kv, "--allowance"))?;
+    let allowance = compute_allowance(counts.prod_code, crate::value(&kv, "--allowance"))?;
     let budget = SizeBudget {
-        prod_baseline: counts.code,
+        prod_baseline: counts.prod_code,
         prod_allowance: allowance,
     };
     let config_path = write_repo_size_budget(&repo_root, budget)?;
@@ -2827,7 +3760,7 @@ pub fn command(args: &[String]) -> Res<i32> {
 
     for ((repo, _), label) in dedup_repos.into_iter().zip(labels) {
         // Repo config validation fails closed and names the invalid field.
-        let exclude_rules = load_repo_exclude_rules(&repo)?;
+        let repo_cfg = load_repo_line_stats_config(&repo)?;
 
         let head_opt = match resolve_default_branch_head(&repo) {
             Ok(h) => h,
@@ -2857,15 +3790,19 @@ pub fn command(args: &[String]) -> Res<i32> {
 
         let cache_key = repo.display().to_string();
         let existing_entry = cache.get(&cache_key).cloned();
-        let head_and_rules_match = existing_entry
+        let head_and_exclude_match = existing_entry
             .as_ref()
-            .is_some_and(|ent| ent.head == head_sha && ent.exclude_rules == exclude_rules);
-        let commits_hit = head_and_rules_match
+            .is_some_and(|ent| ent.head == head_sha && ent.exclude_rules == repo_cfg.exclude);
+        let head_and_all_rules_match = head_and_exclude_match
+            && existing_entry
+                .as_ref()
+                .is_some_and(|ent| ent.prod_config == repo_cfg.prod);
+        let commits_hit = head_and_exclude_match
             && existing_entry
                 .as_ref()
                 .is_some_and(|ent| ent.covered_since <= earliest_needed);
 
-        let (commits, total_lines, daily_totals) = if commits_hit {
+        let (commits, total_lines, daily_totals) = if commits_hit && head_and_all_rules_match {
             let ent = existing_entry.as_ref().unwrap();
             (
                 ent.commits.clone(),
@@ -2873,23 +3810,38 @@ pub fn command(args: &[String]) -> Res<i32> {
                 ent.daily_totals.clone(),
             )
         } else {
-            let commits = match fetch_repo_commits_git(&repo, &head_sha, earliest_needed, &exclude_rules) {
-                Ok(list) => list,
-                Err(err) => {
-                    errors.push(RepoError {
-                        label,
-                        path: repo,
-                        error: err,
-                    });
-                    continue;
+            let commits = if commits_hit {
+                existing_entry.as_ref().unwrap().commits.clone()
+            } else {
+                match fetch_repo_commits_git(&repo, &head_sha, earliest_needed, &repo_cfg.exclude) {
+                    Ok(list) => list,
+                    Err(err) => {
+                        errors.push(RepoError {
+                            label,
+                            path: repo,
+                            error: err,
+                        });
+                        continue;
+                    }
                 }
             };
-            let (total_lines, daily_totals) = if head_and_rules_match {
+            let covered_since = if commits_hit {
+                existing_entry.as_ref().unwrap().covered_since
+            } else {
+                earliest_needed
+            };
+            let (total_lines, daily_totals) = if head_and_all_rules_match {
                 let ent = existing_entry.as_ref().unwrap();
                 (ent.total_lines, ent.daily_totals.clone())
             } else {
                 let bc = blob_cache.get_or_insert_with(|| BlobLineCache::load(&state));
-                let total_lines = match compute_repo_total_lines(&repo, &head_sha, &exclude_rules, bc) {
+                let total_lines = match compute_repo_total_lines(
+                    &repo,
+                    &head_sha,
+                    &repo_cfg.exclude,
+                    &repo_cfg.prod,
+                    bc,
+                ) {
                     Ok(t) => t,
                     Err(err) => {
                         errors.push(RepoError {
@@ -2902,7 +3854,9 @@ pub fn command(args: &[String]) -> Res<i32> {
                 };
                 let mut daily_totals = existing_entry
                     .as_ref()
-                    .filter(|ent| ent.exclude_rules == exclude_rules)
+                    .filter(|ent| {
+                        ent.exclude_rules == repo_cfg.exclude && ent.prod_config == repo_cfg.prod
+                    })
                     .map(|ent| ent.daily_totals.clone())
                     .unwrap_or_default();
                 upsert_daily_total(
@@ -2917,8 +3871,9 @@ pub fn command(args: &[String]) -> Res<i32> {
                 cache_key,
                 RepoCacheEntry {
                     head: head_sha.clone(),
-                    exclude_rules,
-                    covered_since: earliest_needed,
+                    exclude_rules: repo_cfg.exclude,
+                    prod_config: repo_cfg.prod,
+                    covered_since,
                     commits: commits.clone(),
                     total_lines,
                     daily_totals: daily_totals.clone(),
@@ -3287,6 +4242,7 @@ mod tests {
         let totals = TotalLinesSummary {
             counts: TotalLineCounts {
                 code: 10000,
+                prod_code: 9000,
                 test: 3000,
                 docs: 500,
             },
@@ -3329,9 +4285,9 @@ mod tests {
     #[test]
     fn upsert_daily_total_deduplicates_by_date_and_sorts() {
         let mut pts = Vec::new();
-        let c1 = TotalLineCounts { code: 100, test: 20, docs: 5 };
-        let c2 = TotalLineCounts { code: 120, test: 25, docs: 5 };
-        let c3 = TotalLineCounts { code: 90, test: 10, docs: 5 };
+        let c1 = TotalLineCounts { code: 100, prod_code: 90, test: 20, docs: 5 };
+        let c2 = TotalLineCounts { code: 120, prod_code: 110, test: 25, docs: 5 };
+        let c3 = TotalLineCounts { code: 90, prod_code: 80, test: 10, docs: 5 };
         upsert_daily_total(&mut pts, "2026-11-27".into(), "h1".into(), c1);
         upsert_daily_total(&mut pts, "2026-11-25".into(), "h0".into(), c3);
         upsert_daily_total(&mut pts, "2026-11-27".into(), "h2".into(), c2);
@@ -3349,19 +4305,19 @@ mod tests {
             DailyTotalPoint {
                 date: "2026-11-25".into(),
                 head: "a1".into(),
-                counts: TotalLineCounts { code: 40_000, test: 8_000, docs: 2_000 },
+                counts: TotalLineCounts { code: 40_000, prod_code: 35_000, test: 8_000, docs: 2_000 },
             },
             DailyTotalPoint {
                 date: "2026-11-27".into(),
                 head: "a2".into(),
-                counts: TotalLineCounts { code: 41_000, test: 8_000, docs: 2_000 },
+                counts: TotalLineCounts { code: 41_000, prod_code: 36_000, test: 8_000, docs: 2_000 },
             },
         ];
         // Repo B was registered later on 2026-11-27: must not emit 2026-11-25 (50k -> 401k jump).
         let repo_b_late = vec![DailyTotalPoint {
             date: "2026-11-27".into(),
             head: "b1".into(),
-            counts: TotalLineCounts { code: 300_000, test: 40_000, docs: 10_000 },
+            counts: TotalLineCounts { code: 300_000, prod_code: 250_000, test: 40_000, docs: 10_000 },
         }];
         let empty_repo: Vec<DailyTotalPoint> = Vec::new();
         let aligned = aggregate_global_daily_totals(&[
@@ -3379,12 +4335,12 @@ mod tests {
             DailyTotalPoint {
                 date: "2026-11-26".into(),
                 head: "b0".into(),
-                counts: TotalLineCounts { code: 299_000, test: 40_000, docs: 10_000 },
+                counts: TotalLineCounts { code: 299_000, prod_code: 249_000, test: 40_000, docs: 10_000 },
             },
             DailyTotalPoint {
                 date: "2026-11-27".into(),
                 head: "b1".into(),
-                counts: TotalLineCounts { code: 300_000, test: 40_000, docs: 10_000 },
+                counts: TotalLineCounts { code: 300_000, prod_code: 250_000, test: 40_000, docs: 10_000 },
             },
         ];
         let two_days = aggregate_global_daily_totals(&[repo_a.as_slice(), repo_b_two.as_slice()]);
@@ -3503,9 +4459,18 @@ mod tests {
         run_git(&["commit", "-qm", "init"]);
         let h1 = run_git(&["rev-parse", "HEAD"]);
 
+        let default_prod = ProdLinesConfig::default();
         let mut bc1 = BlobLineCache::load(&state);
-        let c1 = compute_repo_total_lines(&repo, &h1, &[], &mut bc1).unwrap();
-        assert_eq!(c1, TotalLineCounts { code: 5, test: 4, docs: 1 });
+        let c1 = compute_repo_total_lines(&repo, &h1, &[], &default_prod, &mut bc1).unwrap();
+        assert_eq!(
+            c1,
+            TotalLineCounts {
+                code: 5,
+                prod_code: 5,
+                test: 4,
+                docs: 1,
+            }
+        );
         assert_eq!(bc1.hits, 0);
         assert_eq!(bc1.misses, 5);
         bc1.save(&state);
@@ -3518,8 +4483,16 @@ mod tests {
         let h2 = run_git(&["rev-parse", "HEAD"]);
 
         let mut bc2 = BlobLineCache::load(&state);
-        let c2 = compute_repo_total_lines(&repo, &h2, &[], &mut bc2).unwrap();
-        assert_eq!(c2, TotalLineCounts { code: 7, test: 4, docs: 1 });
+        let c2 = compute_repo_total_lines(&repo, &h2, &[], &default_prod, &mut bc2).unwrap();
+        assert_eq!(
+            c2,
+            TotalLineCounts {
+                code: 7,
+                prod_code: 7,
+                test: 4,
+                docs: 1,
+            }
+        );
         assert_eq!(bc2.hits, 4, "unchanged blobs including binary must hit cache");
         assert_eq!(bc2.misses, 1, "only the 1 modified blob should miss cache");
 
@@ -3531,7 +4504,7 @@ mod tests {
             .map(|oid| (oid.clone(), "src/a.rs".to_string()))
             .collect();
         let nonexistent = tmp.join("does-not-exist-repo");
-        let _ = count_blobs_lines_with_cache(&nonexistent, &cached_entries, &mut bc2)
+        let _ = count_blobs_lines_with_cache(&nonexistent, &cached_entries, &default_prod, &mut bc2)
             .expect("fully cached blobs must not invoke git cat-file");
 
         let _ = fs::remove_dir_all(&tmp);
@@ -3587,5 +4560,332 @@ mod tests {
             };
             assert_eq!(classify_path(p), glob_cat, "classify mismatch on {p}");
         }
+    }
+
+    #[test]
+    fn split_rust_inline_test_lines_handles_nested_braces_literals_and_edge_cases() {
+        let source = r##"fn prod_before() {
+    let fake = "
+#[cfg(test)]
+mod fake_in_string {
+}
+";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper<'a>(_s: &'a str) {
+        let open = '{';
+        let close = '}';
+        let escaped_quote = '\'';
+        let unicode = '\u{7d}';
+        let raw = r#"}}} not closing {"#;
+        let quoted = "}} \" }";
+        // comment with }}}}
+        /* nested /* } */ comment } */
+        if true {
+            {
+                let _ = (open, close, escaped_quote, unicode, raw, quoted);
+            }
+        }
+    }
+}
+
+fn prod_middle() {}
+
+#[cfg(all(test, feature = "infra"))]
+#[allow(dead_code)]
+pub(crate) mod more_tests {
+    fn t() {}
+}
+
+fn prod_after() {}
+"##;
+        let inline = split_rust_inline_test_lines(source);
+        assert_eq!(inline, 25);
+        assert_eq!(source.lines().count() as u64 - inline, 13);
+
+        // Edge cases
+        assert_eq!(split_rust_inline_test_lines(""), 0);
+        assert_eq!(
+            split_rust_inline_test_lines("fn a() {}\n#[cfg(test)]\nmod broken {\n    fn x() {}\n"),
+            3
+        );
+        assert_eq!(
+            split_rust_inline_test_lines("#[cfg(test)]\nmod external;\nfn prod() {}\n"),
+            0
+        );
+        assert_eq!(
+            split_rust_inline_test_lines("#[cfg(not(test))]\nmod keep {\n    fn x() {}\n}\n"),
+            0
+        );
+    }
+
+    #[test]
+    fn prod_code_path_excludes_non_code_data_tooling_tests_and_honors_overrides() {
+        let default_cfg = ProdLinesConfig::default();
+
+        // Product code (including substring traps like latest/attest/contest)
+        for p in [
+            "crates/control-plane/src/latest.rs",
+            "crates/runtime/src/attest.rs",
+            "crates/kernel/src/contest/mod.rs",
+            "apps/web/src/components/LatestNotice.tsx",
+            "packages/connectors/qq-bridge/src/index.ts",
+            "src/lib.rs",
+        ] {
+            assert!(is_prod_code_path(p, &default_cfg), "should be prod: {p}");
+        }
+
+        // Non-code data/style/config/fixture files excluded from prodCode
+        for p in [
+            "xtask/fixtures/floor.dxf",
+            "assets/plan.dxf",
+            "apps/web/src/styles.css",
+            "Cargo.toml",
+            "docs/report.html",
+            "config/schema.json",
+            "migrations/001_init.sql",
+            "ci/pipeline.yaml",
+            "ci/pipeline.yml",
+            "assets/icon.svg",
+            "data/sample.csv",
+            "data/sample.tsv",
+            "README.md",
+            ".gitignore",
+            ".gitattributes",
+            "Dockerfile",
+        ] {
+            assert!(!is_prod_code_path(p, &default_cfg), "non-code should not be prod: {p}");
+        }
+
+        // Tooling & vendor & test paths excluded from prodCode
+        for p in [
+            "xtask/src/gate_record.rs",
+            "tools/body-render/harness.ts",
+            "scripts/ci/check.py",
+            "apps/web/scripts/perf/profile.mjs",
+            "services/body-motion/server.py",
+            "crates/testkit/src/lib.rs",
+            "crates/workspace-hack/src/lib.rs",
+            "apps/ui-sandbox/src/main.tsx",
+            "third_party/foo/src/lib.rs",
+            "apps/web/node_modules/pkg/index.ts",
+            "crates/runtime/tests/integration.rs",
+            "crates/runtime/src/tests.rs",
+            "crates/runtime/src/lease_tests.rs",
+            "crates/runtime/src/kernel_lease_tests/step.rs",
+            "crates/control-plane/src/test_support.rs",
+            "crates/control-plane/src/test_support/idle_work.rs",
+            "crates/runtime/src/test_fixtures.rs",
+            "apps/web/src/app.test.tsx",
+            "apps/web/src/test-setup.ts",
+            "apps/web/e2e/login.ts",
+            "apps/web/src/fixtures.test-support.ts",
+        ] {
+            assert!(!is_prod_code_path(p, &default_cfg), "tooling/test should not be prod: {p}");
+        }
+
+        // prodInclude restricting language (still excludes tooling & tests)
+        let rust_ts_only = ProdLinesConfig {
+            prod_include: vec!["**/*.rs".into(), "**/*.ts".into(), "**/*.tsx".into()],
+            prod_exclude: vec![],
+            prod_command: None,
+        };
+        assert!(is_prod_code_path("crates/a/src/lib.rs", &rust_ts_only));
+        assert!(!is_prod_code_path("packages/cap/cli.py", &rust_ts_only));
+        assert!(!is_prod_code_path("xtask/src/main.rs", &rust_ts_only));
+        assert!(!is_prod_code_path("crates/a/tests/t.rs", &rust_ts_only));
+
+        // prodInclude targeting tooling root explicitly includes it (still excluding tests inside)
+        let include_services = ProdLinesConfig {
+            prod_include: vec!["services/**/*.py".into()],
+            prod_exclude: vec![],
+            prod_command: None,
+        };
+        assert!(is_prod_code_path("services/ocr/app.py", &include_services));
+        assert!(!is_prod_code_path("services/ocr/tests/test_app.py", &include_services));
+
+        // prodExclude + `!` negation override
+        let custom_excl = ProdLinesConfig {
+            prod_include: vec![],
+            prod_exclude: vec!["crates/legacy/**".into(), "!services/api/main.py".into()],
+            prod_command: None,
+        };
+        assert!(!is_prod_code_path("crates/legacy/src/lib.rs", &custom_excl));
+        assert!(is_prod_code_path("services/api/main.py", &custom_excl));
+    }
+
+    #[test]
+    fn validate_and_merge_prod_line_stats_config() {
+        assert!(validate_line_stats_config(Some(&json!({
+            "exclude": ["vendor/**"],
+            "prodInclude": ["**/*.rs", "**/*.ts"],
+            "prodExclude": ["crates/bench/**", "!services/core.py"],
+            "prodCommand": "echo 12345"
+        })))
+        .is_ok());
+
+        let err = validate_line_stats_config(Some(&json!({"prodInclude": "bad"}))).unwrap_err();
+        assert!(err.contains("lineStats.prodInclude"), "{err}");
+
+        let err = validate_line_stats_config(Some(&json!({"prodExclude": [""]}))).unwrap_err();
+        assert!(err.contains("lineStats.prodExclude[0]"), "{err}");
+
+        let err = validate_line_stats_config(Some(&json!({"prodCommand": "   "}))).unwrap_err();
+        assert!(err.contains("lineStats.prodCommand"), "{err}");
+
+        let err = validate_line_stats_config(Some(&json!({"prodCommand": 42}))).unwrap_err();
+        assert!(err.contains("lineStats.prodCommand"), "{err}");
+
+        assert_eq!(parse_prod_command_output("542710\n"), Some(542_710));
+        assert_eq!(parse_prod_command_output(r#"{"prodLines": 577422}"#), Some(577_422));
+        assert_eq!(parse_prod_command_output(r#"{"prodCode": 100}"#), Some(100));
+        assert_eq!(parse_prod_command_output(r#"{"prod": 99}"#), Some(99));
+        assert_eq!(parse_prod_command_output("not a number"), None);
+
+        // Merge `.delegate.json` over `.iteration-speed.json` per field.
+        let tmp = std::env::temp_dir().join(format!(
+            "delegate-lines-prod-cfg-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join(".iteration-speed.json"),
+            r#"{"size":{"prodBaseline":1000,"prodAllowance":100,"prodInclude":["**/*.rs"],"prodExclude":["extra/**"]}}"#,
+        )
+        .unwrap();
+        let cfg1 = load_repo_line_stats_config(&tmp).unwrap();
+        assert_eq!(cfg1.prod.prod_include, vec!["**/*.rs"]);
+        assert_eq!(cfg1.prod.prod_exclude, vec!["extra/**"]);
+        assert_eq!(cfg1.prod.prod_command, None);
+
+        fs::write(
+            tmp.join(".delegate.json"),
+            r#"{"lineStats":{"prodExclude":["override/**"]}}"#,
+        )
+        .unwrap();
+        let cfg2 = load_repo_line_stats_config(&tmp).unwrap();
+        assert_eq!(cfg2.prod.prod_include, vec!["**/*.rs"]);
+        assert_eq!(cfg2.prod.prod_exclude, vec!["override/**"]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compute_repo_total_lines_splits_inline_cfg_test_and_excludes_data_from_prod() {
+        let tmp = std::env::temp_dir().join(format!(
+            "delegate-lines-prod-compute-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let state = tmp.join("state");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("xtask/src")).unwrap();
+        fs::create_dir_all(repo.join("assets")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = git_command()
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-q", "-b", "main"]);
+        // 3 prod lines + 4 inline test lines = 7 lines
+        fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn prod() -> u32 {\n    42\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {}\n}\n",
+        )
+        .unwrap();
+        // 5 lines tooling (counts in code, NOT prod_code)
+        fs::write(
+            repo.join("xtask/src/main.rs"),
+            "fn main() {}\n// 2\n// 3\n// 4\n// 5\n",
+        )
+        .unwrap();
+        // 6 lines non-code .dxf + 4 lines .css + 2 lines .toml (count in code, NOT prod_code)
+        fs::write(repo.join("assets/cad.dxf"), "0\nSECTION\n2\nHEADER\n0\nEOF\n").unwrap();
+        fs::write(repo.join("assets/app.css"), "body {\n  color: red;\n  margin: 0;\n}\n").unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-qm", "init"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+
+        let mut bc = BlobLineCache::load(&state);
+        let counts =
+            compute_repo_total_lines(&repo, &head, &[], &ProdLinesConfig::default(), &mut bc)
+                .unwrap();
+        // src/lib.rs has 3 non-test + 5 inline test lines (`#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {}\n}`)
+        assert_eq!(counts.prod_code, 3);
+        assert_eq!(counts.test, 5);
+        assert_eq!(counts.code, 3 + 5 + 6 + 4 + 2);
+        assert_eq!(counts.docs, 0);
+        bc.save(&state);
+
+        // Reload v2 blob cache and confirm hits preserve rust_inline_test split!
+        let mut bc2 = BlobLineCache::load(&state);
+        let counts2 =
+            compute_repo_total_lines(&repo, &head, &[], &ProdLinesConfig::default(), &mut bc2)
+                .unwrap();
+        assert_eq!(counts2, counts);
+        assert_eq!(bc2.misses, 0);
+        assert_eq!(bc2.hits, 5);
+
+        // Verify prodCommand overrides prod_code cleanly.
+        let cmd_cfg = ProdLinesConfig {
+            prod_include: vec![],
+            prod_exclude: vec![],
+            prod_command: Some("printf '{\"prodLines\": 777}'".into()),
+        };
+        let counts_cmd =
+            compute_repo_total_lines(&repo, &head, &[], &cmd_cfg, &mut bc2).unwrap();
+        assert_eq!(counts_cmd.prod_code, 777);
+        assert_eq!(counts_cmd.code, counts.code);
+
+        // Verify render_human uses prod_code (not raw code) for sizeBudget comparison.
+        let summary = TotalLinesSummary {
+            counts: TotalLineCounts {
+                code: 1_082_740,
+                prod_code: 577_422,
+                test: 200_000,
+                docs: 40_000,
+            },
+            by_repo: vec![RepoTotalResult {
+                label: "norvane".into(),
+                path: PathBuf::from("/tmp/norvane"),
+                head: "abc".into(),
+                counts: TotalLineCounts {
+                    code: 1_082_740,
+                    prod_code: 577_422,
+                    test: 200_000,
+                    docs: 40_000,
+                },
+                size_budget: Some(SizeBudget {
+                    prod_baseline: 542_710,
+                    prod_allowance: 60_000,
+                }),
+            }],
+            daily_totals: vec![],
+        };
+        let rendered = render_human(&[], &summary, true, &["norvane".into()], &[]);
+        assert!(rendered.contains("生产 577,422"), "{rendered}");
+        assert!(rendered.contains("还剩 25,288"), "{rendered}");
+        assert!(!rendered.contains("超出门禁"), "{rendered}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

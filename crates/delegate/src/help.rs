@@ -586,13 +586,13 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--all", "Include non-agy (Pi) runs in addition to agy runs."),
             ("--json", "Print structured JSON output."),
         ]),
-        "lines" => ("[baseline [--allowance N|PCT] [--repo PATH] [--json] | [--since DURATION] [--by repo] [--json]]", "Count total tracked HEAD lines, optional `.iteration-speed.json` size budget (`size.prodBaseline` / `size.prodAllowance`), and added/deleted lines across registered repositories' default branches (--no-merges -M, excluding binaries, gitattributes generated/vendored/binary, submodules, lockfiles, generated/gen/dist/build/target dirs, *.min.js, and snapshot files, configurable via .delegate.json lineStats.exclude). Run `delegate lines baseline` to set `size.prodBaseline` to the current HEAD code line count (default allowance 10%).", &[
-            ("baseline", "Write current HEAD code line count to `<repo>/.iteration-speed.json` as `size.prodBaseline` and `size.prodAllowance` (preserves other fields; creates file if absent)."),
+        "lines" => ("[baseline [--allowance N|PCT] [--repo PATH] [--json] | [--since DURATION] [--by repo] [--json]]", "Count total tracked HEAD lines, production code (`prodCode`, stripping Rust inline `#[cfg(test)]` modules, non-code data/style/config files, tests, and tooling dirs, configurable via `.delegate.json` `lineStats` or `.iteration-speed.json` `size` `prodInclude`/`prodExclude`/`prodCommand`), optional `.iteration-speed.json` size budget (`size.prodBaseline` / `size.prodAllowance`), and added/deleted lines across registered repositories' default branches. Run `delegate lines baseline` to set `size.prodBaseline` to the current HEAD `prodCode` line count (default allowance 10%).", &[
+            ("baseline", "Write current HEAD `prodCode` line count to `<repo>/.iteration-speed.json` as `size.prodBaseline` and `size.prodAllowance` (preserves other fields; creates file if absent)."),
             ("--allowance N|PCT", "With `baseline`: allowance as an integer line count (e.g. 60000) or percentage of baseline (default: 10%)."),
             ("--repo PATH", "With `baseline`: target git repository path (default: current repository)."),
             ("--since DURATION", "Show a single custom window instead of the default 24h + 7d columns (e.g. 12h, 24h, 7d, 30d)."),
             ("--by repo", "Include a per-repository breakdown sorted by 7d (or window) churn descending plus per-repo total lines and size budget."),
-            ("--json", "Print complete structured camelCase JSON output including totalLines (byRepo with sizeBudget, dailyTotals) and daily7d."),
+            ("--json", "Print complete structured camelCase JSON output including totalLines (with prodCode, byRepo with prodCode/sizeBudget, dailyTotals) and daily7d."),
         ]),
         "escapes" => ("[--since DURATION|all] [--repo PATH] [--json]", "Scan git log for `Delegate-Run:` and `Fixes-Run:` trailers, resolve each referenced run's author model, reviewer model, and class (including archived runs), and report merged count, escaped count, and escape rate per reviewer/author model and class. Unresolvable `Fixes-Run:` targets are counted separately as unknown runs.", &[
             ("--since DURATION|all", "Time window to scan in git log (default: 30d; e.g. 7d, 30d, 90d, all)."),

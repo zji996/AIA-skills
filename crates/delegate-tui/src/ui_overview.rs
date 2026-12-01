@@ -224,7 +224,7 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
                     select_visible_line_stats_repos(&tl.by_repo, app.repo_scope.as_deref());
                 let over_cnt = visible
                     .iter()
-                    .filter(|r| r.size_budget.is_some_and(|b| r.counts.code > b.limit()))
+                    .filter(|r| r.size_budget.is_some_and(|b| r.gate_code() > b.limit()))
                     .count();
                 visible.len() + over_cnt + usize::from(tl.by_repo.len() > visible.len())
             }
@@ -1318,18 +1318,20 @@ fn select_visible_line_stats_repos<'a>(
 fn build_compact_repo_line(
     label: Option<(&str, usize)>,
     counts: &TotalLineCounts,
+    prod_code: Option<u64>,
     size_budget: Option<RepoSizeBudget>,
     inner_w: usize,
     indent: &str,
     prefix_mark: &str,
     highlighted: bool,
 ) -> Line<'static> {
+    let display_code = prod_code.unwrap_or(counts.code);
     let head_part = match label {
         Some((name, repo_w)) => {
             let rname = pad_right(&truncate(name, 14), repo_w);
-            format!("{indent}{prefix_mark}{rname}  {}", format_lines_k(counts.code))
+            format!("{indent}{prefix_mark}{rname}  {}", format_lines_k(display_code))
         }
-        None => format!("{indent}{prefix_mark}现有 {}", format_lines_k(counts.code)),
+        None => format!("{indent}{prefix_mark}现有 {}", format_lines_k(display_code)),
     };
     let tail_part = format!(
         " (测{} 文{})",
@@ -1338,8 +1340,8 @@ fn build_compact_repo_line(
     );
     // Optional inline remaining gate budget when under limit (exceeded repos get a dedicated bold red line below).
     let gate_inline = match size_budget {
-        Some(budget) if counts.code <= budget.limit() => {
-            let rem = budget.limit().saturating_sub(counts.code);
+        Some(budget) if display_code <= budget.limit() => {
+            let rem = budget.limit().saturating_sub(display_code);
             let style = if budget.prod_allowance > 0
                 && rem.saturating_mul(5) <= budget.prod_allowance
             {
@@ -1482,6 +1484,7 @@ fn build_line_stats_lines(
                 lines.push(build_compact_repo_line(
                     Some((&r.repo, repo_w)),
                     &r.counts,
+                    r.prod_code,
                     r.size_budget,
                     inner_w,
                     indent,
@@ -1489,7 +1492,7 @@ fn build_line_stats_lines(
                     is_active,
                 ));
                 if let Some(alert_line) = build_size_gate_line(
-                    r.counts.code,
+                    r.gate_code(),
                     r.size_budget,
                     inner_w,
                     indent,
@@ -1506,6 +1509,7 @@ fn build_line_stats_lines(
             lines.push(build_compact_repo_line(
                 None,
                 &tl.counts,
+                tl.prod_code,
                 None,
                 inner_w,
                 indent,
@@ -2308,6 +2312,7 @@ mod tests {
                 docs: 500,
                 total: 57_500,
             },
+            None,
             Some(budget),
             64,
             "",

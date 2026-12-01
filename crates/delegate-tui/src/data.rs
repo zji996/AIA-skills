@@ -5047,6 +5047,7 @@ pub fn parse_line_stats_json(raw: &str) -> Result<LineStatsSnapshot, String> {
                             .unwrap_or("")
                             .to_string();
                         let rc = r.get("code").and_then(Value::as_u64).unwrap_or(0);
+                        let rprod = r.get("prodCode").and_then(Value::as_u64);
                         let rt = r.get("test").and_then(Value::as_u64).unwrap_or(0);
                         let rd = r.get("docs").and_then(Value::as_u64).unwrap_or(0);
                         let rtot = r
@@ -5071,6 +5072,7 @@ pub fn parse_line_stats_json(raw: &str) -> Result<LineStatsSnapshot, String> {
                                 test: rt,
                                 docs: rd,
                             },
+                            prod_code: rprod,
                             size_budget,
                         })
                     })
@@ -5090,6 +5092,7 @@ pub fn parse_line_stats_json(raw: &str) -> Result<LineStatsSnapshot, String> {
                     .collect()
             })
             .unwrap_or_default();
+        let prod_code = tl.get("prodCode").and_then(Value::as_u64);
         TotalLinesSnapshot {
             counts: TotalLineCounts {
                 total,
@@ -5097,6 +5100,7 @@ pub fn parse_line_stats_json(raw: &str) -> Result<LineStatsSnapshot, String> {
                 test,
                 docs,
             },
+            prod_code,
             by_repo,
             daily_totals,
         }
