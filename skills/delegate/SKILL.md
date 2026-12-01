@@ -36,6 +36,8 @@ $D colab status                                               # Colab 算力与�
 3. `land`/`apply` 末行是结论，`FAILED（未合入）` 按提示处理，勿在旧代码上跑测试，勿套短 `timeout`。
 4. 主控亲自排查某条 run/工作项时用 `$D work claim <run|Wxx> --note "<在做什么>"` 暂标「主控处理中」（免 Stop 催促，合入/续作/结项或 `work unclaim` 自动清除）。
 5. 凡需所有者点头、动手、看卡或拍板的事（push、发版、花钱、方向取舍），**发问同时必先登记 `Qxx` 进所有者案头**（`$D work ask nod "问句" --rec "…" --if-undecided "…" --cost "…" [--blocks Wxx]`），绝不只留在聊天里或误用 `work defer`；所有者一答复立即 `work close/drop Qxx`，确保 `status`/`board --resume`/`work --owner` 永不漏项。
+6. 凡商定后续要做、分阶段延后（如 Phase 1/2/3、Gen-2）、或由侦察/审查拆出的下游工程任务，**当回合即用 `$D work add` 入表并串好前置依赖**（`--after-work` / `--after-applied` / `--after-delivered`），绝不只留在聊天里；拆分完成后再收尾当前母项。
+7. **大小分级派发**：边界清楚、低风险的小问题直接派默认 `write` 档落地；涉及架构、协议、安全边界、提示词/训练方案或大范围取舍的大问题，先派参谋（高价审阅模型 `--tier review --model <参谋别名> --thinking high`）做第二视角审阅定案，再拆批派 `write` 档执行。
 
 > 快照对象钉在 `refs/delegate/<run-id>/*`（`clean` 时移除），普通 `git gc` 安全；切勿执行 `git prune` 或 `git gc --prune=now|all`。
 
