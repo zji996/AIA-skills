@@ -998,7 +998,7 @@ fn open_in_pager(
 fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let home = home_dir();
-    let client = DelegateClient::discover(cli.delegate.clone());
+    let client = DelegateClient::discover(cli.delegate.clone()).with_show_all(cli.show_all);
     let delegate_bin = client.bin.clone();
 
     let (mut snapshot, colab, gpu) = if let Some(snap_path) = &cli.snapshot {
@@ -1107,7 +1107,7 @@ fn main() {
 
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let home = home_dir();
-    let client = DelegateClient::discover(cli.delegate.clone());
+    let client = DelegateClient::discover(cli.delegate.clone()).with_show_all(cli.show_all);
     let quota_client = client.clone();
     let delegate_bin = client.bin.clone();
 

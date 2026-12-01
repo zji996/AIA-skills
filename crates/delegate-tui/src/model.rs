@@ -637,9 +637,22 @@ pub struct DagQueueItem {
     pub run_id: Option<String>,
     pub pause_reason: Option<String>,
     pub created_at: String,
+    pub dispatched_at: String,
 }
 
 impl DagQueueItem {
+    pub fn is_stale_dispatched(&self, now_epoch: i64) -> bool {
+        if self.status != "dispatched" {
+            return false;
+        }
+        let ts = if !self.dispatched_at.is_empty() {
+            self.dispatched_at.as_str()
+        } else {
+            self.created_at.as_str()
+        };
+        parse_iso_utc_epoch(ts).is_some_and(|ep| now_epoch.saturating_sub(ep) > 24 * 3600)
+    }
+
     pub fn status_badge(&self) -> &'static str {
         match self.status.as_str() {
             "pending" => "待续",

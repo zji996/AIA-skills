@@ -18,6 +18,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
+use std::collections::HashSet;
 
 pub(crate) const NARROW_BREAKPOINT: u16 = 110;
 pub(crate) const COMPACT_BREAKPOINT: u16 = 70;
@@ -437,7 +438,11 @@ fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<
 }
 
 /// Active account short weekly summary (`★nov… 周41%` or `★auto`) for the fixed top bar.
-fn top_bar_active_account_summary(state: &AgyAccountsState) -> Option<(String, Style)> {
+/// Shows full/longer id (up to 16 cols) only when explicitly revealed via `i`.
+fn top_bar_active_account_summary(
+    state: &AgyAccountsState,
+    revealed_accounts: &HashSet<String>,
+) -> Option<(String, Style)> {
     if state.auto_switch.enabled {
         let gem_cur = state
             .auto_switch
@@ -465,7 +470,11 @@ fn top_bar_active_account_summary(state: &AgyAccountsState) -> Option<(String, S
         return Some((txt, Style::default().fg(STATUS_RUNNING)));
     }
     let active = state.accounts.iter().find(|a| a.active)?;
-    let short = mask_account_name(&active.id);
+    let short = if revealed_accounts.contains(&active.id) {
+        truncate(&active.id, 16)
+    } else {
+        mask_account_name(&active.id)
+    };
     let weekly_pct = active
         .quota
         .as_ref()
@@ -834,7 +843,9 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             None
         };
-        if let Some(acct_item) = top_bar_active_account_summary(&app.snapshot.agy_accounts) {
+        if let Some(acct_item) =
+            top_bar_active_account_summary(&app.snapshot.agy_accounts, &app.revealed_accounts)
+        {
             counts.push(acct_item);
         }
         let before_merged_idx = counts.len();
@@ -2426,9 +2437,11 @@ fn render_dag_queue_detail_pane(
         Span::raw(" "),
         Span::styled(q.name.clone(), bold_primary()),
     ]));
+    let created_display = format_iso_local_short(&q.created_at, &app.snapshot.today_ymd)
+        .unwrap_or_else(|| q.created_at.clone());
     push_wrapped(
         &mut out,
-        &format!("仓库: {} · 状态: {} · 创建于 {}", q.repo, q.status, q.created_at),
+        &format!("仓库: {} · 状态: {} · 创建于 {}", q.repo, q.status, created_display),
         inner_w,
         muted(),
     );
@@ -3169,6 +3182,7 @@ fn render_fold_toggle_detail(
         WorkFoldKind::Unregistered => "未登记运行",
         WorkFoldKind::UnregisteredHistory => "历史已收敛",
         WorkFoldKind::DagQueue => "续派队列",
+        WorkFoldKind::DagQueueHistory => "历史已派",
         WorkFoldKind::Merges => "合入批次",
         WorkFoldKind::ExternalTables => "外挂表",
     };
@@ -3272,6 +3286,12 @@ fn render_fold_toggle_detail(
         WorkFoldKind::DagQueue => {
             lines.push(Line::from(Span::styled(
                 " 等待前置完成后自动派发的续派队列项。",
+                muted(),
+            )));
+        }
+        WorkFoldKind::DagQueueHistory => {
+            lines.push(Line::from(Span::styled(
+                " 已自动派发的续派历史记录（默认隐藏超 24 小时记录，--all 可查看全部）。",
                 muted(),
             )));
         }
@@ -4178,6 +4198,8 @@ impl WorkColWidths {
             24
         } else if width >= 78 {
             18
+        } else if width >= 58 {
+            16
         } else {
             14
         };
@@ -4312,6 +4334,13 @@ fn render_work_fold_row(
             }
         }
         WorkFoldKind::DagQueue => format!("{arrow} 续派队列 {count} 条"),
+        WorkFoldKind::DagQueueHistory => {
+            if expanded {
+                format!("{arrow} 历史已派 {count} 条")
+            } else {
+                format!("{arrow} 历史已派 {count} 条（Space 展开）")
+            }
+        }
         WorkFoldKind::Merges => format!("{arrow} 合入批次 {count} 条"),
         WorkFoldKind::ExternalTables => {
             if expanded {
@@ -4642,6 +4671,7 @@ fn work_item_tail_tags(
     item: &WorkItem,
     eta_tag: Option<(String, Color)>,
     stale_info: Option<(u64, bool)>,
+    live_status: &str,
 ) -> Vec<(String, Color)> {
     let mut tags = Vec::new();
     if let Some(t) = eta_tag {
@@ -4651,7 +4681,7 @@ fn work_item_tail_tags(
         let color = if is_2x { STATUS_FAILED } else { STATUS_PENDING };
         tags.push((format!(" 停 {hours}h"), color));
     }
-    if item.is_missing_brief() {
+    if item.is_missing_brief() && !live_status.contains("缺说明") {
         tags.push((" 缺说明".to_string(), STATUS_PENDING));
     }
     if item.is_missing_owner_advice() {
@@ -4661,7 +4691,7 @@ fn work_item_tail_tags(
 }
 
 /// When the row tail already displays `停 Nh`, drop a trailing ` {N}[smhd]` age from
-/// `可派发 {age}` / `就绪 {age}` / `待闭环 {age}` so the same duration is never shown twice on one row.
+/// `可派发 {age}` / `就绪 {age}` / `待闭环 {age}` / `缺说明 {age}` so the same duration is never shown twice on one row.
 fn dedup_stale_live_status(live_status: &str, has_stale_tag: bool) -> &str {
     if !has_stale_tag {
         return live_status;
@@ -4673,12 +4703,53 @@ fn dedup_stale_live_status(live_status: &str, has_stale_tag: bool) -> &str {
         if is_age_token
             && (head.ends_with("可派发")
                 || head.ends_with("就绪")
-                || head.ends_with("待闭环"))
+                || head.ends_with("待闭环")
+                || head.ends_with("缺说明"))
         {
             return head;
         }
     }
     live_status
+}
+
+/// Shorten verbose `verify` focus strings (`已合入待结项 ...` / `待闭环 ...` / `待验(...)`)
+/// under narrow dual-pane status columns so they never collapse to a single-char `已…`.
+fn compact_verify_live_status(live_status: &str, avail: usize) -> String {
+    if display_width(live_status) <= avail {
+        return live_status.to_string();
+    }
+    if let Some(rest) = live_status.strip_prefix("已合入待结项") {
+        if let Some(after) = rest.strip_prefix(" · ") {
+            let tighter = format!("已合入·{after}");
+            if display_width(&tighter) <= avail {
+                return tighter;
+            }
+            if avail >= display_width("已合入") {
+                return "已合入".to_string();
+            }
+            if after.starts_with("待验") && avail >= display_width("待验") {
+                return "待验".to_string();
+            }
+        } else {
+            let tighter = format!("已合入{rest}");
+            if display_width(&tighter) <= avail {
+                return tighter;
+            }
+            if avail >= display_width("已合入") {
+                return "已合入".to_string();
+            }
+        }
+        if avail >= display_width("已合") {
+            return "已合".to_string();
+        }
+    } else if let Some(after) = live_status.strip_prefix("待闭环 ") {
+        if !after.is_empty() && display_width(after) <= avail {
+            return after.to_string();
+        }
+    } else if live_status.starts_with("待验(") && avail < 8 && avail >= display_width("待验") {
+        return "待验".to_string();
+    }
+    live_status.to_string()
 }
 
 fn compact_inline_repo_tag(raw_repo: &str, avail_w: usize) -> Option<String> {
@@ -4760,13 +4831,13 @@ fn render_work_item_wide(
         String::new()
     };
     let (merged_live, eta_tag) = merge_work_live_and_eta(item, live_status, false);
-    let tail_tags = work_item_tail_tags(item, eta_tag, stale_info);
+    let tail_tags = work_item_tail_tags(item, eta_tag, stale_info, &merged_live);
     let live_status = dedup_stale_live_status(&merged_live, stale_info.is_some());
     let tail_w: usize = tail_tags.iter().map(|(t, _)| display_width(t)).sum();
     let extra_w = display_width(&extra_tag);
     let status_avail = cols.status_w.saturating_sub(extra_w + tail_w);
-    // State column already displays `暂缓`; strip redundant `"暂缓至 "` prefix so cross-day
-    // wakeups (`MM-DD HH:MM`) fit inside 14-col dual-pane status columns without truncation.
+    // State column already displays `暂缓` / `待闭环`; shorten redundant prefixes so narrow
+    // dual-pane status columns keep readable labels without truncating to `已…`.
     let display_live = if item.state == "deferred" {
         if let Some(after) = live_status.strip_prefix("暂缓至 ") {
             let with_zhi = format!("至 {after}");
@@ -4778,6 +4849,8 @@ fn render_work_item_wide(
         } else {
             live_status.to_string()
         }
+    } else if item.state == "verify" && display_width(live_status) > status_avail {
+        compact_verify_live_status(live_status, status_avail)
     } else {
         live_status.to_string()
     };
@@ -4853,7 +4926,9 @@ fn render_work_item_wide(
     } else {
         primary()
     };
-    let status_style = if item.owner.is_some() && item.state != "done" {
+    let status_style = if (item.owner.is_some() && item.state != "done")
+        || (item.is_missing_brief() && status_core.contains("缺说明"))
+    {
         Style::default().fg(STATUS_PENDING)
     } else if matches!(item.state.as_str(), "active" | "attention" | "verify") {
         state_style
@@ -4913,6 +4988,96 @@ fn render_work_item_wide(
         ));
     }
     Line::from(spans)
+}
+
+struct RunNameLayout {
+    name: String,
+    meta_part: String,
+    cmd_part: String,
+    badges: Vec<(String, Color)>,
+    pad: usize,
+}
+
+fn layout_run_name_and_tags(
+    name_base: &str,
+    cmd_snippet: Option<&str>,
+    meta_tags: &[String],
+    status_badges: &[(String, Color)],
+    avail: usize,
+) -> RunNameLayout {
+    if avail == 0 {
+        return RunNameLayout {
+            name: String::new(),
+            meta_part: String::new(),
+            cmd_part: String::new(),
+            badges: Vec::new(),
+            pad: 0,
+        };
+    }
+
+    let min_name = avail.min(8);
+    let mut rem = avail;
+
+    // 1. Reserve protect / accept badges first (outside any command brackets) so
+    //    `保?` / `保!` / `源!` / `验✓` / `验✗` are never glued inside `[cmd...]` or clipped away.
+    let mut kept_badges: Vec<(String, Color)> = Vec::new();
+    for (badge, col) in status_badges {
+        let piece = format!(" {badge}");
+        let pw = display_width(&piece);
+        if rem >= min_name + pw {
+            rem -= pw;
+            kept_badges.push((piece, *col));
+        }
+    }
+
+    // 2. Non-command metadata tags (`@host`, review, premerge) in their own `[...]` block.
+    let mut meta_part = String::new();
+    if !meta_tags.is_empty() {
+        let candidate = format!(" [{}]", meta_tags.join(" "));
+        let mw = display_width(&candidate);
+        if rem >= min_name + mw {
+            rem -= mw;
+            meta_part = candidate;
+        }
+    }
+
+    // 3. Running command snippet in its own `[cmd]` bracket, completely separate from badges.
+    let mut cmd_part = String::new();
+    if let Some(cmd) = cmd_snippet.filter(|s| !s.is_empty()) {
+        let full = format!(" [{cmd}]");
+        let cw = display_width(&full);
+        if rem >= min_name + cw {
+            rem -= cw;
+            cmd_part = full;
+        } else if rem >= min_name + 8 {
+            let inner_budget = rem - min_name - 3;
+            let clipped = truncate(cmd, inner_budget);
+            let piece = format!(" [{clipped}]");
+            let pw = display_width(&piece);
+            if rem >= min_name + pw {
+                rem -= pw;
+                cmd_part = piece;
+            }
+        }
+    }
+
+    let name = truncate(name_base, rem);
+    let used = display_width(&name)
+        + display_width(&meta_part)
+        + display_width(&cmd_part)
+        + kept_badges
+            .iter()
+            .map(|(b, _)| display_width(b))
+            .sum::<usize>();
+    let pad = avail.saturating_sub(used);
+
+    RunNameLayout {
+        name,
+        meta_part,
+        cmd_part,
+        badges: kept_badges,
+        pad,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5031,15 +5196,17 @@ fn render_work_run_sub_row(
         run.display_name.clone()
     };
 
-    let mut extra_tags = Vec::new();
+    let mut meta_tags = Vec::new();
+    let mut cmd_snippet: Option<String> = None;
+    let mut status_badges: Vec<(String, Color)> = Vec::new();
     if !is_historical_round {
         if let Some(re) = run.remote_exec.as_ref().filter(|r| r.active) {
-            extra_tags.push(format!("@{}", re.host));
+            meta_tags.push(format!("@{}", re.host));
         }
         if let Some(rev) = &run.review {
             let snip = rev.row_snippet();
             if !snip.is_empty() && !stage_status.contains(&snip) {
-                extra_tags.push(snip);
+                meta_tags.push(snip);
             }
         }
         if matches!(run.group, GroupKind::Running | GroupKind::Queued) {
@@ -5048,7 +5215,7 @@ fn render_work_run_sub_row(
                     if let Some(cmd) = &act.cmd {
                         let short = shorten_running_cmd(cmd);
                         if !short.is_empty() {
-                            extra_tags.push(short);
+                            cmd_snippet = Some(short);
                         }
                     }
                 }
@@ -5057,20 +5224,20 @@ fn render_work_run_sub_row(
             if let Some(pm) = &run.premerge {
                 let snip = pm.row_snippet();
                 if !snip.is_empty() {
-                    extra_tags.push(snip);
+                    meta_tags.push(snip);
                 }
             }
         }
         if run.source_write_violation {
-            extra_tags.push("源!".to_string());
+            status_badges.push(("源!".to_string(), STATUS_FAILED));
         } else if !run.protect_violation.is_empty() {
-            extra_tags.push("保!".to_string());
+            status_badges.push(("保!".to_string(), STATUS_FAILED));
         } else if !run.prompt_protected_paths.is_empty() && !run.applied {
-            extra_tags.push("保?".to_string());
+            status_badges.push(("保?".to_string(), STATUS_PENDING));
         }
         match run.accept {
-            AcceptStatus::Passed { .. } => extra_tags.push("验✓".to_string()),
-            AcceptStatus::Failed { .. } => extra_tags.push("验✗".to_string()),
+            AcceptStatus::Passed { .. } => status_badges.push(("验✓".to_string(), STATUS_RUNNING)),
+            AcceptStatus::Failed { .. } => status_badges.push(("验✗".to_string(), STATUS_FAILED)),
             _ => {}
         }
     }
@@ -5119,11 +5286,20 @@ fn render_work_run_sub_row(
         .as_deref()
         .map(display_width)
         .unwrap_or(0);
-    let est_tags_w = if extra_tags.is_empty() {
+    let est_meta_w = if meta_tags.is_empty() {
         0
     } else {
-        display_width(&format!(" [{}]", extra_tags.join(" ")))
+        display_width(&format!(" [{}]", meta_tags.join(" ")))
     };
+    let est_cmd_w = cmd_snippet
+        .as_deref()
+        .map(|c| display_width(&format!(" [{c}]")))
+        .unwrap_or(0);
+    let est_badges_w: usize = status_badges
+        .iter()
+        .map(|(b, _)| 1 + display_width(b))
+        .sum();
+    let est_tags_w = est_meta_w + est_cmd_w + est_badges_w;
     let show_stage_pill = run_stage.is_some()
         && (raw_name_w >= 32 + repo_tag_w
             || raw_name_w >= display_width(&name_base) + est_tags_w + repo_tag_w + 7);
@@ -5134,21 +5310,13 @@ fn render_work_run_sub_row(
     };
     let name_inner_w = name_w.saturating_sub(repo_tag_w).max(6);
 
-    let name_with_tags = if extra_tags.is_empty() {
-        truncate(&name_base, name_inner_w)
-    } else {
-        let tag_str = format!(" [{}]", extra_tags.join(" "));
-        let tag_w = display_width(&tag_str);
-        if display_width(&name_base) + tag_w <= name_inner_w {
-            format!("{name_base}{tag_str}")
-        } else if name_inner_w > tag_w + 8 {
-            let trimmed = truncate(&name_base, name_inner_w - tag_w);
-            format!("{trimmed}{tag_str}")
-        } else {
-            truncate(&format!("{name_base}{tag_str}"), name_inner_w)
-        }
-    };
-    let name_col = pad_right(&name_with_tags, name_inner_w);
+    let name_layout = layout_run_name_and_tags(
+        &name_base,
+        cmd_snippet.as_deref(),
+        &meta_tags,
+        &status_badges,
+        name_inner_w,
+    );
     let stage_col = pad_right(&truncate(&stage_status, stage_w), stage_w);
     let start_col = pad_left(&truncate(&start_clock, start_w), start_w);
     let dur_col = pad_left(&truncate(&dur_text, dur_w), dur_w);
@@ -5179,7 +5347,19 @@ fn render_work_run_sub_row(
         if let Some(tag) = inline_repo_tag {
             spans.push(Span::styled(tag, rev));
         }
-        spans.push(Span::styled(name_col, rev_bold));
+        spans.push(Span::styled(name_layout.name, rev_bold));
+        if !name_layout.meta_part.is_empty() {
+            spans.push(Span::styled(name_layout.meta_part, rev));
+        }
+        if !name_layout.cmd_part.is_empty() {
+            spans.push(Span::styled(name_layout.cmd_part, rev));
+        }
+        for (badge, _) in name_layout.badges {
+            spans.push(Span::styled(badge, rev_bold));
+        }
+        if name_layout.pad > 0 {
+            spans.push(Span::styled(" ".repeat(name_layout.pad), rev));
+        }
         spans.push(Span::styled(" ", rev));
         spans.push(Span::styled(stage_col, rev));
         if start_w > 0 {
@@ -5233,7 +5413,19 @@ fn render_work_run_sub_row(
     if let Some(tag) = inline_repo_tag {
         spans.push(Span::styled(tag, muted()));
     }
-    spans.push(Span::styled(name_col, name_style));
+    spans.push(Span::styled(name_layout.name, name_style));
+    if !name_layout.meta_part.is_empty() {
+        spans.push(Span::styled(name_layout.meta_part, muted()));
+    }
+    if !name_layout.cmd_part.is_empty() {
+        spans.push(Span::styled(name_layout.cmd_part, muted()));
+    }
+    for (badge, col) in name_layout.badges {
+        spans.push(Span::styled(badge, Style::default().fg(col)));
+    }
+    if name_layout.pad > 0 {
+        spans.push(Span::raw(" ".repeat(name_layout.pad)));
+    }
     spans.push(Span::raw(" "));
     spans.push(Span::styled(stage_col, state_style));
     if start_w > 0 {
@@ -5313,7 +5505,7 @@ fn render_work_item_compact(
 
     // Line 2: title · live_status [tail_tags]
     let (merged_live, eta_tag) = merge_work_live_and_eta(item, live_status, true);
-    let tail_tags = work_item_tail_tags(item, eta_tag, stale_info);
+    let tail_tags = work_item_tail_tags(item, eta_tag, stale_info, &merged_live);
     let live_status = dedup_stale_live_status(&merged_live, stale_info.is_some());
     let tail_w: usize = tail_tags.iter().map(|(t, _)| display_width(t)).sum();
     let indent2 = format!("  {}", " ".repeat(display_width(&tree_prefix)));
@@ -5383,7 +5575,9 @@ fn render_work_item_compact(
     } else {
         primary()
     };
-    let status_style = if item.owner.is_some() && item.state != "done" {
+    let status_style = if (item.owner.is_some() && item.state != "done")
+        || (item.is_missing_brief() && status_part.contains("缺说明"))
+    {
         Style::default().fg(STATUS_PENDING)
     } else {
         muted()
@@ -5492,7 +5686,9 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
 
     let mut meta_parts = vec![format!("状态: {}", item.state)];
     if !item.state_since.is_empty() {
-        meta_parts.push(format!("自 {}", &item.state_since[..item.state_since.len().min(19)]));
+        let since_local = format_iso_local_short(&item.state_since, &app.snapshot.today_ymd)
+            .unwrap_or_else(|| item.state_since[..item.state_since.len().min(19)].to_string());
+        meta_parts.push(format!("自 {since_local}"));
     }
     if !item.repo.is_empty() {
         meta_parts.push(format!("仓库: {}", item.repo));

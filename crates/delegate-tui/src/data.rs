@@ -16,6 +16,7 @@ pub struct DelegateClient {
     pub bin: PathBuf,
     lane_json_supported: Arc<OnceLock<bool>>,
     result_no_mark_supported: Arc<OnceLock<bool>>,
+    show_all: bool,
 }
 
 impl DelegateClient {
@@ -25,7 +26,13 @@ impl DelegateClient {
             bin,
             lane_json_supported: Arc::new(OnceLock::new()),
             result_no_mark_supported: Arc::new(OnceLock::new()),
+            show_all: false,
         }
+    }
+
+    pub fn with_show_all(mut self, show_all: bool) -> Self {
+        self.show_all = show_all;
+        self
     }
 
     pub fn from_parts(
@@ -41,6 +48,7 @@ impl DelegateClient {
             bin,
             lane_json_supported: Arc::new(lane),
             result_no_mark_supported: Arc::new(result),
+            show_all: false,
         }
     }
 
@@ -150,10 +158,12 @@ impl DelegateClient {
     }
 
     pub fn fetch_dag_queue(&self) -> Vec<DagQueueItem> {
-        let Ok(output) = Command::new(&self.bin)
-            .args(["queue", "list", "--json"])
-            .output()
-        else {
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["queue", "list", "--json"]);
+        if self.show_all {
+            cmd.arg("--all");
+        }
+        let Ok(output) = cmd.output() else {
             return Vec::new();
         };
         if !output.status.success() {
@@ -373,17 +383,27 @@ impl DelegateClient {
         home: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Option<AppSnapshot> {
-        let mut cmd = Command::new(&self.bin);
-        cmd.args(["snapshot", "--json"]);
-        for repo in repos {
-            cmd.arg("--repo").arg(repo);
+        let run_once = |with_all: bool| -> Option<AppSnapshot> {
+            let mut cmd = Command::new(&self.bin);
+            cmd.args(["snapshot", "--json"]);
+            if with_all {
+                cmd.arg("--all");
+            }
+            for repo in repos {
+                cmd.arg("--repo").arg(repo);
+            }
+            let output = cmd.output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_snapshot_json(&stdout, home, cwd).ok()
+        };
+        if self.show_all {
+            run_once(true).or_else(|| run_once(false))
+        } else {
+            run_once(false)
         }
-        let output = cmd.output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_snapshot_json(&stdout, home, cwd).ok()
     }
 
     pub fn collect_snapshot(
@@ -3783,6 +3803,11 @@ fn parse_dag_queue_values(items: &[Value]) -> Vec<DagQueueItem> {
                 .map(single_line),
             created_at: v
                 .get("createdAt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            dispatched_at: v
+                .get("dispatchedAt")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),

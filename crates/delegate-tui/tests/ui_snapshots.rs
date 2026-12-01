@@ -2374,7 +2374,8 @@ fn tui_1126_fixes_ephemeral_work_rework_charts_quota_alert_and_stale_folding() {
     assert!(work.contains("等 W119 关闭 (~04:40)"), "wait text must be merged into one phrase:\n{work}");
     assert!(!work.contains("等 W119 关闭 等W119"), "duplicate wait phrase:\n{work}");
     assert!(work.contains("活跃链预计 04:40"), "advancing ETA missing:\n{work}");
-    assert!(work.contains("队列 1 条"), "dispatched queue should fold by default:\n{work}");
+    assert!(work.contains("历史已派 1 条"), "dispatched-only queue should label 历史已派 and fold by default:\n{work}");
+    assert!(!work.contains("续派队列 1 条"), "dispatched-only queue must not be labeled 续派队列:\n{work}");
     assert!(!work.contains("已派 agy-usage"), "dispatched entry should be hidden while folded:\n{work}");
 
     // With show_all = true (`--all`), dispatched queue expands and stale unregistered run is also present.
@@ -6805,5 +6806,273 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
     assert!(
         !clean_screen.contains("登录已失效") && !clean_screen.contains("⚠ 失效"),
         "clearing authFailedEpoch must clear all TUI auth-failure warnings:\n{clean_screen}"
+    );
+}
+
+#[test]
+fn w450_work_tab_six_display_and_metric_fixes() {
+    use delegate_tui::app::ViewTab;
+    use delegate_tui::data::parse_snapshot_json;
+    use delegate_tui::model::format_iso_local_short;
+
+    let snap_raw = r#"{
+        "schemaVersion": 1,
+        "generatedAt": "2026-12-01T17:48:00Z",
+        "seq": 100,
+        "repos": [
+            {
+                "repo": "/home/dev/norvane",
+                "name": "norvane",
+                "runs": [
+                    {
+                        "run": "20261201-172000-w439-product-fix",
+                        "name": "w439-product-fix",
+                        "state": "running",
+                        "mode": "write",
+                        "tier": "write",
+                        "workId": "W439",
+                        "startedAt": "2026-12-01T17:20:00Z",
+                        "ageSeconds": 1680,
+                        "promptProtectedPaths": ["crates/core/"],
+                        "activity": {
+                            "kind": "running_command",
+                            "cmd": "delegate lane cargo test -p core"
+                        },
+                        "usage": {"totalTokens": 1250000}
+                    }
+                ]
+            }
+        ],
+        "work": [
+            {
+                "id": "W439",
+                "title": "产品链路修复",
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "state": "active",
+                "stateSince": "2026-12-01T17:20:00Z",
+                "brief": "/tmp/w439.md",
+                "focus": "跑命令 28m",
+                "runs": ["20261201-172000-w439-product-fix"]
+            },
+            {
+                "id": "W440",
+                "title": "合入后待人工闭环",
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "state": "verify",
+                "applied": true,
+                "stateSince": "2026-12-01T17:30:00Z",
+                "brief": "/tmp/w440.md",
+                "focus": "已合入待结项 · 待验(核对演示环境)",
+                "eta": {"focusBadge": "等13:23", "compactBadge": "等13:23", "stoppedClock": false}
+            },
+            {
+                "id": "W448",
+                "title": "待补任务A",
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "state": "ready",
+                "stateSince": "2026-12-01T17:42:00Z",
+                "focus": "缺说明 6m"
+            },
+            {
+                "id": "W449",
+                "title": "待补任务B",
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "state": "ready",
+                "stateSince": "2026-12-01T07:48:00Z",
+                "focus": "缺说明 10h"
+            }
+        ],
+        "dagQueue": [
+            {
+                "name": "stale-old-1",
+                "status": "dispatched",
+                "repo": "/home/dev/norvane",
+                "runId": "20261129-010000-stale-1",
+                "dispatchedAt": "2026-11-29T01:00:00Z",
+                "createdAt": "2026-11-29T00:30:00Z"
+            },
+            {
+                "name": "cancelled-old",
+                "status": "cancelled",
+                "repo": "/home/dev/norvane",
+                "createdAt": "2026-12-01T17:00:00Z"
+            }
+        ],
+        "agyAccounts": {
+            "active": "daniel-primary",
+            "accounts": [
+                {
+                    "id": "daniel-primary",
+                    "email": "daniel@example.test",
+                    "active": true,
+                    "quota": {
+                        "fetchedAt": "2026-12-01T17:47:00Z",
+                        "ok": true,
+                        "ageSeconds": 60,
+                        "entries": [
+                            {"pool": "Gemini Models", "window": "weekly", "remainingPct": 84.0, "resetInSeconds": 432000}
+                        ]
+                    }
+                }
+            ]
+        },
+        "events": [],
+        "lane": {},
+        "merges": [],
+        "candidates": []
+    }"#;
+
+    let snap = parse_snapshot_json(
+        snap_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/norvane")),
+    )
+    .expect("snapshot parses");
+    let today_ymd = snap.today_ymd.clone();
+    let expected_local_w448 =
+        format_iso_local_short("2026-12-01T17:42:00Z", &today_ymd).expect("local fmt");
+
+    let mut app = App::new(
+        snap,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/norvane"),
+        5,
+    );
+    app.tab = ViewTab::Work;
+
+    // Wide 160x38 and dual-pane 120x38 checks
+    let screen_120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&screen_120, 120);
+
+    // Bug 1: `缺说明` must appear only once on W448 & W449 (and stale 10h not repeated on W449).
+    let w448_row = screen_120
+        .lines()
+        .find(|l| l.contains("W448"))
+        .expect("W448 row visible");
+    assert_eq!(
+        w448_row.matches("缺说明").count(),
+        1,
+        "W448 must not duplicate 缺说明:\n{w448_row}"
+    );
+    assert!(
+        w448_row.contains("缺说明 6m"),
+        "W448 should keep 缺说明 6m:\n{w448_row}"
+    );
+    let w449_row = screen_120
+        .lines()
+        .find(|l| l.contains("W449"))
+        .expect("W449 row visible");
+    assert_eq!(
+        w449_row.matches("缺说明").count(),
+        1,
+        "W449 must not duplicate 缺说明:\n{w449_row}"
+    );
+    assert_eq!(
+        w449_row.matches("10h").count(),
+        1,
+        "W449 must not duplicate 10h alongside 停 10h:\n{w449_row}"
+    );
+
+    // Bug 2: running sub-row keeps command snippet in `[...]` and separates `保?` outside it.
+    let screen_160 = render_to_string(&mut app, 160, 38);
+    assert_lines_fit_width(&screen_160, 160);
+    let run_row = screen_160
+        .lines()
+        .find(|l| l.contains("w439-product"))
+        .expect("running sub-row visible");
+    assert!(
+        run_row.contains("保?"),
+        "running sub-row must show protect badge:\n{run_row}"
+    );
+    assert!(
+        !run_row.contains("保?]"),
+        "protect badge must NOT be glued inside command brackets:\n{run_row}"
+    );
+    assert!(
+        run_row.contains("[cargo test") && run_row.contains("] 保?"),
+        "command bracket and protect badge must be cleanly separated:\n{run_row}"
+    );
+
+    // Bug 3: stale >24h dispatched-only dagQueue is hidden by default (and shown as 历史已派 under show_all).
+    assert!(
+        !screen_120.contains("续派队列") && !screen_120.contains("历史已派"),
+        "stale >24h dispatched queue must be hidden by default:\n{screen_120}"
+    );
+    app.show_all = true;
+    app.rebuild_work_rows(None);
+    let screen_all = render_to_string(&mut app, 160, 38);
+    assert!(
+        screen_all.contains("历史已派 1 条") && screen_all.contains("stale-old-1"),
+        "show_all should reveal stale dispatched entry under 历史已派:\n{screen_all}"
+    );
+    assert!(
+        !screen_all.contains("cancelled-old"),
+        "cancelled dagQueue item must stay hidden:\n{screen_all}"
+    );
+    app.show_all = false;
+    app.rebuild_work_rows(None);
+
+    // Bug 5: selecting W448 displays local time in right-hand WorkCard, not raw UTC `2026-12-01T17:42:00`.
+    assert!(app.jump_to_work_id("W448"));
+    let screen_w448_sel = render_to_string(&mut app, 140, 38);
+    assert!(
+        screen_w448_sel.contains(&format!("自 {expected_local_w448}")),
+        "right work card should format stateSince in local time (`自 {expected_local_w448}`):\n{screen_w448_sel}"
+    );
+    assert!(
+        !screen_w448_sel.contains("2026-12-01T17:42:00"),
+        "right work card must not render raw UTC ISO timestamp:\n{screen_w448_sel}"
+    );
+
+    // Bug 6a: top bar stays masked `★dan… 周84%` by default, shows full name when revealed via `i`.
+    let top_line_masked = screen_120.lines().next().unwrap_or("");
+    assert!(
+        top_line_masked.contains("★dan… 周84%"),
+        "top bar should keep 3-char mask by default:\n{top_line_masked}"
+    );
+    assert!(
+        !top_line_masked.contains("daniel-primary"),
+        "unrevealed account must not leak full id in top bar:\n{top_line_masked}"
+    );
+    app.revealed_accounts.insert("daniel-primary".to_string());
+    let screen_revealed = render_to_string(&mut app, 160, 38);
+    let top_line_revealed = screen_revealed.lines().next().unwrap_or("");
+    assert!(
+        top_line_revealed.contains("★daniel-primary 周84%"),
+        "revealed account should show full name in top bar:\n{top_line_revealed}"
+    );
+    app.revealed_accounts.clear();
+
+    // Bug 6b: verify item under 120-col dual pane shows `已合入` cleanly with `等13:23`, never `已…`.
+    let w440_row = screen_120
+        .lines()
+        .find(|l| l.contains("W440") && l.contains("待闭环"))
+        .expect("W440 row visible");
+    let w440_left = w440_row.split('│').nth(1).unwrap_or(w440_row);
+    assert!(
+        w440_left.contains("已合入") && w440_left.contains("等13:23"),
+        "narrow verify row should shorten 已合入待结项 to 已合入 alongside 等13:23:\n{w440_row}"
+    );
+    assert!(
+        !w440_left.contains("已…") && !w440_left.contains("已..."),
+        "narrow verify row must not truncate to single-char 已…:\n{w440_row}"
+    );
+
+    // Compact (64 cols) check for Bug 1 as well
+    let screen_compact = render_to_string(&mut app, 64, 30);
+    assert_lines_fit_width(&screen_compact, 64);
+    let compact_w448_lines: String = screen_compact
+        .lines()
+        .filter(|l| l.contains("W448") || l.contains("待补任务A"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        compact_w448_lines.matches("缺说明").count(),
+        1,
+        "compact W448 must not duplicate 缺说明:\n{compact_w448_lines}"
     );
 }

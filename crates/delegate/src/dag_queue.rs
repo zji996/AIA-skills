@@ -1066,7 +1066,7 @@ fn format_item_human(item: &Value) -> String {
     format!("{name} · {status_zh} · {deps_str} · [{repo}] · {}", s(item, "promptFile"))
 }
 
-fn is_stale_dispatched(item: &Value, now_ts: i64) -> bool {
+pub(crate) fn is_stale_dispatched(item: &Value, now_ts: i64) -> bool {
     if s(item, "status") != "dispatched" {
         return false;
     }

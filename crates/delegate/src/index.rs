@@ -501,16 +501,18 @@ pub fn discover_snapshot_repos(
     out
 }
 
-/// `delegate snapshot --json [--repo <PATH>...] [--root <DIR>] [--events-limit <N>]`
+/// `delegate snapshot --json [--all] [--repo <PATH>...] [--root <DIR>] [--events-limit <N>]`
 /// Zero locks, zero disk writes, zero child processes.
 pub fn snapshot_command(args: &[String]) -> Res<i32> {
     let mut explicit_repos: Vec<PathBuf> = Vec::new();
     let mut root: Option<PathBuf> = None;
     let mut events_limit: usize = 200;
+    let mut show_all = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => {}
+            "--all" => show_all = true,
             "--repo" => {
                 i += 1;
                 let v = args.get(i).ok_or("argument --repo: expected a path")?;
@@ -533,7 +535,7 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
             other => {
                 return Err(unrecognized_arg(
                     other,
-                    &["--json", "--repo", "--root", "--events-limit"],
+                    &["--json", "--all", "--repo", "--root", "--events-limit"],
                     "snapshot",
                 ));
             }
@@ -775,7 +777,7 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         .unwrap_or_else(|| {
             crate::eta::estimate_work_dag_in(&[], None, &eta_model, &eta_ctx).to_json()
         });
-    let dag_queue = crate::dag_queue::load_items(&state);
+    let dag_queue = filter_snapshot_dag_queue(crate::dag_queue::load_items(&state), now_ts, show_all);
     let queue_dag = crate::eta::estimate_queue_dag_in(&dag_queue, None, &eta_model, &eta_ctx);
     let eta_summary = json!({
         "wave": crate::eta::summarize_wave_eta(&wave_etas, now_ts),
@@ -878,6 +880,21 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
     }
     println!("{payload}");
     Ok(0)
+}
+
+fn filter_snapshot_dag_queue(items: Vec<Value>, now_ts: i64, show_all: bool) -> Vec<Value> {
+    items
+        .into_iter()
+        .filter(|i| {
+            if s(i, "status") == "cancelled" {
+                return false;
+            }
+            if !show_all && crate::dag_queue::is_stale_dispatched(i, now_ts) {
+                return false;
+            }
+            true
+        })
+        .collect()
 }
 
 fn collect_snapshot_table_repos(
@@ -1198,5 +1215,43 @@ mod tests {
         assert_eq!(alerts[0].target_tab, 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_snapshot_dag_queue_hides_cancelled_and_stale_dispatched_unless_show_all() {
+        let now_ts = crate::common::iso_epoch("2026-12-02T01:48:00Z").unwrap();
+        let items = vec![
+            json!({
+                "name": "active-pending",
+                "status": "pending",
+                "createdAt": "2026-11-28T00:00:00Z",
+            }),
+            json!({
+                "name": "recent-dispatched",
+                "status": "dispatched",
+                "dispatchedAt": "2026-12-01T20:00:00Z",
+            }),
+            json!({
+                "name": "stale-dispatched",
+                "status": "dispatched",
+                "dispatchedAt": "2026-11-29T00:00:00Z",
+            }),
+            json!({
+                "name": "cancelled-item",
+                "status": "cancelled",
+                "createdAt": "2026-12-02T01:00:00Z",
+            }),
+        ];
+
+        let default_filtered = filter_snapshot_dag_queue(items.clone(), now_ts, false);
+        let default_names: Vec<&str> = default_filtered.iter().map(|v| s(v, "name")).collect();
+        assert_eq!(default_names, vec!["active-pending", "recent-dispatched"]);
+
+        let all_filtered = filter_snapshot_dag_queue(items, now_ts, true);
+        let all_names: Vec<&str> = all_filtered.iter().map(|v| s(v, "name")).collect();
+        assert_eq!(
+            all_names,
+            vec!["active-pending", "recent-dispatched", "stale-dispatched"]
+        );
     }
 }

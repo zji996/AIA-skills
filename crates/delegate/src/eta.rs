@@ -2707,7 +2707,13 @@ pub fn estimate_work_dag_in(
 
         let eta_cls = work_class_to_eta_class(&w.class);
         let is_unbriefed_unrun = w.is_unbriefed_unrun();
-        if w.state == "verify" || w.applied || is_unbriefed_unrun {
+        let is_standalone_unbriefed_ready = is_unbriefed_unrun
+            && w.state == "ready"
+            && parsed_map
+                .get(&w.id)
+                .is_none_or(|p| p.work_deps.is_empty())
+            && !node_up_run.contains_key(&w.id);
+        if w.state == "verify" || w.applied || is_standalone_unbriefed_ready {
             node_dev_del.insert(w.id.clone(), (0.0, 0.0, false));
             node_dev_app.insert(w.id.clone(), (0.0, 0.0, false));
         } else if let Some(re) = live_eta {
@@ -5716,6 +5722,97 @@ mod tests {
         let eta_replied = estimate_run_in(&r_replied, &model, &ctx);
         assert_eq!(eta_replied.stage, Stage::Done);
         assert_eq!(eta_replied.short_text, "已回复");
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn blocked_chain_downstream_unbriefed_items_accumulate_eta_by_depth() {
+        let now = iso_epoch("2026-12-02T01:48:00Z").unwrap();
+        let state = std::env::temp_dir().join(format!(
+            "delegate-eta-chain-depth-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(&state).unwrap();
+        let model = crate::speed::build_eta_model_in(&state, now);
+        let ctx = LiveContext {
+            now_ts: now,
+            no_git_fallback: true,
+            ..Default::default()
+        };
+
+        let make_item = |id: &str, state_name: &str, brief: &str, wait_on: Vec<&str>| WorkItem {
+            id: id.into(),
+            repo: "/work/demo".into(),
+            title: format!("task {id}"),
+            state: state_name.into(),
+            class: "feat".into(),
+            brief: brief.into(),
+            wait_on: wait_on.into_iter().map(String::from).collect(),
+            state_since: "2026-12-02T01:00:00Z".into(),
+            ..Default::default()
+        };
+
+        // W341 (ready, briefed) -> W342 -> W415 -> W421 -> W424 (4 blocked unbriefed layers)
+        // Plus standalone unbriefed ready item W448 which must keep `-` / 0 duration.
+        let items = vec![
+            make_item("W341", "ready", "/tmp/w341.md", vec![]),
+            make_item("W342", "blocked", "", vec!["work_closed:W341"]),
+            make_item("W415", "blocked", "", vec!["work_applied:W342"]),
+            make_item("W421", "blocked", "", vec!["work_closed:W415"]),
+            make_item("W424", "blocked", "", vec!["work_applied:W421"]),
+            make_item("W448", "ready", "", vec![]),
+        ];
+
+        let dag = estimate_work_dag_in(&items, None, &model, &ctx);
+        let by_id = |id: &str| dag.items.iter().find(|x| x.id == id).unwrap();
+
+        let e341 = by_id("W341");
+        let e342 = by_id("W342");
+        let e415 = by_id("W415");
+        let e421 = by_id("W421");
+        let e424 = by_id("W424");
+        let e448 = by_id("W448");
+
+        assert!(e341.dev_p50_sec > 0.0, "root ready briefed item should have duration");
+        assert!(e342.dev_p50_sec > 0.0, "depth-1 blocked item should have baseline duration");
+        assert!(e415.dev_p50_sec > 0.0, "depth-2 blocked item should have baseline duration");
+        assert!(e421.dev_p50_sec > 0.0, "depth-3 blocked item should have baseline duration");
+        assert!(e424.dev_p50_sec > 0.0, "depth-4 blocked item should have baseline duration");
+
+        let p50 = |ie: &WorkItemEta| ie.remaining.as_ref().expect("remaining").p50_sec;
+        assert!(
+            p50(e341) < p50(e342)
+                && p50(e342) < p50(e415)
+                && p50(e415) < p50(e421)
+                && p50(e421) < p50(e424),
+            "blocked chain ETAs must strictly increase by depth: W341={}, W342={}, W415={}, W421={}, W424={}",
+            p50(e341),
+            p50(e342),
+            p50(e415),
+            p50(e421),
+            p50(e424),
+        );
+        assert_ne!(
+            e342.focus_badge, e415.focus_badge,
+            "layer 1 and layer 2 badges must not collapse to the same clock"
+        );
+        assert_ne!(
+            e415.focus_badge, e421.focus_badge,
+            "layer 2 and layer 3 badges must not collapse to the same clock"
+        );
+        assert_ne!(
+            e421.focus_badge, e424.focus_badge,
+            "layer 3 and layer 4 badges must not collapse to the same clock"
+        );
+        assert_eq!(dag.depth, 5, "critical path depth should span all 5 nodes");
+
+        // Standalone unbriefed ready item W448 still has no ETA.
+        assert_eq!(e448.dev_p50_sec, 0.0);
+        assert!(e448.remaining.is_none());
+        assert_eq!(e448.short_text, "-");
+        assert_eq!(e448.focus_badge, "-");
 
         let _ = fs::remove_dir_all(&state);
     }

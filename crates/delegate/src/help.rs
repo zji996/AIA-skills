@@ -534,8 +534,9 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
         "stop" => ("runs ...", "Terminate one or more runs.", &[
             ("runs", "One or more run ids or directories."),
         ]),
-        "snapshot" => ("--json [--repo PATH ...] [--root DIR] [--events-limit N]", "Print one consistent JSON snapshot of runs (backed by <state>/index.json), work table, recent events, lane, DAG queue, merges, and radar candidates without acquiring locks or spawning subprocesses.", &[
+        "snapshot" => ("--json [--all] [--repo PATH ...] [--root DIR] [--events-limit N]", "Print one consistent JSON snapshot of runs (backed by <state>/index.json), work table, recent events, lane, DAG queue, merges, and radar candidates without acquiring locks or spawning subprocesses.", &[
             ("--json", "Emit JSON snapshot (default)."),
+            ("--all", "Include historical dispatched DAG queue entries older than 24h."),
             ("--repo PATH", "Limit snapshot to explicit repository path(s); repeatable."),
             ("--root DIR", "Optional workspace root hint."),
             ("--events-limit N", "Maximum recent events to include (default: 200; 0 for all)."),

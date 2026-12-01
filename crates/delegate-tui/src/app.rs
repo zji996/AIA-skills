@@ -94,6 +94,7 @@ pub enum WorkFoldKind {
     Unregistered,
     UnregisteredHistory,
     DagQueue,
+    DagQueueHistory,
     Merges,
     ExternalTables,
 }
@@ -732,6 +733,7 @@ impl App {
                 WorkFoldKind::Unregistered => "__fold_unregistered__".to_string(),
                 WorkFoldKind::UnregisteredHistory => "__fold_unregistered_history__".to_string(),
                 WorkFoldKind::DagQueue => "__fold_dag_queue__".to_string(),
+                WorkFoldKind::DagQueueHistory => "__fold_dag_queue_history__".to_string(),
                 WorkFoldKind::Merges => "__fold_merges__".to_string(),
                 WorkFoldKind::ExternalTables => "__fold_tables__".to_string(),
             }),
@@ -1705,6 +1707,12 @@ impl App {
 
         // 8. Optional DAG queue (续派队列) section — hidden when 0
         if matches!(mode, WorkFilterMode::All | WorkFilterMode::RunningOnly) {
+            let now_epoch = self.snapshot.generated_epoch.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+            });
             let mut active_queue: Vec<usize> = Vec::new();
             let mut dispatched_queue: Vec<usize> = Vec::new();
             for (i, q) in self.snapshot.dag_queue.iter().enumerate() {
@@ -1715,6 +1723,9 @@ impl App {
                     continue;
                 }
                 if q.status == "dispatched" {
+                    if !self.show_all && q.is_stale_dispatched(now_epoch) {
+                        continue;
+                    }
                     dispatched_queue.push(i);
                 } else {
                     active_queue.push(i);
@@ -1734,10 +1745,15 @@ impl App {
                 dispatched_queue.clone()
             };
             if !visible_queue.is_empty() {
+                let kind = if active_queue.is_empty() {
+                    WorkFoldKind::DagQueueHistory
+                } else {
+                    WorkFoldKind::DagQueue
+                };
                 let default_expanded = !active_queue.is_empty() || self.show_all || filtering;
                 let expanded = self.work_dag_queue_expanded.unwrap_or(default_expanded);
                 rows.push(WorkRow::FoldToggle {
-                    kind: WorkFoldKind::DagQueue,
+                    kind,
                     count: visible_queue.len(),
                     expanded,
                 });
@@ -1997,6 +2013,10 @@ impl App {
                     WorkFoldKind::DagQueue => {
                         self.work_dag_queue_expanded = Some(!expanded);
                         "__fold_dag_queue__".to_string()
+                    }
+                    WorkFoldKind::DagQueueHistory => {
+                        self.work_dag_queue_expanded = Some(!expanded);
+                        "__fold_dag_queue_history__".to_string()
                     }
                     WorkFoldKind::Merges => {
                         self.work_merges_expanded = !expanded;
