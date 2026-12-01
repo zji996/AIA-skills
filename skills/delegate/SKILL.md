@@ -4,7 +4,7 @@ description: 把可独立验收的任务交给 Pi 或 agy 同事在后台并行�
 license: MIT
 compatibility: Linux x86_64 或 aarch64；入口是安装时下载的静态二进制 bin/delegate，不需要 Python；需要 pi CLI（pi-kit 的 rpi 通道下 `pi` 即 rpi）。
 metadata:
-  version: "6.65.0"
+  version: "6.66.0"
   binary: delegate
   extra-binaries: delegate-tui
 ---
