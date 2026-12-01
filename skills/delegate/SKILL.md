@@ -22,6 +22,7 @@ $D board --resume                                             # 新会话/压缩
 $D start --tier scout "目标与需核实结论"                       # 只读侦察（严密审查用 review，看图加 --image）
 $D start --tier write --worktree --card "卡片标题" --accept "测试命令" "目标与范围"  # 隔离写入并自动建卡（已有卡用 --work Wxx；复用地图加 --map <run>）
 $D work add "下游任务" --after-applied Wxx                    # 串起工作表 DAG，上游合入后解锁
+$D work add "需拍板标题" --owner-kind nod --class feat --ask "问题" --recommendation "建议" --if-undecided "不定后果" --cost "成本"  # 登记所有者案头 Qxx（$D work --owner 查看，答复后 close/drop）
 $D wait                                                       # 后台等结论（agy 设 WaitMsBeforeAsync=500；Codex/pi 分段 wait --max 5m；勿 sleep 轮询）
 $D reply <run> "决定或修改意见"                                # 追问/答复提问/返工（运行中直接追加，结束自动续接）
 $D card <run> && $D land <run> -m "提交说明"                   # 审查卡核对后一站式合入、验收、提交并清 worktree（完整 diff 用 $D diff <run>）
@@ -34,6 +35,7 @@ $D colab status                                               # Colab 算力与�
 2. 同事看不到你的上下文：写清目标、范围、验收命令和已知事实；看到 `提问` 状态用 `reply` 回答（不算返工）。
 3. `land`/`apply` 末行是结论，`FAILED（未合入）` 按提示处理，勿在旧代码上跑测试，勿套短 `timeout`。
 4. 主控亲自排查某条 run/工作项时用 `$D work claim <run|Wxx> --note "<在做什么>"` 暂标「主控处理中」（免 Stop 催促，合入/续作/结项或 `work unclaim` 自动清除）。
+5. 凡需所有者点头、动手、看卡或拍板的事（push、发版、花钱、方向取舍），**发问同时必先登记 `Qxx` 进所有者案头**（`work add --owner-kind nod|act|card|direction ...`，有下游任务则用 `--needs-owner` / `--wait-owner Qxx` 关联），绝不只留在聊天里；所有者一答复立即 `work close/drop Qxx`，确保 `board --resume` 与 `work --owner` 永不漏项。
 
 > 快照对象钉在 `refs/delegate/<run-id>/*`（`clean` 时移除），普通 `git gc` 安全；切勿执行 `git prune` 或 `git gc --prune=now|all`。
 
