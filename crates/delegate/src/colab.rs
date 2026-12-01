@@ -45,9 +45,16 @@ pub struct ColabAccountSummary {
     pub balance: f64,
     pub usage_rate: f64,
     pub active_assignments: u64,
+    pub auth_failed_epoch: Option<i64>,
+    pub auth_failed_at: Option<String>,
+    pub last_error: Option<String>,
 }
 
 impl ColabAccountSummary {
+    pub fn is_auth_failed(&self) -> bool {
+        self.auth_failed_epoch.is_some_and(|e| e > 0)
+    }
+
     pub fn to_json(&self) -> Value {
         let mut obj = json!({
             "id": self.id,
@@ -57,6 +64,69 @@ impl ColabAccountSummary {
         });
         if let Some(ref label) = self.label {
             obj["label"] = json!(label);
+        }
+        if let Some(ep) = self.auth_failed_epoch.filter(|&e| e > 0) {
+            obj["authFailedEpoch"] = json!(ep);
+            if let Some(ref at) = self.auth_failed_at {
+                obj["authFailedAt"] = json!(at);
+            }
+            if let Some(ref err) = self.last_error {
+                obj["lastError"] = json!(err);
+            }
+        }
+        obj
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColabAuthFailure {
+    pub account: Option<String>,
+    pub auth_failed_epoch: i64,
+    pub auth_failed_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl ColabAuthFailure {
+    pub fn display_account(&self) -> &str {
+        self.account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+    }
+
+    pub fn login_command(&self) -> String {
+        match self
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => format!("delegate colab login {}", quote_arg_if_needed(id)),
+            None => "delegate colab login <id>".to_string(),
+        }
+    }
+
+    pub fn format_status_line(&self) -> String {
+        format!(
+            "⚠ Colab 账号 {} 登录已失效 → 请运行 {} 重新登录",
+            self.display_account(),
+            self.login_command()
+        )
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "account": self.display_account(),
+            "authFailedEpoch": self.auth_failed_epoch,
+            "loginCommand": self.login_command(),
+            "line": self.format_status_line(),
+        });
+        if let Some(ref at) = self.auth_failed_at {
+            obj["authFailedAt"] = json!(at);
+        }
+        if let Some(ref err) = self.last_error {
+            obj["lastError"] = json!(err);
         }
         obj
     }
@@ -181,6 +251,7 @@ pub struct ColabSnapshot {
     pub sessions: Vec<ColabSessionView>,
     pub accounts: Vec<ColabAccountSummary>,
     pub idle_alerts: Vec<IdleAlert>,
+    pub auth_failures: Vec<ColabAuthFailure>,
 }
 
 impl ColabSnapshot {
@@ -190,6 +261,10 @@ impl ColabSnapshot {
 
     pub fn has_idle_alert(&self) -> bool {
         !self.idle_alerts.is_empty()
+    }
+
+    pub fn has_auth_failure(&self) -> bool {
+        !self.auth_failures.is_empty()
     }
 
     /// Compact single-line status for `delegate status` when actively training (no idle alert).
@@ -231,12 +306,19 @@ impl ColabSnapshot {
         }
     }
 
-    /// Prominent alert lines for `delegate status` when idle alert(s) triggered.
+    /// Prominent alert lines for `delegate status` when auth failure(s) or idle alert(s) triggered.
     pub fn format_status_alert_lines(&self) -> Vec<String> {
-        self.idle_alerts
+        let mut lines: Vec<String> = self
+            .auth_failures
             .iter()
-            .map(|a| format!("⚠ {}（{}）", a.format_pending_line(), a.reason_text))
-            .collect()
+            .map(ColabAuthFailure::format_status_line)
+            .collect();
+        lines.extend(
+            self.idle_alerts
+                .iter()
+                .map(|a| format!("⚠ {}（{}）", a.format_pending_line(), a.reason_text)),
+        );
+        lines
     }
 
     pub fn to_summary_json(&self) -> Value {
@@ -258,6 +340,13 @@ impl ColabSnapshot {
                 .accounts
                 .iter()
                 .map(ColabAccountSummary::to_json)
+                .collect::<Vec<_>>());
+        }
+        if self.has_auth_failure() {
+            obj["authFailures"] = json!(self
+                .auth_failures
+                .iter()
+                .map(ColabAuthFailure::to_json)
                 .collect::<Vec<_>>());
         }
         obj
@@ -629,6 +718,7 @@ pub fn evaluate_document(
     let top_account = value_str(doc, &["account", "accountId"]);
 
     let mut accounts: Vec<ColabAccountSummary> = Vec::new();
+    let mut auth_failures: Vec<ColabAuthFailure> = Vec::new();
     let mut sessions: Vec<ColabSessionView> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut acc_orphan_candidates: Vec<(String, f64, Option<String>, Option<i64>)> = Vec::new();
@@ -647,6 +737,23 @@ pub fn evaluate_document(
                 value_f64(item, &["usageRate", "rate", "consumptionRateHourly"]).unwrap_or(0.0);
             let active_assignments =
                 value_u64(item, &["activeAssignments", "assignmentsCount"]).unwrap_or(0);
+            let auth_failed_epoch = item
+                .get("authFailedEpoch")
+                .or_else(|| item.get("auth_failed_epoch"))
+                .and_then(Value::as_i64)
+                .filter(|&e| e > 0);
+            let auth_failed_at = value_str(item, &["authFailedAt", "auth_failed_at"]);
+            let last_error = value_str(item, &["lastError", "last_error"])
+                .map(|e| crate::agy_accounts::sanitize_error_for_storage(&e))
+                .filter(|e| !e.is_empty());
+            if let Some(ep) = auth_failed_epoch {
+                auth_failures.push(ColabAuthFailure {
+                    account: Some(id.clone()),
+                    auth_failed_epoch: ep,
+                    auth_failed_at: auth_failed_at.clone(),
+                    last_error: last_error.clone(),
+                });
+            }
             acc_rate_by_id.insert(id.clone(), usage_rate);
 
             let acc_sessions_arr = item.get("sessions").and_then(Value::as_array);
@@ -694,6 +801,27 @@ pub fn evaluate_document(
                 balance,
                 usage_rate,
                 active_assignments,
+                auth_failed_epoch,
+                auth_failed_at,
+                last_error,
+            });
+        }
+    }
+
+    if auth_failures.is_empty() {
+        if let Some(ep) = doc
+            .get("authFailedEpoch")
+            .or_else(|| doc.get("auth_failed_epoch"))
+            .and_then(Value::as_i64)
+            .filter(|&e| e > 0)
+        {
+            auth_failures.push(ColabAuthFailure {
+                account: top_account.clone(),
+                auth_failed_epoch: ep,
+                auth_failed_at: value_str(doc, &["authFailedAt", "auth_failed_at"]),
+                last_error: value_str(doc, &["lastError", "last_error"])
+                    .map(|e| crate::agy_accounts::sanitize_error_for_storage(&e))
+                    .filter(|e| !e.is_empty()),
             });
         }
     }
@@ -852,6 +980,7 @@ pub fn evaluate_document(
         sessions,
         accounts,
         idle_alerts,
+        auth_failures,
     }
 }
 
@@ -1177,12 +1306,16 @@ pub fn merge_refresh_into_doc(
     // update that account entry and recompute totals across all accounts.
     let mut updated_multi_account = false;
     let top_acc_id = value_str(&doc, &["account", "accountId"]);
+    if let Some(obj) = doc.as_object_mut() {
+        clear_auth_failed_fields(obj);
+    }
     if let Some(accounts) = doc.get_mut("accounts").and_then(Value::as_array_mut) {
         if !accounts.is_empty() {
             let target_idx = accounts
                 .iter()
                 .position(|a| {
                     b(a, "isLocal")
+                        || b(a, "active")
                         || b(a, "default")
                         || top_acc_id
                             .as_deref()
@@ -1195,6 +1328,9 @@ pub fn merge_refresh_into_doc(
                 accounts[idx]["activeAssignments"] = json!(usage.active_assignments);
                 accounts[idx]["updatedAt"] = json!(now_iso);
                 accounts[idx]["sessions"] = Value::Array(merged_sessions);
+                if let Some(obj) = accounts[idx].as_object_mut() {
+                    clear_auth_failed_fields(obj);
+                }
                 let total_bal: f64 = accounts
                     .iter()
                     .map(|a| value_f64(a, &["balance", "paidComputeUnitsBalance"]).unwrap_or(0.0))
@@ -1222,6 +1358,71 @@ pub fn merge_refresh_into_doc(
     }
 
     doc
+}
+
+fn clear_auth_failed_fields(obj: &mut Map<String, Value>) {
+    for key in [
+        "authFailedEpoch",
+        "auth_failed_epoch",
+        "authFailedAt",
+        "auth_failed_at",
+        "lastError",
+        "last_error",
+    ] {
+        obj.remove(key);
+    }
+}
+
+fn record_auth_failure_in_doc(
+    doc: &mut Value,
+    target_account: Option<&str>,
+    now: i64,
+    raw_err: &str,
+) {
+    let now_iso = format_utc_iso(now);
+    let sanitized = crate::agy_accounts::sanitize_error_for_storage(raw_err);
+    let err_msg = if sanitized.is_empty() {
+        "authentication failed".to_string()
+    } else {
+        sanitized
+    };
+    let top_acc_id = target_account
+        .map(str::to_string)
+        .or_else(|| value_str(doc, &["account", "accountId"]));
+    let mut marked_account = false;
+    if let Some(accounts) = doc.get_mut("accounts").and_then(Value::as_array_mut) {
+        if !accounts.is_empty() {
+            let target_idx = accounts
+                .iter()
+                .position(|a| {
+                    target_account.is_some_and(|tid| {
+                        value_str(a, &["id", "name", "email"]).as_deref() == Some(tid)
+                    })
+                })
+                .or_else(|| {
+                    accounts.iter().position(|a| {
+                        b(a, "isLocal")
+                            || b(a, "active")
+                            || b(a, "default")
+                            || top_acc_id.as_deref().is_some_and(|id| {
+                                value_str(a, &["id", "name", "email"]).as_deref() == Some(id)
+                            })
+                    })
+                })
+                .or_else(|| (accounts.len() == 1).then_some(0));
+            if let Some(idx) = target_idx {
+                accounts[idx]["authFailedEpoch"] = json!(now);
+                accounts[idx]["authFailedAt"] = json!(now_iso);
+                accounts[idx]["lastError"] = json!(err_msg);
+                marked_account = true;
+            }
+        }
+    }
+    if !marked_account {
+        doc["authFailedEpoch"] = json!(now);
+        doc["authFailedAt"] = json!(now_iso);
+        doc["lastError"] = json!(err_msg);
+    }
 }
 
 fn read_existing_doc(path: &Path) -> Option<Value> {
@@ -1262,8 +1463,19 @@ pub fn run_status(
                 Some(merged)
             }
             Err(err) => {
-                refresh_error = Some(err);
-                existing
+                let is_auth_err = crate::agy_accounts::is_auth_failure_error(&err);
+                refresh_error = Some(err.clone());
+                if is_auth_err {
+                    if let Some(mut doc) = existing {
+                        record_auth_failure_in_doc(&mut doc, None, now, &err);
+                        let _ = write_json(status_file, &doc);
+                        Some(doc)
+                    } else {
+                        None
+                    }
+                } else {
+                    existing
+                }
             }
         }
     } else {
@@ -1362,8 +1574,13 @@ pub fn render_status_human(outcome: &StatusOutcome) -> String {
                 .as_deref()
                 .map(|l| format!("（{l}）"))
                 .unwrap_or_default();
+            let auth_tag = if acc.is_auth_failed() {
+                " [⚠ 登录已失效]"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "  账号 {}{label}：余额 {:.2} CU · 速率 {:.2} CU/h · 活跃 {}",
+                "  账号 {}{label}{auth_tag}：余额 {:.2} CU · 速率 {:.2} CU/h · 活跃 {}",
                 acc.id, acc.balance, acc.usage_rate, acc.active_assignments
             ));
         }
@@ -1420,13 +1637,7 @@ pub fn render_status_human(outcome: &StatusOutcome) -> String {
         }
     }
 
-    for alert in &snap.idle_alerts {
-        lines.push(format!(
-            "⚠ {}（{}）",
-            alert.format_pending_line(),
-            alert.reason_text
-        ));
-    }
+    lines.extend(snap.format_status_alert_lines());
 
     lines.join("\n")
 }
@@ -2026,7 +2237,16 @@ pub fn run_login(
     let aliases = discover_stored_aliases(accounts_dir);
     let (active, items) = build_account_list_items(&aliases, &store, existing.as_ref());
     let synced = sync_accounts_into_doc(existing, active.as_deref(), &items, now);
-    let merged = merge_refresh_into_doc(Some(synced), &usage, &sessions, now);
+    let mut merged = merge_refresh_into_doc(Some(synced), &usage, &sessions, now);
+    if let Some(accounts) = merged.get_mut("accounts").and_then(Value::as_array_mut) {
+        for acc in accounts {
+            if value_str(acc, &["id", "name", "email"]).as_deref() == Some(alias) {
+                if let Some(obj) = acc.as_object_mut() {
+                    clear_auth_failed_fields(obj);
+                }
+            }
+        }
+    }
     write_json(status_file, &merged)?;
 
     let total_balance: f64 = items.iter().map(|i| i.balance).sum();
@@ -2308,11 +2528,16 @@ pub fn run_use(
     let aliases = discover_stored_aliases(accounts_dir);
     let (active, items) = build_account_list_items(&aliases, &store, existing.as_ref());
     let synced = sync_accounts_into_doc(existing, active.as_deref(), &items, now);
-    let final_doc = if let Some(ref usage) = live_usage {
+    let mut final_doc = if let Some(ref usage) = live_usage {
         merge_refresh_into_doc(Some(synced), usage, &live_sessions, now)
     } else {
         synced
     };
+    if let Some(ref err) = refresh_error {
+        if crate::agy_accounts::is_auth_failure_error(err) {
+            record_auth_failure_in_doc(&mut final_doc, Some(alias), now, err);
+        }
+    }
     write_json(status_file, &final_doc)?;
 
     let total_balance: f64 = items.iter().map(|i| i.balance).sum();
@@ -3494,6 +3719,116 @@ esac
         assert_eq!(beta["activeAssignments"], json!(1));
         assert_eq!(beta["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(beta["sessions"][0]["name"], json!("beta-run"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colab_auth_failure_persists_alerts_and_clears_on_relogin_or_refresh() {
+        let dir = temp_dir("colab-auth-fail");
+        let accounts_dir = dir.join("colab-accounts");
+        let keyring_file = dir.join("keyring_pass.cfg");
+        let status_file = dir.join("colab-status.json");
+        let now = 1_770_010_000i64;
+
+        write_json(
+            &status_file,
+            &json!({
+                "schemaVersion": 1,
+                "account": "main",
+                "balance": 120.0,
+                "usageRate": 0.0,
+                "activeAssignments": 0,
+                "accounts": [
+                    {
+                        "id": "main",
+                        "active": true,
+                        "isLocal": true,
+                        "balance": 100.0,
+                        "usageRate": 0.0,
+                        "activeAssignments": 0,
+                        "sessions": []
+                    },
+                    {
+                        "id": "backup",
+                        "active": false,
+                        "isLocal": false,
+                        "balance": 20.0,
+                        "usageRate": 0.0,
+                        "activeAssignments": 0,
+                        "sessions": []
+                    }
+                ],
+                "sessions": []
+            }),
+        )
+        .unwrap();
+
+        // 1. Mock `colab usage` failing with 401 unauthorized + leaked token & email.
+        let fail_bin = write_mock_script(
+            &dir,
+            "mock-colab-401",
+            r#"#!/usr/bin/env bash
+echo "HTTP 401 Unauthorized: token has been expired or revoked for user@example.com Bearer ya29.COLAB_SECRET" >&2
+exit 1
+"#,
+        );
+        let outcome = run_status(&status_file, Some(&fail_bin), now, Duration::from_secs(5), |_| true)
+            .unwrap();
+        assert!(!outcome.refreshed);
+        let snap = outcome.snapshot.expect("snapshot preserved on 401");
+        assert!(snap.has_auth_failure());
+        assert_eq!(snap.auth_failures.len(), 1);
+        assert_eq!(snap.auth_failures[0].display_account(), "main");
+        assert_eq!(snap.auth_failures[0].login_command(), "delegate colab login main");
+        let last_err = snap.auth_failures[0].last_error.as_deref().unwrap_or("");
+        assert!(!last_err.contains("user@example.com"), "leaked email: {last_err}");
+        assert!(!last_err.contains("ya29.COLAB_SECRET"), "leaked token: {last_err}");
+
+        let alert_lines = snap.format_status_alert_lines();
+        assert_eq!(alert_lines.len(), 1);
+        assert!(
+            alert_lines[0].contains("main")
+                && alert_lines[0].contains("登录已失效")
+                && alert_lines[0].contains("delegate colab login main"),
+            "unexpected alert line: {:?}",
+            alert_lines
+        );
+
+        // 2. Re-login via `run_login` clears auth failure immediately.
+        let ok_bin = write_mock_script(
+            &dir,
+            "mock-colab-ok",
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+printf 'FRESH_KEYRING_MAIN' > "{keyring}"
+case "${{1:-}}" in
+  usage)
+    printf 'Current balance: 99.50 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n'
+    ;;
+  sessions)
+    printf '[colab] No active sessions found on server.\n'
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+                keyring = keyring_file.display()
+            ),
+        );
+        let _ = run_login(
+            "main",
+            &accounts_dir,
+            &keyring_file,
+            &status_file,
+            Some(&ok_bin),
+            now + 120,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let after_snap = inspect_readonly_path(&status_file, now + 130).expect("status exists");
+        assert!(!after_snap.has_auth_failure(), "re-login must clear auth failure");
+        assert!(after_snap.format_status_alert_lines().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -384,8 +384,17 @@ fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<
             format!(" {base} ")
         }
     };
+    let has_auth_alert = app
+        .snapshot
+        .effective_alerts()
+        .iter()
+        .any(|a| matches!(a.kind.as_str(), "auth_failed" | "colab_auth_failed"));
     let quota_style = if app.tab == ViewTab::Quota {
         active_style
+    } else if has_auth_alert {
+        Style::default()
+            .fg(STATUS_FAILED)
+            .add_modifier(Modifier::BOLD)
     } else if pulse.quota_alert {
         Style::default()
             .fg(STATUS_PENDING)
@@ -6854,6 +6863,25 @@ pub(crate) fn build_colab_detail_lines(
         summary_style,
     )));
 
+    if !colab.auth_failed_accounts.is_empty() {
+        let cmds: Vec<String> = colab
+            .auth_failed_accounts
+            .iter()
+            .map(|id| format!("delegate colab login {id}"))
+            .collect();
+        let warn_txt = format!(
+            "⚠ 登录已失效（{}）· 运行 {}",
+            colab.auth_failed_accounts.join("、"),
+            cmds.join(" / ")
+        );
+        lines.push(Line::from(Span::styled(
+            truncate(&warn_txt, inner_w),
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
     if let Some(ref alert) = colab.idle_alert {
         let reason = format_idle_reason_detail(alert);
         let warn_txt = format!("⚠ 空转告警: {reason} · 按 X 停机");
@@ -7226,6 +7254,22 @@ fn build_compact_colab_column_lines(
             primary()
         },
     ));
+
+    if !colab.auth_failed_accounts.is_empty() {
+        out.push((
+            truncate(
+                &format!(
+                    "⚠ 登录失效({}) · delegate colab login {}",
+                    colab.auth_failed_accounts.join(","),
+                    colab.auth_failed_accounts[0]
+                ),
+                col_w,
+            ),
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if let Some(ref alert) = colab.idle_alert {
         out.push((

@@ -75,6 +75,7 @@ pub struct ColabStatusFile {
     pub rate_per_hr_x100: Option<u64>,
     pub active_assignments: Option<usize>,
     pub sessions: Vec<ColabSession>,
+    pub auth_failed_accounts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +112,7 @@ pub struct ColabState {
     pub stale: bool,
     pub last_error: Option<String>,
     pub idle_alert: Option<ColabIdleAlert>,
+    pub auth_failed_accounts: Vec<String>,
 }
 
 impl ColabState {
@@ -644,12 +646,57 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
         }
     }
 
+    let mut auth_failed_accounts: Vec<String> = Vec::new();
+    if let Some(arr) = obj.get("accounts").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(ao) = item.as_object() else {
+                continue;
+            };
+            let ep = ao
+                .get("authFailedEpoch")
+                .or_else(|| ao.get("auth_failed_epoch"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if ep > 0 {
+                let id = ao
+                    .get("id")
+                    .or_else(|| ao.get("name"))
+                    .or_else(|| ao.get("email"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("account-{}", idx + 1));
+                auth_failed_accounts.push(id);
+            }
+        }
+    }
+    if auth_failed_accounts.is_empty() {
+        let top_ep = obj
+            .get("authFailedEpoch")
+            .or_else(|| obj.get("auth_failed_epoch"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if top_ep > 0 {
+            let id = obj
+                .get("account")
+                .or_else(|| obj.get("accountId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_string();
+            auth_failed_accounts.push(id);
+        }
+    }
+
     // Require at least one recognizable field so arbitrary `{}` isn't treated as valid status.
     if balance_x100.is_none()
         && rate_per_hr_x100.is_none()
         && active_assignments.is_none()
         && sessions.is_empty()
         && updated_at.is_none()
+        && auth_failed_accounts.is_empty()
     {
         return None;
     }
@@ -662,6 +709,7 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
         rate_per_hr_x100,
         active_assignments,
         sessions,
+        auth_failed_accounts,
     })
 }
 
@@ -798,6 +846,10 @@ where
                 stale: false,
                 last_error: None,
                 idle_alert: None,
+                auth_failed_accounts: status_file
+                    .as_ref()
+                    .map(|f| f.auth_failed_accounts.clone())
+                    .unwrap_or_default(),
             }
         }
         Some(Err(err)) => {
@@ -808,6 +860,7 @@ where
                 degraded.stale = true;
                 degraded.last_error = Some(err.message());
                 if let Some(sf) = status_file {
+                    degraded.auth_failed_accounts = sf.auth_failed_accounts;
                     let sf_epoch = sf.updated_at.as_deref().and_then(parse_iso_utc_epoch);
                     let sf_is_newer = match (sf_epoch, prev_state.updated_at_epoch) {
                         (Some(sf_ep), Some(prev_ep)) => sf_ep > prev_ep,
@@ -879,6 +932,7 @@ fn state_from_status_file(
         stale,
         last_error,
         idle_alert: None,
+        auth_failed_accounts: sf.auth_failed_accounts,
     }
 }
 
@@ -965,6 +1019,16 @@ fn merge_sessions(
 /// Format top-bar status capsule text and severity kind.
 pub fn format_colab_capsule(state: &ColabState) -> (ColabCapsuleKind, String) {
     let stale_suffix = if state.stale { " (旧)" } else { "" };
+
+    if !state.auth_failed_accounts.is_empty() && state.idle_alert.is_none() {
+        return (
+            ColabCapsuleKind::IdleAlert,
+            format!(
+                "Colab ⚠ 登录失效({})",
+                state.auth_failed_accounts.join(",")
+            ),
+        );
+    }
 
     if state.active_assignments == 0 {
         let bal = state

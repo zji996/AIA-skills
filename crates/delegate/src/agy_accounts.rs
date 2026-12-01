@@ -90,6 +90,10 @@ const SAME_CYCLE_TOLERANCE_SECS: i64 = 120;
 pub const PASSIVE_SYNTH_RESET_SECS: i64 = 15 * 60;
 pub const REFRESH_FAILURE_BACKOFF_SECS: i64 = 5 * 60;
 pub const DEFAULT_MIN_REFRESH_SECS: i64 = 15 * 60;
+/// Conservative periodic keepalive interval for healthy idle backup slots (6 hours).
+pub const BACKUP_KEEPALIVE_INTERVAL_SECS: i64 = 6 * 3600;
+/// Proactive keepalive lead window before an active access token expires (30 minutes).
+pub const TOKEN_EXPIRY_KEEPALIVE_LEAD_SECS: i64 = 30 * 60;
 pub const YELLOW_FIVE_HOUR_MIN_PCT: f64 = 5.0;
 pub const YELLOW_WEEKLY_MIN_PCT: f64 = 2.0;
 static TEMP_HOME_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -932,6 +936,183 @@ pub fn format_countdown_compact(rem_secs: i64) -> String {
     }
 }
 
+/// Sanitize an auth/quota error string before storing in `agy-quota.json` / `colab-status.json`
+/// or surfacing in snapshots/CLI/TUI/hooks so OAuth tokens and email addresses never leak.
+pub fn sanitize_error_for_storage(raw: &str) -> String {
+    fn is_secret_key(k: &str) -> bool {
+        let lower = k.trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '[' | '(' | ' '));
+        let lower = lower.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "access_token"
+                | "refresh_token"
+                | "id_token"
+                | "token"
+                | "client_secret"
+                | "api_key"
+                | "apikey"
+                | "authorization"
+                | "x-api-key"
+        )
+    }
+
+    fn is_secret_value(v: &str) -> bool {
+        let core = v.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '(' | '[' | '{' | '<' | '>' | '.'
+            )
+        });
+        core.starts_with("ya29.")
+            || core.starts_with("1//")
+            || core.starts_with("eyJ")
+            || core.starts_with("AIza")
+            || core.starts_with("GOCSPX-")
+            || core.starts_with("sk-")
+            || core.starts_with("ghp_")
+            || core.starts_with("gho_")
+    }
+
+    fn sanitize_single_value(val: &str) -> String {
+        let lead_len = val
+            .find(|c: char| !matches!(c, '"' | '\'' | '(' | '[' | '{' | '<'))
+            .unwrap_or(val.len());
+        let tail_start = val
+            .rfind(|c: char| !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '.'))
+            .map(|i| i + val[i..].chars().next().map_or(0, char::len_utf8))
+            .unwrap_or(lead_len);
+        if tail_start <= lead_len {
+            return val.to_string();
+        }
+        let prefix = &val[..lead_len];
+        let core = &val[lead_len..tail_start];
+        let suffix = &val[tail_start..];
+        if is_secret_value(core) {
+            return format!("{prefix}[redacted]{suffix}");
+        }
+        if is_valid_email_token(core) {
+            return format!("{prefix}[redacted-email]{suffix}");
+        }
+        val.to_string()
+    }
+
+    let mut out_words: Vec<String> = Vec::new();
+    let mut redact_next_secret = false;
+    for raw_word in raw.split_whitespace() {
+        if redact_next_secret {
+            redact_next_secret = false;
+            let suffix = raw_word
+                .rfind(|c: char| !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'))
+                .map(|i| &raw_word[i + raw_word[i..].chars().next().map_or(0, char::len_utf8)..])
+                .unwrap_or("");
+            out_words.push(format!("[redacted]{suffix}"));
+            continue;
+        }
+        let lower = raw_word.to_ascii_lowercase();
+        if lower == "bearer" || lower == "bearer:" {
+            redact_next_secret = true;
+            out_words.push(raw_word.to_string());
+            continue;
+        }
+        if let Some(sep_idx) = raw_word.find(['=', ':']) {
+            let key = &raw_word[..sep_idx];
+            let sep = &raw_word[sep_idx..=sep_idx];
+            let val = &raw_word[sep_idx + 1..];
+            if is_secret_key(key) {
+                if val.is_empty() || val.trim_matches(|c: char| matches!(c, '"' | '\'')).is_empty()
+                {
+                    redact_next_secret = true;
+                    out_words.push(format!("{key}{sep}"));
+                } else {
+                    let suffix = val
+                        .rfind(|c: char| !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'))
+                        .map(|i| &val[i + val[i..].chars().next().map_or(0, char::len_utf8)..])
+                        .unwrap_or("");
+                    out_words.push(format!("{key}{sep}[redacted]{suffix}"));
+                }
+                continue;
+            }
+            if !val.is_empty() {
+                let sanitized_val = sanitize_single_value(val);
+                if sanitized_val != val {
+                    out_words.push(format!("{key}{sep}{sanitized_val}"));
+                    continue;
+                }
+            }
+        }
+        out_words.push(sanitize_single_value(raw_word));
+    }
+    clip(&out_words.join(" "), 240)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgyAuthFailure {
+    pub id: String,
+    pub auth_failed_epoch: i64,
+    pub auth_failed_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// Strictly read-only, zero-lock, zero-subprocess scan of `<state>/agy-quota.json`
+/// for any configured agy slot (active or backup) currently in `authFailed` state.
+pub fn detect_auth_failures_in(state_root: &Path) -> Vec<AgyAuthFailure> {
+    let qpath = state_root.join("agy-quota.json");
+    if !qpath.is_file() {
+        return Vec::new();
+    }
+    let cache = json(&qpath);
+    let Some(accts) = cache["accounts"].as_object() else {
+        return Vec::new();
+    };
+    let root = accounts_root();
+    let use_real_accounts = state_root == state_dir() && accounts_meta_path(&root).is_file();
+    let real_state = if use_real_accounts {
+        Some(load_state(&root))
+    } else {
+        None
+    };
+
+    let mut out: Vec<AgyAuthFailure> = Vec::new();
+    let mut keys: Vec<&String> = accts.keys().collect();
+    keys.sort();
+    for id in keys {
+        if let Some(ref st) = real_state {
+            if st["accounts"].get(id).is_none() {
+                continue;
+            }
+        }
+        let acct = &accts[id];
+        let auth_ep = acct["authFailedEpoch"].as_i64().unwrap_or(0);
+        if auth_ep <= 0 {
+            continue;
+        }
+        let fetched_ep = acct["fetchedEpoch"].as_i64().unwrap_or(0);
+        if b(acct, "ok") && fetched_ep > auth_ep {
+            continue;
+        }
+        if use_real_accounts && !slot_is_auth_failed(&slot_dir(&root, id), acct) {
+            continue;
+        }
+        let auth_failed_at = acct["authFailedAt"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let last_error = acct["lastError"]
+            .as_str()
+            .or_else(|| acct["error"].as_str())
+            .filter(|v| !v.trim().is_empty())
+            .map(sanitize_error_for_storage)
+            .filter(|v| !v.is_empty());
+        out.push(AgyAuthFailure {
+            id: id.clone(),
+            auth_failed_epoch: auth_ep,
+            auth_failed_at,
+            last_error,
+        });
+    }
+    out
+}
+
 /// Enrich a cached per-account quota record with live `ageSeconds` and per-entry `resetInSeconds`.
 pub fn enrich_quota_for_snapshot(raw_acct: &Value, now_ep: i64) -> Option<Value> {
     if !raw_acct.is_object() {
@@ -942,10 +1123,20 @@ pub fn enrich_quota_for_snapshot(raw_acct: &Value, now_ep: i64) -> Option<Value>
         .as_i64()
         .or_else(|| iso_epoch(fetched_at))
         .unwrap_or(0);
-    if fetched_at.is_empty() && fetched_ep == 0 {
+    let raw_auth_failed_ep = raw_acct["authFailedEpoch"].as_i64().unwrap_or(0);
+    let auth_failed_at = s(raw_acct, "authFailedAt");
+    let active_auth_failed =
+        raw_auth_failed_ep > 0 && !(b(raw_acct, "ok") && fetched_ep > raw_auth_failed_ep);
+    if fetched_at.is_empty() && fetched_ep == 0 && !active_auth_failed {
         return None;
     }
-    let age_seconds = (now_ep - fetched_ep).max(0);
+    let age_seconds = if fetched_ep > 0 {
+        (now_ep - fetched_ep).max(0)
+    } else if active_auth_failed {
+        (now_ep - raw_auth_failed_ep).max(0)
+    } else {
+        0
+    };
     let entries: Vec<Value> = raw_acct["entries"]
         .as_array()
         .into_iter()
@@ -983,8 +1174,23 @@ pub fn enrich_quota_for_snapshot(raw_acct: &Value, now_ep: i64) -> Option<Value>
     if let Some(at) = raw_acct["mismatchAt"].as_str().filter(|e| !e.is_empty()) {
         out["mismatchAt"] = json!(at);
     }
+    if active_auth_failed {
+        out["authFailedEpoch"] = json!(raw_auth_failed_ep);
+        if !auth_failed_at.is_empty() {
+            out["authFailedAt"] = json!(auth_failed_at);
+        }
+    }
+    if let Some(err) = raw_acct["lastError"].as_str().filter(|e| !e.is_empty()) {
+        let clean = sanitize_error_for_storage(err);
+        if !clean.is_empty() {
+            out["lastError"] = json!(clean);
+        }
+    }
     if let Some(err) = raw_acct["error"].as_str().filter(|e| !e.is_empty()) {
-        out["error"] = json!(err);
+        let clean = sanitize_error_for_storage(err);
+        if !clean.is_empty() {
+            out["error"] = json!(clean);
+        }
     }
     Some(out)
 }
@@ -1544,6 +1750,10 @@ pub struct QuotaRefreshOptions {
     pub failure_backoff_secs: i64,
     pub lock_wait_timeout: Duration,
     pub slot_filter: Option<Vec<String>>,
+    /// When true, also refresh a healthy slot whose local access token is still valid but will
+    /// expire within `TOKEN_EXPIRY_KEEPALIVE_LEAD_SECS` (and hasn't been refreshed in the last
+    /// `DEFAULT_MIN_REFRESH_SECS`).
+    pub check_token_expiry_lead: bool,
 }
 
 impl QuotaRefreshOptions {
@@ -1554,6 +1764,7 @@ impl QuotaRefreshOptions {
             failure_backoff_secs: 0,
             lock_wait_timeout: Duration::from_secs(30),
             slot_filter: None,
+            check_token_expiry_lead: false,
         }
     }
 
@@ -1564,6 +1775,23 @@ impl QuotaRefreshOptions {
             failure_backoff_secs: REFRESH_FAILURE_BACKOFF_SECS,
             lock_wait_timeout: Duration::from_secs(15),
             slot_filter,
+            check_token_expiry_lead: false,
+        }
+    }
+
+    /// Conservative periodic keepalive for idle healthy backup slots (default 6h or before
+    /// imminent token expiry), non-blocking `LOCK_NB` so concurrent launches never stall.
+    pub fn backup_keepalive(
+        keepalive_interval_secs: i64,
+        slot_filter: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            force: false,
+            min_interval_secs: keepalive_interval_secs.max(DEFAULT_MIN_REFRESH_SECS),
+            failure_backoff_secs: REFRESH_FAILURE_BACKOFF_SECS,
+            lock_wait_timeout: Duration::ZERO,
+            slot_filter,
+            check_token_expiry_lead: true,
         }
     }
 }
@@ -1614,10 +1842,16 @@ fn slot_needs_refresh(
     if opts.force {
         return true;
     }
-    if !slot_has_core_token(&slot_dir(root, id)) {
+    let sdir = slot_dir(root, id);
+    if !slot_has_core_token(&sdir) {
         return false;
     }
     let acct = &cache["accounts"][id];
+    // Avoid repeatedly hitting 401 on slots already marked `authFailed` (until re-authenticated
+    // or a newer credential file is synced in).
+    if slot_is_auth_failed(&sdir, acct) {
+        return false;
+    }
     let fetched_ep = acct["fetchedEpoch"].as_i64().unwrap_or(0);
     let last_attempt_ep = acct["lastAttemptEpoch"].as_i64().unwrap_or(0);
     if last_attempt_ep > 0
@@ -1627,6 +1861,13 @@ fn slot_needs_refresh(
         return false;
     }
     if fetched_ep > 0 && now_ep - fetched_ep < opts.min_interval_secs {
+        if opts.check_token_expiry_lead && now_ep - fetched_ep >= DEFAULT_MIN_REFRESH_SECS {
+            if let Some(exp_ep) = slot_token_expiry(&sdir).and_then(|ts| iso_epoch(&ts)) {
+                if exp_ep > now_ep && exp_ep - now_ep <= TOKEN_EXPIRY_KEEPALIVE_LEAD_SECS {
+                    return true;
+                }
+            }
+        }
         return false;
     }
     true
@@ -1788,7 +2029,13 @@ where
                 .unwrap_or_default();
             let prev_fetched_at = s(&prev_acct, "fetchedAt").to_string();
             let prev_fetched_ep = prev_acct["fetchedEpoch"].as_i64().unwrap_or(0);
-            let err_msg = res.error.clone().unwrap_or_else(|| "quota refresh failed".into());
+            let raw_err = res.error.clone().unwrap_or_else(|| "quota refresh failed".into());
+            let err_msg = sanitize_error_for_storage(&raw_err);
+            let err_msg = if err_msg.is_empty() {
+                "quota refresh failed".to_string()
+            } else {
+                err_msg
+            };
             let mut acct_doc = json!({
                 "fetchedAt": prev_fetched_at,
                 "fetchedEpoch": prev_fetched_ep,
@@ -1801,7 +2048,7 @@ where
                 "refreshedCreds": 0,
                 "history": history,
             });
-            if is_auth_failure_error(&err_msg) {
+            if is_auth_failure_error(&raw_err) || is_auth_failure_error(&err_msg) {
                 acct_doc["authFailedAt"] = json!(now_iso);
                 acct_doc["authFailedEpoch"] = json!(now_ep);
             } else if prev_acct["authFailedEpoch"].as_i64().unwrap_or(0) > 0 {
@@ -1919,6 +2166,89 @@ pub fn refresh_stale_quotas(
         agy_bin_opt,
         &QuotaRefreshOptions::auto_stale(min_secs, slot_filter),
     )
+}
+
+/// Find healthy configured slots (optionally excluding `exclude_id`) that are due for
+/// conservative periodic keepalive (`BACKUP_KEEPALIVE_INTERVAL_SECS` or imminent token expiry).
+pub fn find_due_keepalive_slots(
+    root: &Path,
+    state: &Value,
+    cache: &Value,
+    exclude_id: Option<&str>,
+    now_ep: i64,
+    keepalive_interval_secs: i64,
+) -> Vec<String> {
+    let opts = QuotaRefreshOptions::backup_keepalive(keepalive_interval_secs, None);
+    let mut due = Vec::new();
+    if let Some(map) = state["accounts"].as_object() {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for id in keys {
+            if exclude_id.is_some_and(|ex| ex == id.as_str()) {
+                continue;
+            }
+            if slot_needs_refresh(root, cache, id, now_ep, &opts) {
+                due.push(id.clone());
+            }
+        }
+    }
+    due
+}
+
+/// Core testable singleflight keepalive for idle healthy backup slots:
+/// refreshes only slots due under `keepalive_interval_secs` (or imminent token expiry),
+/// skips `authFailed` / missing-token / recently-refreshed slots, writes back refreshed
+/// OAuth credentials under `.lock` + `login_gen`, and marks `authFailedEpoch` on 401.
+#[allow(dead_code)]
+fn refresh_backup_slots_keepalive_in<F, N>(
+    root: &Path,
+    state_root: &Path,
+    exclude_id: Option<&str>,
+    keepalive_interval_secs: i64,
+    now_fn: N,
+    fetch_fn: F,
+) -> Res<Value>
+where
+    F: Fn(&str, &str) -> SlotQuotaFetch + Sync,
+    N: Fn() -> i64 + Sync,
+{
+    let state = load_state(root);
+    let pre_cache = load_quota_cache_in(state_root);
+    let due = find_due_keepalive_slots(
+        root,
+        &state,
+        &pre_cache,
+        exclude_id,
+        now_fn(),
+        keepalive_interval_secs,
+    );
+    if due.is_empty() {
+        return Ok(pre_cache);
+    }
+    let opts = QuotaRefreshOptions::backup_keepalive(keepalive_interval_secs, Some(due));
+    refresh_quotas_singleflight_in(root, state_root, &opts, now_fn, fetch_fn)
+}
+
+/// Spawn a detached background `delegate _agy-keepalive-refresh` so long-idle healthy backup
+/// slots refresh their OAuth tokens asynchronously without delaying session dispatch or
+/// touching active session overlays / prompt caches.
+pub fn spawn_background_keepalive_refresh() {
+    let mut c = Command::new(script());
+    c.arg("_agy-keepalive-refresh")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("DELEGATE_LANE_HELD");
+    group(&mut c);
+    let _ = c.spawn();
+}
+
+/// Hidden detached worker entrypoint: `delegate _agy-keepalive-refresh`.
+/// Uses `LOCK_NB` singleflight lock; exits 0 immediately if another refresh is active.
+pub fn refresh_keepalive_worker_command(_args: &[String]) -> Res<i32> {
+    let opts = QuotaRefreshOptions::backup_keepalive(BACKUP_KEEPALIVE_INTERVAL_SECS, None);
+    let _ = refresh_quotas_singleflight(None, &opts);
+    Ok(0)
 }
 
 type QuotaEntrySig = (String, String, String, i64, String);
@@ -3859,7 +4189,15 @@ fn snapshot_json_opts(
                 "fileCount": files.len(),
                 "source": s(entry, "source"),
             });
-            if let Some(q) = enrich_quota_for_snapshot(&quota_cache["accounts"][id], now_ep) {
+            if let Some(mut q) = enrich_quota_for_snapshot(&quota_cache["accounts"][id], now_ep) {
+                if q["authFailedEpoch"].as_i64().unwrap_or(0) > 0
+                    && !slot_is_auth_failed(&sdir, &quota_cache["accounts"][id])
+                {
+                    if let Some(obj) = q.as_object_mut() {
+                        obj.remove("authFailedEpoch");
+                        obj.remove("authFailedAt");
+                    }
+                }
                 item["quota"] = q;
             }
             if let Some(mc) = build_model_catalog_summary_json(&quota_cache["accounts"][id], now_ep) {
@@ -6687,14 +7025,44 @@ pub fn mark_slot_auth_failed_in(
         });
     acct["authFailedAt"] = json!(now_iso);
     acct["authFailedEpoch"] = json!(now_ep);
-    if !reason.trim().is_empty() {
-        acct["lastError"] = json!(clip(reason.trim(), 240));
+    let clean_reason = sanitize_error_for_storage(reason);
+    if !clean_reason.is_empty() {
+        acct["lastError"] = json!(clean_reason);
+        acct["error"] = json!(clean_reason);
     }
     save_quota_cache_in(state_root, &cache)
 }
 
 pub fn mark_slot_auth_failed(account_id: &str, now_ep: i64, reason: &str) -> Res<()> {
     mark_slot_auth_failed_in(&state_dir(), account_id, now_ep, reason)
+}
+
+/// Atomically clear `authFailedEpoch`, `authFailedAt`, `lastError`, and `error` for a slot
+/// in `<state>/agy-quota.json` (called immediately after successful OAuth re-login).
+pub fn clear_slot_auth_failed_in(state_root: &Path, account_id: &str) -> Res<bool> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return Ok(false);
+    }
+    let _lock = crate::locks::acquire_state(state_root).ok();
+    let mut cache = load_quota_cache_in(state_root);
+    let Some(acct) = cache["accounts"]
+        .as_object_mut()
+        .and_then(|m| m.get_mut(account_id))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for key in ["authFailedEpoch", "authFailedAt", "lastError", "error"] {
+        if acct.remove(key).is_some() {
+            changed = true;
+        }
+    }
+    if changed {
+        save_quota_cache_in(state_root, &cache)?;
+    }
+    Ok(changed)
 }
 
 fn slot_is_auth_failed(sdir: &Path, acct_quota: &Value) -> bool {
@@ -8502,6 +8870,20 @@ impl AgyCredOverlay {
                         let _ = refresh_quotas_singleflight(None, &all_opts);
                     }
                 }
+                // Conservative background keepalive for long-idle healthy backup slots in `auto`
+                // mode when sticky green-tier selection skips refreshing them.
+                let keepalive_cache = load_quota_cache_in(&state_root);
+                let due_backups = find_due_keepalive_slots(
+                    &root,
+                    &pre_state,
+                    &keepalive_cache,
+                    current_id.as_deref(),
+                    epoch() as i64,
+                    BACKUP_KEEPALIVE_INTERVAL_SECS,
+                );
+                if !due_backups.is_empty() {
+                    spawn_background_keepalive_refresh();
+                }
             }
         }
 
@@ -8993,6 +9375,9 @@ fn format_quota_brief(quota: &Value) -> String {
         } else {
             format!(" quota[{IDENTITY_MISMATCH_MSG} · {age}]")
         };
+    }
+    if quota["authFailedEpoch"].as_i64().unwrap_or(0) > 0 && !b(quota, "ok") {
+        return " quota[⚠登录已失效]".to_string();
     }
     if !b(quota, "ok") {
         let err = s(quota, "error");
@@ -9738,6 +10123,7 @@ fn cmd_add(args: &[String]) -> Res<i32> {
         json_out,
         "delegate agy account add",
     )?;
+    let _ = clear_slot_auth_failed_in(&state_dir(), &cap.id);
 
     if json_out {
         println!(
@@ -9809,17 +10195,19 @@ fn cmd_login(args: &[String]) -> Res<i32> {
             .map(str::to_string);
 
         let mut rows: Vec<Value> = Vec::new();
+        let quota_cache = load_quota_cache();
         if let Some(map) = state["accounts"].as_object() {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             for id in keys {
                 let entry = &map[id];
+                let sdir = slot_dir(&root, id);
                 let email = {
                     let stored = s(entry, "email");
                     if !stored.is_empty() {
                         stored.to_string()
                     } else {
-                        slot_email(&slot_dir(&root, id)).unwrap_or_default()
+                        slot_email(&sdir).unwrap_or_default()
                     }
                 };
                 let masked = if email.is_empty() {
@@ -9829,11 +10217,13 @@ fn cmd_login(args: &[String]) -> Res<i32> {
                 };
                 let is_live = live_slot_id.as_deref() == Some(id.as_str());
                 let is_delegate_selected = !is_auto && active_id.as_deref() == Some(id.as_str());
+                let is_auth_failed = slot_is_auth_failed(&sdir, &quota_cache["accounts"][id]);
                 rows.push(json!({
                     "id": id,
                     "maskedEmail": masked,
                     "isLive": is_live,
                     "isDelegateSelected": is_delegate_selected,
+                    "authFailed": is_auth_failed,
                 }));
             }
         }
@@ -9880,6 +10270,9 @@ fn cmd_login(args: &[String]) -> Res<i32> {
                 if b(r, "isDelegateSelected") {
                     tags.push("委派选中");
                 }
+                if b(r, "authFailed") {
+                    tags.push("⚠ 登录已失效");
+                }
                 let tag_str = if tags.is_empty() {
                     String::new()
                 } else {
@@ -9922,9 +10315,12 @@ fn cmd_login(args: &[String]) -> Res<i32> {
     let pre_state = load_state(&root);
     let slot_exists = pre_state["accounts"].get(target_id).is_some();
     let target_slot = slot_dir(&root, target_id);
+    let pre_quota_cache = load_quota_cache();
+    let auth_failed_reauth = slot_exists
+        && slot_is_auth_failed(&target_slot, &pre_quota_cache["accounts"][target_id]);
     let mut did_oauth = false;
 
-    if !slot_exists || reauth {
+    if !slot_exists || reauth || auth_failed_reauth {
         let agy_bin = resolve_agy_bin(value(&kv, "--agy-bin"))?;
         let label_opt = value(&kv, "--label");
         let mut login_args: Vec<String> = kv
@@ -9944,6 +10340,7 @@ fn cmd_login(args: &[String]) -> Res<i32> {
             json_out,
             "delegate agy login",
         )?;
+        let _ = clear_slot_auth_failed_in(&state_dir(), target_id);
         did_oauth = true;
 
         // Re-check bare agy processes before writing ~/.gemini in case one started during OAuth.
@@ -15362,5 +15759,230 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             format_bare_agy_running_error(&[p1, p2]),
             "本机 agy 正在运行：pid 12345（??:?? 启动）、pid 67890（??:?? 启动）。它刷新令牌时会把登录写回原账号，请先退出它；确需继续用 --force。"
         );
+    }
+
+    #[test]
+    fn sanitize_error_for_storage_redacts_tokens_and_emails() {
+        let raw = "HTTP 401 Unauthorized: invalid_grant for alice.smith@example.com Bearer ya29.SECRET_ACCESS_123 refresh_token=1//SECRET_REF_456 jwt=eyJhbGciOiJSUzI1NiJ9.payload.sig";
+        let clean = sanitize_error_for_storage(raw);
+        assert!(is_auth_failure_error(&clean), "must remain recognizable as auth failure: {clean}");
+        assert!(!clean.contains("alice.smith@example.com"), "leaked email: {clean}");
+        assert!(!clean.contains("ya29.SECRET_ACCESS_123"), "leaked access token: {clean}");
+        assert!(!clean.contains("1//SECRET_REF_456"), "leaked refresh token: {clean}");
+        assert!(!clean.contains("eyJhbGciOiJSUzI1NiJ9"), "leaked jwt: {clean}");
+        assert!(clean.contains("[redacted]"), "expected redaction marker: {clean}");
+        assert!(clean.contains("[redacted-email]"), "expected email redaction: {clean}");
+    }
+
+    #[test]
+    fn backup_keepalive_refreshes_idle_slot_writes_token_respects_login_gen_and_marks_401() {
+        let base = TempHome::create().unwrap();
+        let root = base.path.join("agy-accounts");
+        let state_root = base.path.join("state");
+        fs::create_dir_all(&state_root).unwrap();
+
+        let primary_slot = slot_dir(&root, "primary");
+        let backup_slot = slot_dir(&root, "guimondbuchinsky");
+        ensure_dir_mode(&primary_slot, 0o700).unwrap();
+        ensure_dir_mode(&backup_slot, 0o700).unwrap();
+        write_secret_0600(
+            &primary_slot.join("antigravity-cli-oauth-token"),
+            &make_test_token_json("primary@example.test", "PRI-V1", "2026-11-25T10:00:00Z"),
+            true,
+        )
+        .unwrap();
+        write_secret_0600(
+            &backup_slot.join("antigravity-cli-oauth-token"),
+            &make_test_token_json("backup@example.test", "BKP-V1", "2026-11-25T10:00:00Z"),
+            true,
+        )
+        .unwrap();
+        save_state(
+            &root,
+            &json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "active": "primary",
+                "mode": "auto",
+                "accounts": {
+                    "primary": {"id": "primary", "email": "primary@example.test", "loginGen": 1},
+                    "guimondbuchinsky": {"id": "guimondbuchinsky", "email": "backup@example.test", "loginGen": 1}
+                }
+            }),
+        )
+        .unwrap();
+
+        // Use a timestamp strictly after the freshly written slot token file's mtime.
+        let now_ep = epoch() as i64 + 60;
+        // Seed quota cache: primary is fresh (10m ago), backup is stale (>6h ago).
+        save_quota_cache_in(
+            &state_root,
+            &json!({
+                "schemaVersion": QUOTA_CACHE_SCHEMA_VERSION,
+                "updatedEpoch": now_ep - 600,
+                "accounts": {
+                    "primary": {
+                        "fetchedAt": format_epoch(now_ep - 600, false, "%Y-%m-%dT%H:%M:%SZ"),
+                        "fetchedEpoch": now_ep - 600,
+                        "ok": true,
+                        "entries": []
+                    },
+                    "guimondbuchinsky": {
+                        "fetchedAt": format_epoch(now_ep - 7 * 3600, false, "%Y-%m-%dT%H:%M:%SZ"),
+                        "fetchedEpoch": now_ep - 7 * 3600,
+                        "ok": true,
+                        "entries": []
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let cli_cf = CRED_FILES
+            .iter()
+            .find(|c| c.slot_name == "antigravity-cli-oauth-token")
+            .unwrap();
+
+        // 1. Keepalive refreshes ONLY the idle backup slot and writes back refreshed credentials
+        //    under the `login_gen` guard (preserving refresh_token).
+        let fetched_ids = std::sync::Mutex::new(Vec::<String>::new());
+        let cache_after = refresh_backup_slots_keepalive_in(
+            &root,
+            &state_root,
+            Some("primary"),
+            BACKUP_KEEPALIVE_INTERVAL_SECS,
+            || now_ep,
+            |id, email| {
+                fetched_ids.lock().unwrap().push(id.to_string());
+                // Simulate isolated fetch writing refreshed token back under `login_gen` guard.
+                let start_gen = slot_login_gen(&load_state(&root), id);
+                let refreshed_bytes = serde_json::to_vec_pretty(&json!({
+                    "auth_method": "consumer",
+                    "id_token_email": email,
+                    "token": {
+                        "access_token": "BKP-V2-KEEPALIVE",
+                        "refresh_token": "",
+                        "expiry": "2026-11-25T16:00:00Z",
+                        "token_type": "Bearer"
+                    }
+                }))
+                .unwrap();
+                let dst = slot_dir(&root, id).join(cli_cf.slot_name);
+                let mut refreshed_creds = 0;
+                if slot_login_gen(&load_state(&root), id) == start_gen {
+                    if let Some(merged) =
+                        prepare_slot_file_writeback(cli_cf, &dst, &refreshed_bytes, email)
+                    {
+                        write_secret_0600(&dst, &merged, true).unwrap();
+                        refreshed_creds = 1;
+                    }
+                }
+                SlotQuotaFetch {
+                    id: id.to_string(),
+                    ok: true,
+                    identity_mismatch: false,
+                    expected_email: email.to_string(),
+                    observed_email: String::new(),
+                    error: None,
+                    parsed: ParsedAgyUsage::default(),
+                    refreshed_creds,
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(*fetched_ids.lock().unwrap(), vec!["guimondbuchinsky".to_string()]);
+        assert_eq!(cache_after["accounts"]["guimondbuchinsky"]["refreshedCreds"], 1);
+        let bkp_tok: Value = serde_json::from_slice(
+            &fs::read(backup_slot.join("antigravity-cli-oauth-token")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bkp_tok["token"]["access_token"], "BKP-V2-KEEPALIVE");
+        assert_eq!(bkp_tok["token"]["refresh_token"], "REF-BKP-V1");
+
+        // 2. Immediately running keepalive again is a no-op (backup is now fresh within 6h).
+        let fetched_again = std::sync::Mutex::new(Vec::<String>::new());
+        let _ = refresh_backup_slots_keepalive_in(
+            &root,
+            &state_root,
+            Some("primary"),
+            BACKUP_KEEPALIVE_INTERVAL_SECS,
+            || now_ep + 3600,
+            |id, email| {
+                fetched_again.lock().unwrap().push(id.to_string());
+                SlotQuotaFetch::error_result(id, email, "should not run".into())
+            },
+        )
+        .unwrap();
+        assert!(fetched_again.lock().unwrap().is_empty());
+
+        // 3. When backup hits 401 on a later keepalive, `authFailedEpoch` + sanitized `lastError`
+        //    are recorded, `enrich_quota_for_snapshot` exposes them even with `fetchedEpoch == 0`,
+        //    and non-force refresh stops hammering the dead slot.
+        let later_ep = now_ep + 8 * 3600;
+        // Simulate first-time 401 (clear prior fetchedEpoch to verify L945 bug is fixed).
+        save_quota_cache_in(&state_root, &json!({"schemaVersion": 1, "accounts": {}})).unwrap();
+        let cache_401 = refresh_backup_slots_keepalive_in(
+            &root,
+            &state_root,
+            Some("primary"),
+            BACKUP_KEEPALIVE_INTERVAL_SECS,
+            || later_ep,
+            |id, email| {
+                SlotQuotaFetch::error_result(
+                    id,
+                    email,
+                    "HTTP 401 Unauthorized: invalid_grant for backup@example.test Bearer ya29.LEAKED_SECRET".into(),
+                )
+            },
+        )
+        .unwrap();
+        let acct_401 = &cache_401["accounts"]["guimondbuchinsky"];
+        assert_eq!(acct_401["authFailedEpoch"].as_i64(), Some(later_ep));
+        let last_err = acct_401["lastError"].as_str().unwrap_or("");
+        assert!(!last_err.contains("backup@example.test"), "leaked email: {last_err}");
+        assert!(!last_err.contains("ya29.LEAKED_SECRET"), "leaked token: {last_err}");
+
+        let enriched = enrich_quota_for_snapshot(acct_401, later_ep + 60)
+            .expect("authFailed slot with fetchedEpoch==0 must still be enriched");
+        assert_eq!(enriched["authFailedEpoch"].as_i64(), Some(later_ep));
+        assert!(enriched["lastError"].as_str().is_some());
+
+        let failures = detect_auth_failures_in(&state_root);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].id, "guimondbuchinsky");
+
+        // Non-force refresh skips already-authFailed slot (no repeated 401 spam).
+        let opts = QuotaRefreshOptions::auto_stale(60, None);
+        assert!(
+            !slot_needs_refresh(&root, &cache_401, "guimondbuchinsky", later_ep + 3600, &opts),
+            "already-authFailed slot must be skipped on non-force refresh"
+        );
+
+        // 4a. Clearing after re-login immediately removes auth failure state.
+        assert!(clear_slot_auth_failed_in(&state_root, "guimondbuchinsky").unwrap());
+        assert!(detect_auth_failures_in(&state_root).is_empty());
+
+        // 4b. Re-marking auth failed, then forced refresh succeeding also self-heals.
+        mark_slot_auth_failed_in(&state_root, "guimondbuchinsky", later_ep + 100, "401 invalid_grant")
+            .unwrap();
+        assert_eq!(detect_auth_failures_in(&state_root).len(), 1);
+        let healed = refresh_quotas_singleflight_in(
+            &root,
+            &state_root,
+            &QuotaRefreshOptions::forced(),
+            || later_ep + 200,
+            |id, email| SlotQuotaFetch {
+                id: id.to_string(),
+                ok: true,
+                identity_mismatch: false,
+                expected_email: email.to_string(),
+                observed_email: String::new(),
+                error: None,
+                parsed: ParsedAgyUsage::default(),
+                refreshed_creds: 0,
+            },
+        )
+        .unwrap();
+        assert!(healed["accounts"]["guimondbuchinsky"].get("authFailedEpoch").is_none());
+        assert!(detect_auth_failures_in(&state_root).is_empty());
     }
 }

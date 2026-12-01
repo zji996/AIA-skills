@@ -1116,7 +1116,17 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(Span::styled(truncate(&head, inner_w), head_style)));
 
             if let Some(q) = &acct.quota {
-                if q.identity_mismatch {
+                if q.is_auth_failed() {
+                    lines.push(Line::from(Span::styled(
+                        truncate(
+                            &format!("  ⚠ 登录已失效 · 运行 delegate agy login {}", acct.id),
+                            inner_w,
+                        ),
+                        Style::default()
+                            .fg(STATUS_FAILED)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                } else if q.identity_mismatch {
                     lines.push(Line::from(Span::styled(
                         truncate("  ⚠ 身份不符，未更新（按 3 核对）", inner_w),
                         Style::default().fg(STATUS_PENDING),
@@ -1160,6 +1170,26 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
         }
         if sorted.len() > 1 {
             lines.push(build_backup_accounts_compact_line(app, &sorted[1..], inner_w));
+        }
+        // Surface pulse-computed auth_failed / colab_auth_failed alerts right inside the Overview
+        // quota card so expired backups or Colab logins stay visible even when backups are folded.
+        let primary_already_shown = sorted.first().is_some_and(|a| a.is_auth_failed())
+            && sorted.iter().filter(|a| a.is_auth_failed()).count() == 1;
+        for alert in app
+            .snapshot
+            .effective_alerts()
+            .into_iter()
+            .filter(|a| matches!(a.kind.as_str(), "auth_failed" | "colab_auth_failed"))
+        {
+            if alert.kind == "auth_failed" && primary_already_shown {
+                continue;
+            }
+            lines.push(Line::from(Span::styled(
+                truncate(&format!("⚠ [{}] {}", alert.label, alert.message), inner_w),
+                Style::default()
+                    .fg(STATUS_FAILED)
+                    .add_modifier(Modifier::BOLD),
+            )));
         }
     }
 
@@ -1222,7 +1252,9 @@ fn build_backup_accounts_compact_line(
             .next()
             .unwrap_or(&disp);
         let (chip, color) = if let Some(q) = &acct.quota {
-            if q.identity_mismatch {
+            if q.is_auth_failed() {
+                (format!("{} ⚠掉登录", acct.id), STATUS_FAILED)
+            } else if q.identity_mismatch {
                 (format!("{short_id} ⚠"), STATUS_PENDING)
             } else if q.ok && !q.entries.is_empty() {
                 let entry = q
@@ -1315,6 +1347,7 @@ fn select_visible_line_stats_repos<'a>(
     shown
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_compact_repo_line(
     label: Option<(&str, usize)>,
     counts: &TotalLineCounts,

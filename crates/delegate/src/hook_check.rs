@@ -2691,6 +2691,70 @@ fn save_work_remind(state: &Path, remind_map: &BTreeMap<String, BTreeMap<String,
     let _ = write_json(state.join("work-remind.json"), &Value::Object(root));
 }
 
+fn load_auth_remind(state: &Path) -> BTreeMap<String, BTreeMap<String, i64>> {
+    let doc = json(state.join("auth-remind.json"));
+    let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    let Some(map) = doc.as_object() else {
+        return out;
+    };
+    for (k, v) in map {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(inner) = v.as_object() {
+            let mut per_caller = BTreeMap::new();
+            for (ck, cv) in inner {
+                let c = ck.trim();
+                if c.is_empty() {
+                    continue;
+                }
+                if let Some(ts) = parse_remind_ts(cv) {
+                    per_caller.insert(c.to_string(), ts);
+                }
+            }
+            if !per_caller.is_empty() {
+                out.insert(key.to_string(), per_caller);
+            }
+        }
+    }
+    out
+}
+
+fn save_auth_remind(state: &Path, remind_map: &BTreeMap<String, BTreeMap<String, i64>>, now: i64) {
+    let _ = fs::create_dir_all(state);
+    let cutoff = now - 30 * 86_400;
+    let mut root = serde_json::Map::new();
+    for (key, per_caller) in remind_map {
+        let mut inner = serde_json::Map::new();
+        for (ck, &ts) in per_caller {
+            if ts >= cutoff {
+                inner.insert(
+                    ck.clone(),
+                    json!(format_epoch(ts, false, "%Y-%m-%dT%H:%M:%SZ")),
+                );
+            }
+        }
+        if !inner.is_empty() {
+            root.insert(key.clone(), Value::Object(inner));
+        }
+    }
+    let _ = write_json(state.join("auth-remind.json"), &Value::Object(root));
+}
+
+fn reconcile_auth_remind(state: &Path, active_keys: &BTreeSet<String>, now: i64) {
+    let path = state.join("auth-remind.json");
+    if !path.is_file() {
+        return;
+    }
+    let mut remind_map = load_auth_remind(state);
+    let before = remind_map.len();
+    remind_map.retain(|k, _| active_keys.contains(k));
+    if remind_map.len() != before {
+        save_auth_remind(state, &remind_map, now);
+    }
+}
+
 fn append_stop_log(state: &Path, rec: Value, now: i64) {
     let _ = fs::create_dir_all(state);
     let path = state.join("stop-hook.jsonl");
@@ -2906,6 +2970,14 @@ enum TemplateKind {
         session: Option<String>,
         reason: String,
     },
+    AuthFailed {
+        provider: String,
+        account: String,
+        login_cmd: String,
+        reason: String,
+        auth_failed_epoch: i64,
+        dedup_key: String,
+    },
     TableAlert {
         table_id: String,
         table_title: String,
@@ -3056,6 +3128,7 @@ impl PendingItem {
             TemplateKind::ColabIdle { session, .. } => {
                 crate::colab::colab_stop_command(session.as_deref())
             }
+            TemplateKind::AuthFailed { login_cmd, .. } => format!("`{login_cmd}`"),
             TemplateKind::TableAlert { next, .. } => {
                 let cmd = repo_prefix_cmd(self.repo_root.as_deref(), self.is_current, next);
                 format!("`{cmd}`")
@@ -3209,6 +3282,21 @@ impl PendingItem {
                     "[Colab 空转] {gpu} 空转 {idle_mins}m ({rate} CU/h){detail} · 下一步：{next}{more}"
                 )
             }
+            TemplateKind::AuthFailed {
+                provider,
+                account,
+                reason,
+                ..
+            } => {
+                let detail = if reason.is_empty() || reason == "登录已失效" {
+                    String::new()
+                } else {
+                    format!("（{reason}）")
+                };
+                format!(
+                    "[账号登录失效] {provider} 账号 {account} 登录已失效{detail}。下一步：{next}{more}"
+                )
+            }
             TemplateKind::TableAlert {
                 table_id,
                 table_title,
@@ -3297,6 +3385,21 @@ impl PendingItem {
             if let Some(sess) = session {
                 obj["session"] = json!(sess);
             }
+        }
+        if let TemplateKind::AuthFailed {
+            provider,
+            account,
+            login_cmd,
+            auth_failed_epoch,
+            dedup_key,
+            ..
+        } = &self.template
+        {
+            obj["provider"] = json!(provider);
+            obj["account"] = json!(account);
+            obj["loginCommand"] = json!(login_cmd);
+            obj["authFailedEpoch"] = json!(auth_failed_epoch);
+            obj["dedupKey"] = json!(dedup_key);
         }
         if let TemplateKind::TableAlert {
             table_id,
@@ -3451,6 +3554,7 @@ struct EvalOutput {
     table_warnings: Vec<Value>,
     fresh_table_keys: BTreeSet<String>,
     active_table_alert_keys: BTreeSet<String>,
+    active_auth_fail_keys: BTreeSet<String>,
 }
 
 /// Whether `caller_id` has actually used delegate in the current repo (recorded in
@@ -4767,8 +4871,9 @@ fn evaluate_core(
     //     Tier 0: burning remote GPU credits while idle (dead PID / stale
     //     log > 5m / orphan assignment > 2m). Missing file is silently skipped.
     // ------------------------------------------------------------------
-    if let Some(colab_snap) = crate::colab::inspect_readonly_in(cache, now) {
-        for alert in colab_snap.idle_alerts {
+    let colab_snap_opt = crate::colab::inspect_readonly_in(cache, now);
+    if let Some(ref colab_snap) = colab_snap_opt {
+        for alert in &colab_snap.idle_alerts {
             let rate_str = alert.format_rate();
             let target_id = alert
                 .session
@@ -4794,13 +4899,114 @@ fn evaluate_core(
                 status_text: alert.reason_text.clone(),
                 work_id_for_cooldown: None,
                 template: TemplateKind::ColabIdle {
-                    gpu: alert.gpu,
+                    gpu: alert.gpu.clone(),
                     idle_mins: alert.idle_mins,
                     rate: rate_str,
-                    session: alert.session,
-                    reason: alert.reason_text,
+                    session: alert.session.clone(),
+                    reason: alert.reason_text.clone(),
                 },
             });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 5b-auth. Account login-expired guard (`agy` + `colab`, read-only).
+    //     Reports each newly expired account (`<provider>:<id>:<authFailedEpoch>`)
+    //     once per Stop Hook caller (`auth-remind.json` dedup) and always in
+    //     `hook pending`; automatically disappears once re-login clears `authFailedEpoch`.
+    // ------------------------------------------------------------------
+    let mut active_auth_fail_keys: BTreeSet<String> = BTreeSet::new();
+    {
+        let auth_remind = if mode == EvalMode::Check {
+            load_auth_remind(state)
+        } else {
+            BTreeMap::new()
+        };
+        for af in crate::agy_accounts::detect_auth_failures_in(state) {
+            let dedup_key = format!("agy:{}:{}", af.id, af.auth_failed_epoch);
+            active_auth_fail_keys.insert(dedup_key.clone());
+            if mode == EvalMode::Check
+                && auth_remind
+                    .get(&dedup_key)
+                    .and_then(|m| m.get(caller_key))
+                    .is_some()
+            {
+                continue;
+            }
+            let login_cmd = format!("delegate agy login {}", af.id);
+            let reason = af
+                .last_error
+                .unwrap_or_else(|| "登录已失效".to_string());
+            let wait_secs = (now - af.auth_failed_epoch).max(0);
+            out_items.push(PendingItem {
+                priority_tier: 0,
+                stall_score: u64::MAX / 4,
+                blocked_downstream: Vec::new(),
+                wait_secs,
+                is_orphan: false,
+                hook_kind: "auth_failed",
+                category: "auth_failed",
+                category_label: "账号登录失效",
+                target_id: format!("agy:{}", af.id),
+                display_name: format!("agy 账号 {}", af.id),
+                repo_root: None,
+                is_current: true,
+                status_text: "登录已失效".to_string(),
+                work_id_for_cooldown: None,
+                template: TemplateKind::AuthFailed {
+                    provider: "agy".to_string(),
+                    account: af.id,
+                    login_cmd,
+                    reason,
+                    auth_failed_epoch: af.auth_failed_epoch,
+                    dedup_key,
+                },
+            });
+        }
+        if let Some(ref colab_snap) = colab_snap_opt {
+            for af in &colab_snap.auth_failures {
+                let acct = af.display_account().to_string();
+                let dedup_key = format!("colab:{acct}:{}", af.auth_failed_epoch);
+                active_auth_fail_keys.insert(dedup_key.clone());
+                if mode == EvalMode::Check
+                    && auth_remind
+                        .get(&dedup_key)
+                        .and_then(|m| m.get(caller_key))
+                        .is_some()
+                {
+                    continue;
+                }
+                let login_cmd = af.login_command();
+                let reason = af
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "登录已失效".to_string());
+                let wait_secs = (now - af.auth_failed_epoch).max(0);
+                out_items.push(PendingItem {
+                    priority_tier: 0,
+                    stall_score: u64::MAX / 4,
+                    blocked_downstream: Vec::new(),
+                    wait_secs,
+                    is_orphan: false,
+                    hook_kind: "auth_failed",
+                    category: "auth_failed",
+                    category_label: "账号登录失效",
+                    target_id: format!("colab:{acct}"),
+                    display_name: format!("Colab 账号 {acct}"),
+                    repo_root: None,
+                    is_current: true,
+                    status_text: "登录已失效".to_string(),
+                    work_id_for_cooldown: None,
+                    template: TemplateKind::AuthFailed {
+                        provider: "colab".to_string(),
+                        account: acct,
+                        login_cmd,
+                        reason,
+                        auth_failed_epoch: af.auth_failed_epoch,
+                        dedup_key,
+                    },
+                });
+            }
         }
     }
 
@@ -5017,6 +5223,7 @@ fn evaluate_core(
         table_warnings,
         fresh_table_keys,
         active_table_alert_keys,
+        active_auth_fail_keys,
     }
 }
 
@@ -5761,6 +5968,7 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
         }
     }
     let out = evaluate_core(&state, &cache, &payload, &cwd, now, EvalMode::Check);
+    reconcile_auth_remind(&state, &out.active_auth_fail_keys, now);
     if !out.fresh_table_keys.is_empty() {
         let mut table_remind = crate::tables::TableRemindState::load(&state);
         table_remind.reconcile_disappeared_alerts(
@@ -5848,6 +6056,19 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
         };
         table_remind.record_reminded(cooldown_key, caller_key, now);
         let _ = table_remind.save(&state, now);
+    }
+    if let TemplateKind::AuthFailed { ref dedup_key, .. } = top.template {
+        let mut remind_map = load_auth_remind(&state);
+        let caller_key = if out.caller_id.is_empty() {
+            "default".to_string()
+        } else {
+            out.caller_id.clone()
+        };
+        remind_map
+            .entry(dedup_key.clone())
+            .or_default()
+            .insert(caller_key, now);
+        save_auth_remind(&state, &remind_map, now);
     }
 
     if format == HookFormat::Agy {
@@ -8255,6 +8476,157 @@ mod tests {
             .items
             .iter()
             .any(|i| i.target_id == "table:gpu-queue:8.18-idle-p0"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_failed_hook_reports_once_with_dedup_and_clears_after_relogin() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-hook-auth-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let now = 1_770_030_000i64;
+        let auth_ep = now - 120;
+        write_json(
+            state.join("agy-quota.json"),
+            &json!({
+                "schemaVersion": 1,
+                "accounts": {
+                    "primary": {
+                        "fetchedEpoch": now - 60,
+                        "ok": true,
+                        "entries": []
+                    },
+                    "guimondbuchinsky": {
+                        "fetchedAt": "",
+                        "fetchedEpoch": 0,
+                        "ok": false,
+                        "authFailedEpoch": auth_ep,
+                        "authFailedAt": format_epoch(auth_ep, false, "%Y-%m-%dT%H:%M:%SZ"),
+                        "lastError": "HTTP 401 Unauthorized: invalid_grant"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        write_json(
+            cache.join("colab-status.json"),
+            &json!({
+                "schemaVersion": 1,
+                "account": "colab-main",
+                "accounts": [
+                    {
+                        "id": "colab-main",
+                        "active": true,
+                        "balance": 50.0,
+                        "usageRate": 0.0,
+                        "activeAssignments": 0,
+                        "authFailedEpoch": auth_ep + 10,
+                        "authFailedAt": format_epoch(auth_ep + 10, false, "%Y-%m-%dT%H:%M:%SZ"),
+                        "lastError": "401 unauthorized"
+                    }
+                ],
+                "sessions": []
+            }),
+        )
+        .unwrap();
+
+        let cwd = repo.to_string_lossy().to_string();
+        let payload = json!({
+            "cwd": cwd,
+            "session_id": "ctrl-auth-1"
+        });
+
+        // 1. Both agy backup and Colab auth failures appear in EvalMode::Check and EvalMode::Pending.
+        let out1 = evaluate_core(&state, &cache, &payload, &cwd, now, EvalMode::Check);
+        let agy_item = out1
+            .items
+            .iter()
+            .find(|i| i.target_id == "agy:guimondbuchinsky")
+            .expect("agy auth_failed item expected");
+        assert_eq!(agy_item.category, "auth_failed");
+        let agy_reason = agy_item.format_block_reason(0, HookFormat::Claude);
+        assert!(
+            agy_reason.contains("guimondbuchinsky")
+                && agy_reason.contains("delegate agy login guimondbuchinsky"),
+            "unexpected agy block reason: {agy_reason}"
+        );
+        let colab_item = out1
+            .items
+            .iter()
+            .find(|i| i.target_id == "colab:colab-main")
+            .expect("colab auth_failed item expected");
+        let colab_reason = colab_item.format_block_reason(0, HookFormat::Claude);
+        assert!(
+            colab_reason.contains("colab-main")
+                && colab_reason.contains("delegate colab login colab-main"),
+            "unexpected colab block reason: {colab_reason}"
+        );
+
+        // 2. Recording dedup key in auth-remind.json suppresses repeated Stop Hook blocks for same
+        //    authFailedEpoch, while `hook pending` still shows it until resolved.
+        let mut remind_map = load_auth_remind(&state);
+        remind_map
+            .entry(format!("agy:guimondbuchinsky:{auth_ep}"))
+            .or_default()
+            .insert("ctrl-auth-1".to_string(), now);
+        save_auth_remind(&state, &remind_map, now);
+
+        let out2 = evaluate_core(&state, &cache, &payload, &cwd, now + 30, EvalMode::Check);
+        assert!(
+            !out2.items.iter().any(|i| i.target_id == "agy:guimondbuchinsky"),
+            "already-reminded auth_failed must be deduplicated in EvalMode::Check"
+        );
+        let out_pending =
+            evaluate_core(&state, &cache, &payload, &cwd, now + 30, EvalMode::Pending);
+        assert!(
+            out_pending
+                .items
+                .iter()
+                .any(|i| i.target_id == "agy:guimondbuchinsky"),
+            "unresolved auth_failed must stay visible in EvalMode::Pending"
+        );
+
+        // 3. Clearing authFailedEpoch (re-login) removes items from BOTH Check and Pending and prunes remind file.
+        crate::agy_accounts::clear_slot_auth_failed_in(&state, "guimondbuchinsky").unwrap();
+        write_json(
+            cache.join("colab-status.json"),
+            &json!({
+                "schemaVersion": 1,
+                "account": "colab-main",
+                "accounts": [
+                    {
+                        "id": "colab-main",
+                        "active": true,
+                        "balance": 50.0,
+                        "usageRate": 0.0,
+                        "activeAssignments": 0
+                    }
+                ],
+                "sessions": []
+            }),
+        )
+        .unwrap();
+
+        let out3 = evaluate_core(&state, &cache, &payload, &cwd, now + 60, EvalMode::Check);
+        reconcile_auth_remind(&state, &out3.active_auth_fail_keys, now + 60);
+        assert!(!out3.items.iter().any(|i| i.category == "auth_failed"));
+        let out3_pending =
+            evaluate_core(&state, &cache, &payload, &cwd, now + 60, EvalMode::Pending);
+        assert!(!out3_pending.items.iter().any(|i| i.category == "auth_failed"));
+        assert!(load_auth_remind(&state).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

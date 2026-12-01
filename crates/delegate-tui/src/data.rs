@@ -570,7 +570,10 @@ pub fn parse_snapshot_json(
         return Err("snapshot json: expected object".to_string());
     }
 
-    let generated_epoch = doc["generatedAt"].as_str().and_then(parse_iso_utc_epoch);
+    let generated_epoch = doc["generatedAt"]
+        .as_str()
+        .and_then(parse_iso_utc_epoch)
+        .or_else(|| doc["generatedEpoch"].as_i64());
     let mut groups = Vec::new();
     if let Some(repos) = doc["repos"].as_array() {
         for r in repos {
@@ -4167,7 +4170,21 @@ fn parse_real_quota(v: &Value) -> Option<AccountRealQuota> {
         .unwrap_or("")
         .to_string();
     let fetched_epoch = v.get("fetchedEpoch").and_then(Value::as_i64).unwrap_or(0);
-    if fetched_at.is_empty() && fetched_epoch == 0 {
+    let auth_failed_epoch = v
+        .get("authFailedEpoch")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let auth_failed_at = v
+        .get("authFailedAt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(single_line);
+    let last_error = v
+        .get("lastError")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(single_line);
+    if fetched_at.is_empty() && fetched_epoch == 0 && auth_failed_epoch <= 0 {
         return None;
     }
     let age_seconds = v.get("ageSeconds").and_then(Value::as_u64).unwrap_or(0);
@@ -4219,6 +4236,9 @@ fn parse_real_quota(v: &Value) -> Option<AccountRealQuota> {
         age_seconds,
         ok,
         identity_mismatch,
+        auth_failed_epoch,
+        auth_failed_at,
+        last_error,
         error,
         entries,
         unknown_lines,
@@ -4550,7 +4570,7 @@ fn normalize_alert_for_4_tabs(kind: &str, raw_target_tab: u8, raw_message: Strin
             }
             (2, msg)
         }
-        "quota_drift" | "quota_depletion" | "quota_low" => {
+        "quota_drift" | "quota_depletion" | "quota_low" | "auth_failed" | "colab_auth_failed" => {
             let msg = raw_message.replace("→ 按 4 核对", "→ 按 3 核对");
             (3, msg)
         }

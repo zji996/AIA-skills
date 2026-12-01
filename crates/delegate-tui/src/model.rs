@@ -1983,9 +1983,18 @@ pub struct AccountRealQuota {
     pub age_seconds: u64,
     pub ok: bool,
     pub identity_mismatch: bool,
+    pub auth_failed_epoch: i64,
+    pub auth_failed_at: Option<String>,
+    pub last_error: Option<String>,
     pub error: Option<String>,
     pub entries: Vec<QuotaPoolEntry>,
     pub unknown_lines: Vec<String>,
+}
+
+impl AccountRealQuota {
+    pub fn is_auth_failed(&self) -> bool {
+        self.auth_failed_epoch > 0 && !(self.ok && self.fetched_epoch > self.auth_failed_epoch)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -2081,6 +2090,10 @@ pub fn thinking_short_zh(level: &str) -> Option<&'static str> {
 }
 
 impl AgyAccountItem {
+    pub fn is_auth_failed(&self) -> bool {
+        self.quota.as_ref().is_some_and(AccountRealQuota::is_auth_failed)
+    }
+
     /// Masked account name by default (first 3 chars + `…`); full id (+ email) when revealed.
     pub fn display_name(&self, revealed: bool) -> String {
         if revealed {
@@ -2605,7 +2618,7 @@ impl AppSnapshot {
         }
         for acct in &self.agy_accounts.accounts {
             if let Some(q) = &acct.quota {
-                if q.identity_mismatch {
+                if q.is_auth_failed() || q.identity_mismatch {
                     return true;
                 }
                 if q.ok {
@@ -2747,6 +2760,47 @@ impl AppSnapshot {
                     target_id: Some(tbl.alert_target_id()),
                 });
             }
+        }
+
+        // P0: any configured agy account (active OR backup) with expired login (`authFailedEpoch > 0`).
+        let mut auth_failed: Vec<&AgyAccountItem> = self
+            .agy_accounts
+            .accounts
+            .iter()
+            .filter(|a| a.quota.as_ref().is_some_and(AccountRealQuota::is_auth_failed))
+            .collect();
+        auth_failed.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
+        if !auth_failed.is_empty() {
+            let (label, message) = if auth_failed.len() == 1 {
+                let id = &auth_failed[0].id;
+                (
+                    "登录失效".to_string(),
+                    format!("agy 账号 {id} 登录已失效 → 运行 delegate agy login {id}"),
+                )
+            } else {
+                let ids: Vec<&str> = auth_failed.iter().map(|a| a.id.as_str()).collect();
+                let cmds: Vec<String> = ids
+                    .iter()
+                    .map(|id| format!("delegate agy login {id}"))
+                    .collect();
+                (
+                    format!("登录失效({})", ids.len()),
+                    format!(
+                        "{} 个 agy 账号（{}）登录已失效 → 运行 {}",
+                        ids.len(),
+                        ids.join("、"),
+                        cmds.join(" / ")
+                    ),
+                )
+            };
+            p0.push(ActiveAlertItem {
+                level: AlertLevel::P0,
+                kind: "auth_failed".to_string(),
+                label,
+                message,
+                target_tab: 3,
+                target_id: Some(auth_failed[0].id.clone()),
+            });
         }
 
         // P0: active agy account drift / identity mismatch only (advisory).

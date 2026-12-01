@@ -6640,3 +6640,170 @@ fn overview_attention_card_scrolls_2line_table_alerts_and_reveals_trailing_pendi
         "scrolling back up must restore 1-2/3 window:\n{back_screen}"
     );
 }
+
+#[test]
+fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() {
+    use delegate_tui::app::ViewTab;
+    use delegate_tui::colab::ColabState;
+    use delegate_tui::model::AccountRow;
+
+    let snap_raw = r#"{
+        "schemaVersion": 1,
+        "generatedAt": "2026-12-02T01:00:00Z",
+        "repos": [],
+        "work": [],
+        "events": [],
+        "agyAccounts": {
+            "active": "primary",
+            "mode": "auto",
+            "autoSwitch": {
+                "enabled": true,
+                "mode": "auto",
+                "poolSummary": {
+                    "gemini": {"pool": "gemini", "label": "Gemini", "current": "primary", "selected": "primary", "tier": "green", "tierLabel": "绿", "wouldSwitch": false, "reason": "保持"}
+                }
+            },
+            "accounts": [
+                {
+                    "id": "primary",
+                    "email": "primary@example.test",
+                    "active": true,
+                    "quota": {
+                        "fetchedAt": "2026-12-02T00:55:00Z",
+                        "fetchedEpoch": 1796172900,
+                        "ageSeconds": 300,
+                        "ok": true,
+                        "entries": [
+                            {"pool": "Gemini Models", "window": "weekly", "remainingPct": 88.0, "resetInSeconds": 86400}
+                        ],
+                        "unknownLines": []
+                    }
+                },
+                {
+                    "id": "guimondbuchinsky",
+                    "email": "backup@example.test",
+                    "active": false,
+                    "quota": {
+                        "fetchedAt": "",
+                        "fetchedEpoch": 0,
+                        "ageSeconds": 120,
+                        "ok": false,
+                        "authFailedEpoch": 1796173080,
+                        "authFailedAt": "2026-12-02T00:58:00Z",
+                        "lastError": "HTTP 401 Unauthorized: invalid_grant",
+                        "entries": [],
+                        "unknownLines": []
+                    }
+                }
+            ]
+        },
+        "pulse": {
+            "ownerOpen": 0,
+            "controllerPending": 0,
+            "stalePending": 0,
+            "runningRuns": 0,
+            "queuedRuns": 0,
+            "workActivePool": 0,
+            "workDeferred": 0,
+            "workTimed": 0,
+            "mergedToday": 0,
+            "pendingHasUrgent": false,
+            "quotaAlert": true,
+            "p0Alert": true
+        },
+        "alerts": [
+            {
+                "level": "P0",
+                "kind": "auth_failed",
+                "label": "登录失效",
+                "message": "agy 账号 guimondbuchinsky 登录已失效 → 运行 delegate agy login guimondbuchinsky",
+                "targetTab": 3,
+                "targetId": "guimondbuchinsky"
+            }
+        ]
+    }"#;
+
+    let snap = delegate_tui::data::parse_snapshot_json(
+        snap_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/proj")),
+    )
+    .expect("snapshot parses");
+    assert_eq!(snap.agy_accounts.accounts.len(), 2);
+    assert!(
+        snap.agy_accounts.accounts[1].is_auth_failed(),
+        "backup slot with fetchedEpoch==0 and authFailedEpoch>0 must parse as auth_failed"
+    );
+
+    let mut app = App::new(
+        snap,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/proj"),
+        5,
+    );
+    app.colab = Some(ColabState {
+        cli_available: true,
+        balance_x100: Some(12000),
+        rate_per_hr_x100: 0,
+        active_assignments: 0,
+        auth_failed_accounts: vec!["colab-bk".to_string()],
+        ..ColabState::default()
+    });
+
+    // 1. Overview tab shows top alert strip + quota card auth-failed line + Colab capsule.
+    app.tab = ViewTab::Overview;
+    let ov_screen = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&ov_screen, 120);
+    assert!(
+        ov_screen.contains("登录失效")
+            && ov_screen.contains("guimondbuchinsky")
+            && ov_screen.contains("delegate agy login guimondbuchinsky"),
+        "Overview must highlight expired backup account and exact login command:\n{ov_screen}"
+    );
+    assert!(
+        ov_screen.contains("Colab") && ov_screen.contains("colab-bk"),
+        "Overview must highlight expired Colab account:\n{ov_screen}"
+    );
+
+    // 2. Quota tab shows red badge + detail pane with exact re-login command for backup slot.
+    app.tab = ViewTab::Quota;
+    // Select the `guimondbuchinsky` slot row.
+    if let Some(pos) = app.filtered_accounts.iter().position(|r| {
+        matches!(r, AccountRow::Slot(i) if app.snapshot.agy_accounts.accounts[*i].id == "guimondbuchinsky")
+    }) {
+        app.selected_account = Some(pos);
+    }
+    let q_screen = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&q_screen, 120);
+    assert!(
+        q_screen.contains("⚠ 失效")
+            && q_screen.contains("登录已失效")
+            && q_screen.contains("delegate agy login guimondbuchinsky"),
+        "Quota tab must display auth-failed badge and exact login command:\n{q_screen}"
+    );
+    assert!(
+        q_screen.contains("delegate colab login colab-bk"),
+        "Quota tab Colab detail must display exact colab login command:\n{q_screen}"
+    );
+
+    // 3. Clearing authFailedEpoch and alerts removes all auth-failure indicators.
+    if let Some(q) = app.snapshot.agy_accounts.accounts[1].quota.as_mut() {
+        q.auth_failed_epoch = 0;
+        q.auth_failed_at = None;
+        q.last_error = None;
+        q.ok = true;
+    }
+    app.snapshot.alerts.clear();
+    if let Some(p) = app.snapshot.pulse.as_mut() {
+        p.p0_alert = false;
+        p.quota_alert = false;
+    }
+    if let Some(c) = app.colab.as_mut() {
+        c.auth_failed_accounts.clear();
+    }
+    let clean_screen = render_to_string(&mut app, 120, 38);
+    assert!(
+        !clean_screen.contains("登录已失效") && !clean_screen.contains("⚠ 失效"),
+        "clearing authFailedEpoch must clear all TUI auth-failure warnings:\n{clean_screen}"
+    );
+}

@@ -239,12 +239,43 @@ fn is_run_urgent_failure_or_conflict(st: &Value, applied: bool, cleaned: bool, r
     false
 }
 
-/// True when ANY configured account (active OR backup) has a quota depletion-before-reset warning,
-/// remaining percentage `< 15%`, or `liveDrifted` / `identityMismatch`.
-/// Used for the `4 额度(!)` tab badge (advisory only).
+/// Collect all configured `agy` accounts (active OR backup, regardless of `auto` vs `fixed` mode)
+/// that currently have `authFailedEpoch > 0` (not superseded by a newer successful fetch).
+/// Ordered with the active account first, then sorted deterministically by slot id.
+pub fn collect_agy_auth_failed_accounts(agy_accounts_snap: &Value) -> Vec<(String, i64)> {
+    let Some(accounts) = agy_accounts_snap["accounts"].as_array() else {
+        return Vec::new();
+    };
+    let mut found: Vec<(bool, String, i64)> = Vec::new();
+    for acct in accounts {
+        let id = s(acct, "id").trim();
+        if id.is_empty() {
+            continue;
+        }
+        let quota = &acct["quota"];
+        let auth_ep = quota["authFailedEpoch"].as_i64().unwrap_or(0);
+        if auth_ep <= 0 {
+            continue;
+        }
+        let fetched_ep = quota["fetchedEpoch"].as_i64().unwrap_or(0);
+        if b(quota, "ok") && fetched_ep > auth_ep {
+            continue;
+        }
+        found.push((b(acct, "active"), id.to_string(), auth_ep));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, id, ep)| (id, ep)).collect()
+}
+
+/// True when ANY configured account (active OR backup) has `authFailedEpoch > 0`, a quota
+/// depletion-before-reset warning, remaining percentage `< 15%`, or `liveDrifted` / `identityMismatch`.
+/// Used for the `3 额度(!)` tab badge (advisory only).
 pub fn compute_quota_alert_flag(agy_accounts_snap: &Value) -> bool {
     if !agy_accounts_snap.is_object() {
         return false;
+    }
+    if !collect_agy_auth_failed_accounts(agy_accounts_snap).is_empty() {
+        return true;
     }
     if b(agy_accounts_snap, "liveDrifted") {
         return true;
@@ -571,6 +602,26 @@ pub fn format_status_quota_alert_line_from_snapshot(agy_accounts_snap: &Value) -
     if !agy_accounts_snap.is_object() {
         return None;
     }
+    let auth_failed = collect_agy_auth_failed_accounts(agy_accounts_snap);
+    if !auth_failed.is_empty() {
+        if auth_failed.len() == 1 {
+            let id = &auth_failed[0].0;
+            return Some(format!(
+                "⚠ 账号登录失效：agy 账号 {id} 登录已失效 → 请运行 delegate agy login {id} 重新登录"
+            ));
+        }
+        let ids: Vec<&str> = auth_failed.iter().map(|(id, _)| id.as_str()).collect();
+        let cmds: Vec<String> = ids
+            .iter()
+            .map(|id| format!("delegate agy login {id}"))
+            .collect();
+        return Some(format!(
+            "⚠ 账号登录失效：{} 个 agy 账号（{}）登录已失效 → 请运行 {}",
+            ids.len(),
+            ids.join("、"),
+            cmds.join(" / ")
+        ));
+    }
     let dep_warnings = agy_accounts::detect_quota_depletion_warnings(agy_accounts_snap);
     if let Some(line) = agy_accounts::format_status_quota_warning_line(&dep_warnings) {
         return Some(line);
@@ -864,12 +915,49 @@ pub fn compute_pulse_and_alerts(
         p0_alerts.push(alert);
     }
 
-    // 3. Active `agy` account P0 drift alerts (ADVISORY ONLY, never auto-switch).
+    // 3. `agy` account P0 alerts:
+    //    - Any configured slot (active OR backup, including `auto` backups) with `authFailedEpoch > 0`
+    //      raises an immediate P0 alert with exact slot ID and `delegate agy login <id>`.
+    //    - Active account `liveDrifted` / `identityMismatch` (ADVISORY ONLY, never auto-switch).
     //    `quota_depletion` and `quota_low` intentionally stay out of the global top alert banner
     //    to avoid layout jitter; they remain visible on the `3 额度` tab, the Overview quota card,
     //    the `3 额度(!)` tab badge (`pulse.quota_alert`), and `delegate status`.
     let quota_alert = compute_quota_alert_flag(agy_accounts_snap);
     if agy_accounts_snap.is_object() {
+        let auth_failed = collect_agy_auth_failed_accounts(agy_accounts_snap);
+        if !auth_failed.is_empty() {
+            let (label, message) = if auth_failed.len() == 1 {
+                let id = &auth_failed[0].0;
+                (
+                    "登录失效".to_string(),
+                    format!("agy 账号 {id} 登录已失效 → 运行 delegate agy login {id}"),
+                )
+            } else {
+                let ids: Vec<&str> = auth_failed.iter().map(|(id, _)| id.as_str()).collect();
+                let cmds: Vec<String> = ids
+                    .iter()
+                    .map(|id| format!("delegate agy login {id}"))
+                    .collect();
+                (
+                    format!("登录失效({})", ids.len()),
+                    format!(
+                        "{} 个 agy 账号（{}）登录已失效 → 运行 {}",
+                        ids.len(),
+                        ids.join("、"),
+                        cmds.join(" / ")
+                    ),
+                )
+            };
+            p0_alerts.push(ActiveAlert {
+                level: AlertLevel::P0,
+                kind: "auth_failed".to_string(),
+                label,
+                message,
+                target_tab: 3,
+                target_id: Some(auth_failed[0].0.clone()),
+            });
+        }
+
         let active_acct = agy_accounts_snap["accounts"]
             .as_array()
             .and_then(|arr| arr.iter().find(|a| b(a, "active")));
@@ -990,6 +1078,65 @@ pub fn compute_pulse_and_alerts(
     };
 
     (pulse, alerts)
+}
+
+/// Append Colab account auth-failure P0 alerts onto an already-computed pulse & alert list.
+pub fn append_colab_auth_alerts(
+    pulse: &mut SnapshotPulse,
+    alerts: &mut Vec<ActiveAlert>,
+    colab: &crate::colab::ColabSnapshot,
+) {
+    if colab.auth_failures.is_empty() {
+        return;
+    }
+    let (label, message) = if colab.auth_failures.len() == 1 {
+        let af = &colab.auth_failures[0];
+        (
+            "Colab 登录失效".to_string(),
+            format!(
+                "Colab 账号 {} 登录已失效 → 运行 {}",
+                af.display_account(),
+                af.login_command()
+            ),
+        )
+    } else {
+        let names: Vec<&str> = colab
+            .auth_failures
+            .iter()
+            .map(crate::colab::ColabAuthFailure::display_account)
+            .collect();
+        let cmds: Vec<String> = colab
+            .auth_failures
+            .iter()
+            .map(crate::colab::ColabAuthFailure::login_command)
+            .collect();
+        (
+            format!("Colab 登录失效({})", colab.auth_failures.len()),
+            format!(
+                "{} 个 Colab 账号（{}）登录已失效 → 运行 {}",
+                colab.auth_failures.len(),
+                names.join("、"),
+                cmds.join(" / ")
+            ),
+        )
+    };
+    let insert_at = alerts
+        .iter()
+        .position(|a| a.level != AlertLevel::P0)
+        .unwrap_or(alerts.len());
+    alerts.insert(
+        insert_at,
+        ActiveAlert {
+            level: AlertLevel::P0,
+            kind: "colab_auth_failed".to_string(),
+            label,
+            message,
+            target_tab: 3,
+            target_id: colab.auth_failures[0].account.clone(),
+        },
+    );
+    pulse.p0_alert = true;
+    pulse.quota_alert = true;
 }
 
 /// Append advisory disk-health P0/P1 alerts (high/critical watermark and >24h/>10 GiB stale
@@ -1946,5 +2093,130 @@ mod tests {
         );
         assert!(!pulse_quiet.p0_alert);
         assert!(alerts_quiet.is_empty());
+    }
+
+    #[test]
+    fn auth_failed_backup_in_auto_mode_triggers_pulse_status_and_clears_on_recovery() {
+        let now_ep = 1_770_020_000i64;
+        let mut agy_snap = json!({
+            "mode": "auto",
+            "active": "primary",
+            "autoSwitch": {
+                "enabled": true,
+                "poolSummary": {
+                    "gemini": {"selected": "primary", "tier": "green"},
+                    "claudeGpt": {"selected": "primary", "tier": "green"}
+                }
+            },
+            "accounts": [
+                {
+                    "id": "primary",
+                    "active": true,
+                    "quota": {
+                        "ok": true,
+                        "fetchedEpoch": now_ep - 60,
+                        "entries": [
+                            {"pool": "Gemini Models", "window": "weekly", "remainingPct": 10.0, "resetInSeconds": 36000}
+                        ]
+                    },
+                    "quotaEstimate": {
+                        "pools": [{"pool": "Gemini Models", "tier": "green"}]
+                    }
+                },
+                {
+                    "id": "guimondbuchinsky",
+                    "active": false,
+                    "quota": {
+                        "ok": false,
+                        "fetchedEpoch": 0,
+                        "authFailedEpoch": now_ep - 30,
+                        "authFailedAt": "2026-12-02T01:00:00Z",
+                        "lastError": "HTTP 401 Unauthorized: invalid_grant",
+                        "entries": []
+                    }
+                }
+            ]
+        });
+
+        // 1. Even though primary is active/green in auto mode and has low quota <15%,
+        //    expired backup slot MUST take top priority with unmasked exact login command.
+        assert!(compute_quota_alert_flag(&agy_snap));
+        let status_line = format_status_quota_alert_line_from_snapshot(&agy_snap)
+            .expect("status line must report auth_failed backup");
+        assert!(
+            status_line.contains("guimondbuchinsky")
+                && status_line.contains("登录已失效")
+                && status_line.contains("delegate agy login guimondbuchinsky"),
+            "unexpected status line: {status_line}"
+        );
+
+        let (mut pulse, mut alerts) = compute_pulse_and_alerts(&[], &[], &agy_snap, 0, now_ep);
+        assert!(pulse.p0_alert);
+        assert!(pulse.quota_alert);
+        let auth_alert = alerts
+            .iter()
+            .find(|a| a.kind == "auth_failed")
+            .expect("P0 auth_failed alert must be emitted");
+        assert_eq!(auth_alert.level, AlertLevel::P0);
+        assert_eq!(auth_alert.target_tab, 3);
+        assert!(
+            auth_alert.message.contains("guimondbuchinsky")
+                && auth_alert
+                    .message
+                    .contains("delegate agy login guimondbuchinsky"),
+            "unexpected alert message: {}",
+            auth_alert.message
+        );
+
+        // 2. Colab auth failure appends P0 colab_auth_failed alert.
+        let colab_snap = crate::colab::ColabSnapshot {
+            status_file: std::path::PathBuf::from("/tmp/colab-status.json"),
+            updated_at: None,
+            updated_epoch: None,
+            balance: 0.0,
+            usage_rate: 0.0,
+            active_assignments: 0,
+            top_gpu: None,
+            top_run_name: None,
+            top_step: None,
+            sessions: Vec::new(),
+            accounts: Vec::new(),
+            idle_alerts: Vec::new(),
+            auth_failures: vec![crate::colab::ColabAuthFailure {
+                account: Some("colab-bk".to_string()),
+                auth_failed_epoch: now_ep - 10,
+                auth_failed_at: None,
+                last_error: Some("401 unauthorized".to_string()),
+            }],
+        };
+        append_colab_auth_alerts(&mut pulse, &mut alerts, &colab_snap);
+        let colab_alert = alerts
+            .iter()
+            .find(|a| a.kind == "colab_auth_failed")
+            .expect("P0 colab_auth_failed alert must be emitted");
+        assert_eq!(colab_alert.level, AlertLevel::P0);
+        assert_eq!(colab_alert.target_tab, 3);
+        assert!(
+            colab_alert.message.contains("colab-bk")
+                && colab_alert.message.contains("delegate colab login colab-bk"),
+            "unexpected colab alert: {}",
+            colab_alert.message
+        );
+
+        // 3. Recovery (clearing authFailedEpoch and restoring healthy quota) clears all alerts.
+        agy_snap["accounts"][0]["quota"]["entries"][0]["remainingPct"] = json!(85.0);
+        agy_snap["accounts"][1]["quota"] = json!({
+            "ok": true,
+            "fetchedEpoch": now_ep + 10,
+            "entries": [
+                {"pool": "Gemini Models", "window": "weekly", "remainingPct": 90.0}
+            ]
+        });
+        assert!(!compute_quota_alert_flag(&agy_snap));
+        assert!(format_status_quota_alert_line_from_snapshot(&agy_snap).is_none());
+        let (pulse_ok, alerts_ok) = compute_pulse_and_alerts(&[], &[], &agy_snap, 0, now_ep + 20);
+        assert!(!pulse_ok.p0_alert);
+        assert!(!pulse_ok.quota_alert);
+        assert!(alerts_ok.iter().all(|a| a.kind != "auth_failed"));
     }
 }

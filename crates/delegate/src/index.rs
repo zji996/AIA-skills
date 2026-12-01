@@ -814,6 +814,9 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         now_ts,
     );
     crate::pulse::append_disk_alerts(&mut pulse, &mut alerts, &disk_health);
+    if let Some(colab_snap) = crate::colab::inspect_readonly_in(&cache_dir(), now_ts) {
+        crate::pulse::append_colab_auth_alerts(&mut pulse, &mut alerts, &colab_snap);
+    }
 
     let table_repos = collect_snapshot_table_repos(
         &state,

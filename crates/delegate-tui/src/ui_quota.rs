@@ -107,7 +107,7 @@ pub(crate) fn render_quota_tab(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn find_account_pool_pct(acct: &AgyAccountItem, pool_substr: &str, win_key: &str) -> Option<u32> {
     let q = acct.quota.as_ref()?;
-    if !q.ok || q.identity_mismatch {
+    if !q.ok || q.identity_mismatch || q.is_auth_failed() {
         return None;
     }
     q.entries
@@ -118,6 +118,14 @@ fn find_account_pool_pct(acct: &AgyAccountItem, pool_substr: &str, win_key: &str
 }
 
 fn earliest_depletion_cell(acct: &AgyAccountItem) -> (String, Style) {
+    if acct.is_auth_failed() {
+        return (
+            "⚠ 登录失效".to_string(),
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
     let Some(est) = &acct.quota_estimate else {
         return ("-".to_string(), muted());
     };
@@ -397,7 +405,14 @@ fn render_quota_accounts_pane(
             AccountRow::Slot(idx) => idx,
         };
         let acct = &app.snapshot.agy_accounts.accounts[acct_idx];
-        let (badge_txt, badge_style) = if acct.active && !is_auto_mode {
+        let (badge_txt, badge_style) = if acct.is_auth_failed() {
+            (
+                pad_right("⚠ 失效", status_w),
+                Style::default()
+                    .fg(STATUS_FAILED)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if acct.active && !is_auto_mode {
             (
                 pad_right("★ 活跃", status_w),
                 Style::default()
@@ -999,7 +1014,35 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
             );
             y += 1;
         }
-        if q.identity_mismatch {
+        if q.is_auth_failed() {
+            if y < bottom {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        truncate(
+                            &format!("⚠ 登录已失效 · 请运行 delegate agy login {}", acct.id),
+                            iw,
+                        ),
+                        Style::default()
+                            .fg(STATUS_FAILED)
+                            .add_modifier(Modifier::BOLD),
+                    ))),
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
+                y += 1;
+            }
+            if let Some(err) = q.last_error.as_deref().or(q.error.as_deref()) {
+                if y < bottom {
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            truncate(&format!("  原因：{err}"), iw),
+                            Style::default().fg(STATUS_FAILED),
+                        ))),
+                        Rect::new(inner.x, y, inner.width, 1),
+                    );
+                    y += 1;
+                }
+            }
+        } else if q.identity_mismatch {
             if y < bottom {
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
@@ -1424,7 +1467,24 @@ fn render_quota_narrow_detail(
         ));
 
         if let Some(q) = &acct.quota {
-            if q.identity_mismatch {
+            if q.is_auth_failed() {
+                push_wrapped(
+                    &mut out,
+                    &format!("⚠ 登录已失效 · 请运行 delegate agy login {}", acct.id),
+                    inner_w,
+                    Style::default()
+                        .fg(STATUS_FAILED)
+                        .add_modifier(Modifier::BOLD),
+                );
+                if let Some(err) = q.last_error.as_deref().or(q.error.as_deref()) {
+                    push_wrapped(
+                        &mut out,
+                        &format!("  原因：{err}"),
+                        inner_w,
+                        Style::default().fg(STATUS_FAILED),
+                    );
+                }
+            } else if q.identity_mismatch {
                 push_wrapped(
                     &mut out,
                     "⚠ 身份不符，未更新（本机登录态与该槽位不匹配）",
