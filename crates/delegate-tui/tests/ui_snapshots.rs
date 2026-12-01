@@ -7076,3 +7076,101 @@ fn w450_work_tab_six_display_and_metric_fixes() {
         "compact W448 must not duplicate 缺说明:\n{compact_w448_lines}"
     );
 }
+
+#[test]
+fn colab_multi_account_concurrency_renders_in_topbar_and_quota_card_without_breaking_single() {
+    use delegate_tui::app::ViewTab;
+    use delegate_tui::colab::{ColabAccountState, ColabSession, ColabState};
+
+    let mut app = make_sample_app();
+    app.tab = ViewTab::Quota;
+    app.colab = Some(ColabState {
+        cli_available: true,
+        balance_x100: Some(498_000),
+        rate_per_hr_x100: 392,
+        active_assignments: 2,
+        total_capacity: Some(6),
+        accounts: vec![
+            ColabAccountState {
+                id: "acc1".to_string(),
+                label: Some("主号".to_string()),
+                balance_x100: 240_000,
+                rate_per_hr_x100: 196,
+                active_assignments: 1,
+                max_concurrent: 2,
+                ..ColabAccountState::default()
+            },
+            ColabAccountState {
+                id: "acc2".to_string(),
+                balance_x100: 158_000,
+                rate_per_hr_x100: 196,
+                active_assignments: 1,
+                max_concurrent: 2,
+                ..ColabAccountState::default()
+            },
+            ColabAccountState {
+                id: "acc3".to_string(),
+                balance_x100: 100_000,
+                rate_per_hr_x100: 0,
+                active_assignments: 0,
+                max_concurrent: 2,
+                ..ColabAccountState::default()
+            },
+        ],
+        sessions: vec![ColabSession {
+            name: "train-l4".to_string(),
+            gpu: "L4".to_string(),
+            account: Some("acc1".to_string()),
+            run_name: Some("exp-m1".to_string()),
+            step: Some(800),
+            status: "running".to_string(),
+            from_status_file: true,
+            ..ColabSession::default()
+        }],
+        ..ColabState::default()
+    });
+
+    // 1. Healthy 3-account 2/6 concurrency renders `Colab 2/6 · 4980 CU` in top bar and per-account
+    // breakdown in Quota tab Colab card across 120x38 and 160x45.
+    let q160 = render_to_string(&mut app, 160, 45);
+    assert_lines_fit_width(&q160, 160);
+    assert!(
+        q160.contains("Colab 2/6 · 4980 CU"),
+        "160-col top bar must show multi-account concurrency & total CU:\n{q160}"
+    );
+    assert!(
+        q160.contains("并发 2/6")
+            && q160.contains("acc1(主号)")
+            && q160.contains("acc2")
+            && q160.contains("acc3")
+            && q160.contains("1/2")
+            && q160.contains("0/2"),
+        "160-col quota Colab card must show multi-account concurrency & per-account rows:\n{q160}"
+    );
+
+    let q120 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&q120, 120);
+    assert!(
+        q120.contains("Colab 2/6"),
+        "120-col top bar must preserve multi-account Colab 2/6:\n{q120}"
+    );
+    assert!(
+        q120.contains("并发 2/6") && q120.contains("acc1"),
+        "120-col quota Colab card missing multi-account breakdown:\n{q120}"
+    );
+
+    // 2. When one slot drops login, top bar & Quota card surface auth-failure warning + exact command.
+    if let Some(ref mut c) = app.colab {
+        c.accounts[2].auth_failed = true;
+        c.auth_failed_accounts = vec!["acc3".to_string()];
+    }
+    let q_auth = render_to_string(&mut app, 160, 45);
+    assert!(
+        q_auth.contains("Colab 2/6 ⚠ 登录失效(acc3)"),
+        "top bar must show concurrency + auth-failed slot:\n{q_auth}"
+    );
+    assert!(
+        q_auth.contains("delegate colab login acc3"),
+        "quota card must show exact login command for expired slot:\n{q_auth}"
+    );
+}

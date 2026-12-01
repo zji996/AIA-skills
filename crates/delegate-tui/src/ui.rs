@@ -2,9 +2,10 @@ use crate::app::{
     App, FocusPane, Overlay, ViewTab, WorkFilterMode, WorkFoldKind, WorkRow,
 };
 use crate::colab::{
-    format_balance_1dp, format_balance_2dp, format_colab_capsule, format_duration_short,
-    format_elapsed_since, format_idle_reason_detail, format_rate_1dp, format_rate_2dp,
-    format_relative_iso, ColabCapsuleKind, ColabIdleAlert, ColabIdleReason, ColabState,
+    format_balance_1dp, format_balance_2dp, format_balance_clean, format_colab_capsule,
+    format_duration_short, format_elapsed_since, format_idle_reason_detail, format_rate_1dp,
+    format_rate_2dp, format_relative_iso, ColabCapsuleKind, ColabIdleAlert, ColabIdleReason,
+    ColabState,
 };
 use crate::data::read_work_brief_markdown;
 use crate::gpu::{format_gpu_capsule_candidates, GpuState};
@@ -576,6 +577,35 @@ fn fit_colab_running_capsule(colab: &ColabState, full: &str, max_w: usize) -> Op
         return Some(full.to_string());
     }
     let stale_suffix = if colab.stale { " (旧)" } else { "" };
+    if colab.is_multi_account() {
+        let cap = colab
+            .effective_capacity()
+            .unwrap_or_else(|| colab.accounts.len().max(1) * 2);
+        let bal_clean = colab
+            .balance_x100
+            .map(format_balance_clean)
+            .unwrap_or_else(|| "--".to_string());
+        let bal_compact = colab
+            .balance_x100
+            .map(format_balance_compact)
+            .unwrap_or_else(|| "--".to_string());
+        for cand in [
+            format!(
+                "Colab {}/{cap} · {bal_clean} CU{stale_suffix}",
+                colab.active_assignments
+            ),
+            format!(
+                "Colab {}/{cap} · {bal_compact}{stale_suffix}",
+                colab.active_assignments
+            ),
+            format!("Colab {}/{cap}", colab.active_assignments),
+        ] {
+            if display_width(&cand) <= max_w {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
     let gpu = colab.primary_gpu();
     let rate = format_rate_1dp(colab.rate_per_hr_x100);
     let bal = colab
@@ -658,6 +688,26 @@ fn fit_colab_idle_capsule(colab: &ColabState, full: &str, max_w: usize) -> Optio
         .balance_x100
         .map(format_balance_compact)
         .unwrap_or_else(|| "--".to_string());
+    if colab.is_multi_account() {
+        let cap = colab
+            .effective_capacity()
+            .unwrap_or_else(|| colab.accounts.len().max(1) * 2);
+        let clean_bal = colab
+            .balance_x100
+            .map(format_balance_clean)
+            .unwrap_or_else(|| "--".to_string());
+        let stale_suffix = if colab.stale { "(旧)" } else { "" };
+        for cand in [
+            format!("Colab 0/{cap} · {clean_bal} CU{stale_suffix}"),
+            format!("Colab 0/{cap} · {compact_bal}{stale_suffix}"),
+            format!("Colab 0/{cap}"),
+        ] {
+            if display_width(&cand) <= max_w {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
     let idle_short = if colab.stale {
         format!("Colab {compact_bal} · 空闲(旧)")
     } else {
@@ -6986,8 +7036,14 @@ fn render_colab_stop_modal(
 
 pub(crate) fn colab_card_needed_height(colab: &ColabState) -> usize {
     let mut rows = 1usize; // summary line
+    if !colab.auth_failed_accounts.is_empty() {
+        rows += 1;
+    }
     if colab.idle_alert.is_some() {
         rows += 1;
+    }
+    if colab.accounts.len() > 1 {
+        rows += colab.accounts.len().min(6);
     }
     if colab.active_assignments == 0 {
         rows += 1; // idle hint
@@ -6999,7 +7055,8 @@ pub(crate) fn colab_card_needed_height(colab: &ColabState) -> usize {
     if colab.last_error.is_some() {
         rows += 1;
     }
-    (rows + 2).clamp(4, 11)
+    let max_h = if colab.is_multi_account() { 15 } else { 11 };
+    (rows + 2).clamp(4, max_h)
 }
 
 pub(crate) fn build_colab_detail_lines(
@@ -7026,7 +7083,27 @@ pub(crate) fn build_colab_detail_lines(
         "-".to_string()
     };
 
-    let summary_txt = if inner_w < 44 {
+    let summary_txt = if colab.is_multi_account() {
+        let cap = colab
+            .effective_capacity()
+            .unwrap_or_else(|| colab.accounts.len().max(1) * 2);
+        if inner_w < 44 {
+            let bal_1dp = colab
+                .balance_x100
+                .map(format_balance_1dp)
+                .unwrap_or_else(|| "--".to_string());
+            let rate_1dp = format_rate_1dp(colab.rate_per_hr_x100);
+            format!(
+                "并发 {}/{cap} · 余 {bal_1dp} CU · {rate_1dp}/h",
+                colab.active_assignments
+            )
+        } else {
+            format!(
+                "并发 {}/{cap} · 总余额 {bal_str} CU · 速率 {rate_str} CU/h · {upd_str}",
+                colab.active_assignments
+            )
+        }
+    } else if inner_w < 44 {
         let bal_1dp = colab
             .balance_x100
             .map(format_balance_1dp)
@@ -7043,7 +7120,7 @@ pub(crate) fn build_colab_detail_lines(
             colab.active_assignments
         )
     };
-    let summary_style = if colab.idle_alert.is_some() {
+    let summary_style = if colab.idle_alert.is_some() || !colab.auth_failed_accounts.is_empty() {
         Style::default()
             .fg(STATUS_FAILED)
             .add_modifier(Modifier::BOLD)
@@ -7087,6 +7164,56 @@ pub(crate) fn build_colab_detail_lines(
                 .fg(STATUS_FAILED)
                 .add_modifier(Modifier::BOLD),
         )));
+    }
+
+    if colab.accounts.len() > 1 {
+        for acc in colab.accounts.iter().take(6) {
+            let max_c = acc.max_concurrent.max(1);
+            let acc_bal = if inner_w < 46 {
+                format_balance_1dp(acc.balance_x100)
+            } else {
+                format_balance_2dp(acc.balance_x100)
+            };
+            let label = acc
+                .label
+                .as_deref()
+                .map(|l| format!("({l})"))
+                .unwrap_or_default();
+            let (status_tag, row_style) = if acc.auth_failed {
+                (
+                    format!(" · ⚠ 登录失效 · delegate colab login {}", acc.id),
+                    Style::default()
+                        .fg(STATUS_FAILED)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if acc.active_assignments >= max_c {
+                (
+                    " 满".to_string(),
+                    Style::default().fg(STATUS_PENDING),
+                )
+            } else if acc.active_assignments > 0 {
+                (
+                    " 活跃".to_string(),
+                    Style::default().fg(STATUS_RUNNING),
+                )
+            } else {
+                (String::new(), primary())
+            };
+            let row = format!(
+                "  {}{label} · {acc_bal} CU · {}/{max_c}{status_tag}",
+                acc.id, acc.active_assignments
+            );
+            lines.push(Line::from(Span::styled(
+                truncate(&row, inner_w),
+                row_style,
+            )));
+        }
+        if colab.accounts.len() > 6 {
+            lines.push(Line::from(Span::styled(
+                format!("  … 另有 {} 个账号", colab.accounts.len() - 6),
+                muted(),
+            )));
+        }
     }
 
     if colab.active_assignments == 0 {
@@ -7196,9 +7323,17 @@ pub(crate) fn render_colab_detail_card(frame: &mut Frame, app: &App, area: Rect)
     let Some(ref colab) = app.colab else {
         return;
     };
+    let cap_tag = if colab.is_multi_account() {
+        let cap = colab
+            .effective_capacity()
+            .unwrap_or_else(|| colab.accounts.len().max(1) * 2);
+        format!(" {}/{cap}", colab.active_assignments)
+    } else {
+        String::new()
+    };
     let (title_txt, title_style, focus_border) = if app.colab_stopping {
         (
-            " Colab 算力 · 停机中… ",
+            format!(" Colab 算力{cap_tag} · 停机中… "),
             Style::default()
                 .fg(STATUS_PENDING)
                 .add_modifier(Modifier::BOLD),
@@ -7206,7 +7341,15 @@ pub(crate) fn render_colab_detail_card(frame: &mut Frame, app: &App, area: Rect)
         )
     } else if colab.idle_alert.is_some() {
         (
-            " Colab 算力 · ⚠ 空转告警 (按 X 停机) ",
+            format!(" Colab 算力{cap_tag} · ⚠ 空转告警 (按 X 停机) "),
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+            true,
+        )
+    } else if !colab.auth_failed_accounts.is_empty() && colab.is_multi_account() {
+        (
+            format!(" Colab 算力{cap_tag} · ⚠ 登录失效 "),
             Style::default()
                 .fg(STATUS_FAILED)
                 .add_modifier(Modifier::BOLD),
@@ -7214,21 +7357,21 @@ pub(crate) fn render_colab_detail_card(frame: &mut Frame, app: &App, area: Rect)
         )
     } else if colab.active_assignments > 0 {
         (
-            " Colab 算力 · 运行中 (按 X 停机) ",
+            format!(" Colab 算力{cap_tag} · 运行中 (按 X 停机) "),
             Style::default()
                 .fg(STATUS_RUNNING)
                 .add_modifier(Modifier::BOLD),
             false,
         )
     } else if app.colab_refreshing {
-        (" Colab 算力 · 刷新中… ", muted(), false)
+        (format!(" Colab 算力{cap_tag} · 刷新中… "), muted(), false)
     } else {
-        (" Colab 算力 · 空闲 ", muted(), false)
+        (format!(" Colab 算力{cap_tag} · 空闲 "), muted(), false)
     };
 
     let block = rounded_block(
         Line::from(Span::styled(
-            truncate(title_txt, area.width.saturating_sub(2) as usize),
+            truncate(&title_txt, area.width.saturating_sub(2) as usize),
             title_style,
         )),
         focus_border,
@@ -7422,6 +7565,20 @@ fn build_compact_colab_column_lines(
                 .fg(STATUS_FAILED)
                 .add_modifier(Modifier::BOLD),
         )
+    } else if colab.is_multi_account() {
+        let cap = colab
+            .effective_capacity()
+            .unwrap_or_else(|| colab.accounts.len().max(1) * 2);
+        if colab.active_assignments > 0 {
+            (
+                format!("Colab ⚡ {}/{cap} · {upd_str}", colab.active_assignments),
+                Style::default()
+                    .fg(STATUS_RUNNING)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (format!("Colab 0/{cap} · 空闲 · {upd_str}"), muted())
+        }
     } else if colab.active_assignments > 0 {
         (
             format!("Colab ⚡ 活跃 {} · {upd_str}", colab.active_assignments),
@@ -7439,7 +7596,11 @@ fn build_compact_colab_column_lines(
         .map(format_balance_1dp)
         .unwrap_or_else(|| "--".to_string());
     let rate_str = format_rate_1dp(colab.rate_per_hr_x100);
-    let summary = format!("余 {bal_str} CU · {rate_str}/h");
+    let summary = if colab.is_multi_account() {
+        format!("总余 {bal_str} CU · {rate_str}/h")
+    } else {
+        format!("余 {bal_str} CU · {rate_str}/h")
+    };
     out.push((
         truncate(&summary, col_w),
         if colab.active_assignments > 0 {
@@ -7474,6 +7635,22 @@ fn build_compact_colab_column_lines(
                 .fg(STATUS_FAILED)
                 .add_modifier(Modifier::BOLD),
         ));
+    } else if colab.accounts.len() > 1 {
+        let brief: Vec<String> = colab
+            .accounts
+            .iter()
+            .take(3)
+            .map(|a| {
+                let flag = if a.auth_failed { "!" } else { "" };
+                format!(
+                    "{}{flag} {}/{}",
+                    a.id,
+                    a.active_assignments,
+                    a.max_concurrent.max(1)
+                )
+            })
+            .collect();
+        out.push((truncate(&brief.join(" · "), col_w), muted()));
     } else if let Some(s) = colab.sessions.first() {
         let gpu = if s.gpu.trim().is_empty() {
             "GPU"

@@ -2176,6 +2176,7 @@ mod tests {
             balance: 0.0,
             usage_rate: 0.0,
             active_assignments: 0,
+            total_capacity: 0,
             top_gpu: None,
             top_run_name: None,
             top_step: None,

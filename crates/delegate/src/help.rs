@@ -210,7 +210,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "colab",
-        "Monitor Colab GPU balance/rate/sessions with idle detection (`colab status`), stop runtimes (`colab stop`), and switch saved Colab accounts manually (`colab login|list|use`).",
+        "Monitor Colab GPU balance/rate/sessions with idle detection (`colab status`), stop runtimes (`colab stop`), and manage isolated concurrent multi-account slots with load-balanced selection (`colab login|import|list|pick|use`).",
     ),
     (
         "table",
@@ -628,12 +628,15 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--dry-run", "With `prune`: preview deletions and projected watermarks without deleting files or writing disk-health.json."),
             ("--json", "Print structured JSON output."),
         ]),
-        "colab" => ("<status|stop|login|list|use> [args] [--json]", "Inspect Google Colab compute-unit balance, rate, sessions, and idle alerts (`colab status`), terminate an active runtime (`colab stop`), or manage manual multi-account snapshots (`colab login|list|use`) under ~/.local/state/delegate/colab-accounts/ with 0700/0600 permissions (supports `DELEGATE_COLAB_STATUS_FILE`, `DELEGATE_COLAB_BIN`, `DELEGATE_COLAB_KEYRING_FILE`).", &[
-            ("status [--json]", "Show Colab balance, rate, active sessions, multi-account totals, and idle alerts; refreshes via `colab usage`/`sessions` (5s timeout) and gracefully degrades if unconfigured."),
+        "colab" => ("<status|stop|login|import|list|pick|use> [args] [--json]", "Inspect Google Colab compute-unit balance, rate, sessions, and idle alerts (`colab status`), terminate an active runtime (`colab stop`), or manage isolated concurrent multi-account slots (`colab login|import|list|pick|use`) under ~/.local/state/delegate/colab-accounts/<alias>/ with 0700/0600 permissions (`data/python_keyring/keyring_pass.cfg` + `sessions.json` + `meta.json`). Multi-account concurrency does NOT require switching the host default keyring with `use`: use `colab pick` or `run_on_colab.py --colab-account auto` directly (supports `DELEGATE_COLAB_STATUS_FILE`, `DELEGATE_COLAB_BIN`, `DELEGATE_COLAB_KEYRING_FILE`, `DELEGATE_COLAB_SESSIONS_FILE`).", &[
+            ("status [--json]", "Concurrently probe all saved slots (via isolated `XDG_DATA_HOME` + `--config`, or host default if no slots exist) and show per-account & total balance, concurrency (`active/capacity`), sessions, and idle/auth alerts (5s timeout, graceful degradation if unconfigured)."),
             ("stop [session_name] [--json]", "Run `colab stop` (or `colab stop -s <session_name>`), refresh `colab usage`/`sessions`, update ~/.cache/delegate/colab-status.json, and print remaining compute units."),
-            ("login <alias> [--json]", "Run interactive `colab usage` (inherited stdio, no 5s timeout) to complete OAuth, atomically snapshot keyring_pass.cfg (0600) to ~/.local/state/delegate/colab-accounts/<alias>/, record balance, and sync colab-status.json."),
-            ("list [--json]", "List saved Colab accounts, active marker, cached balances, and multi-account total balance; atomically syncs `accounts` to colab-status.json (exits 0 with a hint when unconfigured)."),
-            ("use <alias> [--force] [--json]", "Manually switch active Colab account: requires `Active assignments == 0` unless `--force` is given, atomically replaces keyring_pass.cfg (0600), updates active account, and immediately refreshes `colab usage`."),
+            ("login <alias> [--json]", "Run interactive `colab --config <slot>/sessions.json usage` under isolated `XDG_DATA_HOME=<slot>/data` (inherited stdio, no 5s timeout) without touching host default `~/.local/share/python_keyring/keyring_pass.cfg`; writes `meta.json` (0600), clears slot `authFailed*`, and syncs colab-status.json."),
+            ("import <alias> [--json]", "Zero-interruption snapshot of host default `keyring_pass.cfg` (and `~/.config/colab-cli/sessions.json` if present) into `<slot>` (0600) without touching running host GPUs, then immediately probes the isolated slot."),
+            ("list [--json]", "Concurrently probe all saved slots, listing per-account balance, `active/maxConcurrent`, auth failures, sessions, total balance, and total concurrency capacity; atomically syncs `colab-status.json`."),
+            ("pick [--exclude <a,b>] [--json]", "Auto load-balanced slot picker: skips auth-failed, full (`active >= maxConcurrent`), zero-balance, and excluded slots; picks fewest active assignments then highest balance (fails closed with per-slot reasons when none available)."),
+            ("use <alias> [--force] [--json]", "Legacy host-default switcher: explicitly replaces host `keyring_pass.cfg` (0600) after verifying `Active assignments == 0` unless `--force`. Multi-account concurrent jobs do NOT need `use`—use `colab pick` / `run_on_colab.py --colab-account auto` instead."),
+            ("--exclude <a,b>", "With `pick`: comma-separated (or repeatable) account aliases to skip."),
             ("--force", "With `use`: override the pre-switch active-assignment safety check."),
             ("--json", "Print structured JSON output."),
         ]),

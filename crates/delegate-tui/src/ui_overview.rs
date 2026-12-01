@@ -2103,15 +2103,23 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             bold_primary()
         };
-        let hdr_txt = if colab.idle_alert.is_some() {
-            "▸ Colab 算力 · ⚠ 空转告警 (按 X 停机)"
-        } else if colab.active_assignments > 0 {
-            "▸ Colab 算力 · 运行中 (按 X 停机)"
+        let cap_tag = if colab.is_multi_account() {
+            let cap = colab
+                .effective_capacity()
+                .unwrap_or_else(|| colab.accounts.len().max(1) * 2);
+            format!(" {}/{cap}", colab.active_assignments)
         } else {
-            "▸ Colab 算力 · 空闲"
+            String::new()
+        };
+        let hdr_txt = if colab.idle_alert.is_some() {
+            format!("▸ Colab 算力{cap_tag} · ⚠ 空转告警 (按 X 停机)")
+        } else if colab.active_assignments > 0 {
+            format!("▸ Colab 算力{cap_tag} · 运行中 (按 X 停机)")
+        } else {
+            format!("▸ Colab 算力{cap_tag} · 空闲")
         };
         lines.push(Line::from(Span::styled(
-            truncate(hdr_txt, inner_w),
+            truncate(&hdr_txt, inner_w),
             hdr_style,
         )));
         lines.extend(build_colab_detail_lines(

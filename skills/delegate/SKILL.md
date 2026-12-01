@@ -26,7 +26,7 @@ $D work ask nod "问题" --rec "建议" --if-undecided "后果" --cost "成本" 
 $D wait                                                       # 后台等结论（agy 设 WaitMsBeforeAsync=500；Codex/pi 分段 wait --max 5m；勿 sleep 轮询）
 $D reply <run> "决定或修改意见"                                # 追问/答复提问/返工（运行中直接追加，结束自动续接）
 $D card <run> && $D land <run> -m "提交说明"                   # 审查卡核对后一站式合入、验收、提交并清 worktree（完整 diff 用 $D diff <run>）
-$D colab status                                               # Colab 算力与空转检查（手动切号 $D colab use <别名>，停机 $D colab stop）
+$D colab status                                               # Colab 多账号算力与空转检查（隔离登录 login / 导入 import / 选号 pick / 停机 stop）
 ```
 
 ## 规则

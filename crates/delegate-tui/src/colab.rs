@@ -46,6 +46,7 @@ pub struct ColabCliSession {
 pub struct ColabSession {
     pub name: String,
     pub gpu: String,
+    pub account: Option<String>,
     pub endpoint: Option<String>,
     pub started_at: Option<String>,
     pub local_pid: Option<u32>,
@@ -67,6 +68,19 @@ impl ColabSession {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColabAccountState {
+    pub id: String,
+    pub label: Option<String>,
+    pub email: Option<String>,
+    pub balance_x100: i64,
+    pub rate_per_hr_x100: u64,
+    pub active_assignments: usize,
+    pub max_concurrent: usize,
+    pub auth_failed: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColabStatusFile {
     pub version: u32,
     pub provider: String,
@@ -74,7 +88,9 @@ pub struct ColabStatusFile {
     pub balance_x100: Option<i64>,
     pub rate_per_hr_x100: Option<u64>,
     pub active_assignments: Option<usize>,
+    pub total_capacity: Option<usize>,
     pub sessions: Vec<ColabSession>,
+    pub accounts: Vec<ColabAccountState>,
     pub auth_failed_accounts: Vec<String>,
 }
 
@@ -106,7 +122,9 @@ pub struct ColabState {
     pub balance_x100: Option<i64>,
     pub rate_per_hr_x100: u64,
     pub active_assignments: usize,
+    pub total_capacity: Option<usize>,
     pub sessions: Vec<ColabSession>,
+    pub accounts: Vec<ColabAccountState>,
     pub updated_at_epoch: Option<i64>,
     pub orphan_active_since: Option<i64>,
     pub stale: bool,
@@ -116,6 +134,26 @@ pub struct ColabState {
 }
 
 impl ColabState {
+    pub fn is_multi_account(&self) -> bool {
+        self.accounts.len() > 1 || self.total_capacity.is_some_and(|cap| cap > 2)
+    }
+
+    pub fn effective_capacity(&self) -> Option<usize> {
+        if let Some(cap) = self.total_capacity.filter(|&c| c > 0) {
+            return Some(cap);
+        }
+        if self.accounts.len() > 1 {
+            let sum: usize = self
+                .accounts
+                .iter()
+                .map(|a| a.max_concurrent.max(1))
+                .sum();
+            if sum > 0 {
+                return Some(sum);
+            }
+        }
+        None
+    }
     /// Returns the preferred target session for stop actions and status summary.
     ///
     /// Priority:
@@ -339,6 +377,14 @@ fn f64_to_x100_u64(v: f64) -> Option<u64> {
     Some((v * 100.0).round() as u64)
 }
 
+pub fn format_balance_clean(x100: i64) -> String {
+    if x100 % 100 == 0 {
+        format!("{}", x100 / 100)
+    } else {
+        format_balance_1dp(x100)
+    }
+}
+
 pub fn format_balance_1dp(x100: i64) -> String {
     format!("{:.1}", x100 as f64 / 100.0)
 }
@@ -553,11 +599,19 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
         .and_then(f64_to_x100_i64);
     let rate_per_hr_x100 = obj
         .get("ratePerHr")
+        .or_else(|| obj.get("usageRate"))
         .and_then(Value::as_f64)
         .and_then(f64_to_x100_u64);
     let active_assignments = obj
-        .get("activeAssignments")
+        .get("totalActive")
+        .or_else(|| obj.get("activeAssignments"))
         .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let mut total_capacity = obj
+        .get("totalCapacity")
+        .or_else(|| obj.get("total_capacity"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
         .map(|n| n as usize);
 
     let mut sessions = Vec::new();
@@ -574,10 +628,17 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
                 .to_string();
             let gpu = so
                 .get("gpu")
+                .or_else(|| so.get("hardware"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let account = so
+                .get("account")
+                .or_else(|| so.get("accountId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string());
             let endpoint = so
                 .get("endpoint")
                 .and_then(Value::as_str)
@@ -631,6 +692,7 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
             sessions.push(ColabSession {
                 name,
                 gpu,
+                account,
                 endpoint,
                 started_at,
                 local_pid,
@@ -646,29 +708,91 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
         }
     }
 
+    let mut accounts: Vec<ColabAccountState> = Vec::new();
     let mut auth_failed_accounts: Vec<String> = Vec::new();
     if let Some(arr) = obj.get("accounts").and_then(Value::as_array) {
         for (idx, item) in arr.iter().enumerate() {
             let Some(ao) = item.as_object() else {
                 continue;
             };
+            let id = ao
+                .get("id")
+                .or_else(|| ao.get("name"))
+                .or_else(|| ao.get("email"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("account-{}", idx + 1));
+            let label = ao
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let email = ao
+                .get("email")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let acc_balance_x100 = ao
+                .get("balance")
+                .or_else(|| ao.get("paidComputeUnitsBalance"))
+                .and_then(Value::as_f64)
+                .and_then(f64_to_x100_i64)
+                .unwrap_or(0);
+            let acc_rate_x100 = ao
+                .get("usageRate")
+                .or_else(|| ao.get("rate"))
+                .or_else(|| ao.get("ratePerHr"))
+                .and_then(Value::as_f64)
+                .and_then(f64_to_x100_u64)
+                .unwrap_or(0);
+            let acc_active = ao
+                .get("activeAssignments")
+                .or_else(|| ao.get("assignmentsCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let acc_max = ao
+                .get("maxConcurrent")
+                .or_else(|| ao.get("max_concurrent"))
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+                .unwrap_or(2) as usize;
             let ep = ao
                 .get("authFailedEpoch")
                 .or_else(|| ao.get("auth_failed_epoch"))
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            if ep > 0 {
-                let id = ao
-                    .get("id")
-                    .or_else(|| ao.get("name"))
-                    .or_else(|| ao.get("email"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("account-{}", idx + 1));
-                auth_failed_accounts.push(id);
+            let auth_failed = ep > 0;
+            let last_error = ao
+                .get("lastError")
+                .or_else(|| ao.get("last_error"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if auth_failed {
+                auth_failed_accounts.push(id.clone());
             }
+            accounts.push(ColabAccountState {
+                id,
+                label,
+                email,
+                balance_x100: acc_balance_x100,
+                rate_per_hr_x100: acc_rate_x100,
+                active_assignments: acc_active,
+                max_concurrent: acc_max,
+                auth_failed,
+                last_error,
+            });
+        }
+    }
+    if total_capacity.is_none() && accounts.len() > 1 {
+        let cap: usize = accounts.iter().map(|a| a.max_concurrent.max(1)).sum();
+        if cap > 0 {
+            total_capacity = Some(cap);
         }
     }
     if auth_failed_accounts.is_empty() {
@@ -696,6 +820,7 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
         && active_assignments.is_none()
         && sessions.is_empty()
         && updated_at.is_none()
+        && accounts.is_empty()
         && auth_failed_accounts.is_empty()
     {
         return None;
@@ -708,7 +833,9 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
         balance_x100,
         rate_per_hr_x100,
         active_assignments,
+        total_capacity,
         sessions,
+        accounts,
         auth_failed_accounts,
     })
 }
@@ -840,7 +967,12 @@ where
                 balance_x100: Some(usage.balance_x100),
                 rate_per_hr_x100: usage.rate_per_hr_x100,
                 active_assignments: usage.active_assignments,
+                total_capacity: status_file.as_ref().and_then(|f| f.total_capacity),
                 sessions,
+                accounts: status_file
+                    .as_ref()
+                    .map(|f| f.accounts.clone())
+                    .unwrap_or_default(),
                 updated_at_epoch: Some(now_epoch),
                 orphan_active_since: prev.and_then(|p| p.orphan_active_since),
                 stale: false,
@@ -861,6 +993,12 @@ where
                 degraded.last_error = Some(err.message());
                 if let Some(sf) = status_file {
                     degraded.auth_failed_accounts = sf.auth_failed_accounts;
+                    if sf.total_capacity.is_some() {
+                        degraded.total_capacity = sf.total_capacity;
+                    }
+                    if !sf.accounts.is_empty() {
+                        degraded.accounts = sf.accounts;
+                    }
                     let sf_epoch = sf.updated_at.as_deref().and_then(parse_iso_utc_epoch);
                     let sf_is_newer = match (sf_epoch, prev_state.updated_at_epoch) {
                         (Some(sf_ep), Some(prev_ep)) => sf_ep > prev_ep,
@@ -926,7 +1064,9 @@ fn state_from_status_file(
         balance_x100: sf.balance_x100,
         rate_per_hr_x100: sf.rate_per_hr_x100.unwrap_or(0),
         active_assignments,
+        total_capacity: sf.total_capacity,
         sessions: sf.sessions,
+        accounts: sf.accounts,
         updated_at_epoch,
         orphan_active_since: prev.and_then(|p| p.orphan_active_since),
         stale,
@@ -976,6 +1116,7 @@ fn merge_sessions(
             merged.push(ColabSession {
                 name: cs.name.clone(),
                 gpu: cs.gpu.clone(),
+                account: None,
                 endpoint: Some(cs.endpoint.clone()),
                 started_at: None,
                 local_pid: None,
@@ -1019,6 +1160,56 @@ fn merge_sessions(
 /// Format top-bar status capsule text and severity kind.
 pub fn format_colab_capsule(state: &ColabState) -> (ColabCapsuleKind, String) {
     let stale_suffix = if state.stale { " (旧)" } else { "" };
+
+    if state.is_multi_account() {
+        let cap = state
+            .effective_capacity()
+            .unwrap_or_else(|| state.accounts.len().max(1) * 2);
+        let rate = format_rate_1dp(state.rate_per_hr_x100);
+        if let Some(ref alert) = state.idle_alert {
+            return (
+                ColabCapsuleKind::IdleAlert,
+                format!(
+                    "Colab {}/{cap} ⚠ {} 空转 {}m ({rate} CU/h) · 按 X 停机",
+                    state.active_assignments, alert.gpu, alert.idle_mins
+                ),
+            );
+        }
+        if !state.auth_failed_accounts.is_empty() {
+            return (
+                ColabCapsuleKind::IdleAlert,
+                format!(
+                    "Colab {}/{cap} ⚠ 登录失效({})",
+                    state.active_assignments,
+                    state.auth_failed_accounts.join(",")
+                ),
+            );
+        }
+        let bal = state
+            .balance_x100
+            .map(format_balance_clean)
+            .unwrap_or_else(|| "--".to_string());
+        if state.active_assignments == 0 {
+            let txt = if state.stale {
+                format!("Colab 0/{cap} · {bal} CU · 空闲(旧)")
+            } else {
+                format!("Colab 0/{cap} · {bal} CU · 空闲")
+            };
+            return (ColabCapsuleKind::Idle, txt);
+        }
+        let txt = if state.rate_per_hr_x100 > 0 {
+            format!(
+                "Colab {}/{cap} · {bal} CU · {rate} CU/h{stale_suffix}",
+                state.active_assignments
+            )
+        } else {
+            format!(
+                "Colab {}/{cap} · {bal} CU{stale_suffix}",
+                state.active_assignments
+            )
+        };
+        return (ColabCapsuleKind::Running, txt);
+    }
 
     if !state.auth_failed_accounts.is_empty() && state.idle_alert.is_none() {
         return (
@@ -1124,13 +1315,22 @@ fn looks_unauthorized(output: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Execute `colab <args...>` with stdin disconnected (`/dev/null`) and a hard timeout.
-pub fn run_colab_command(
+/// Execute `colab <args...>` with optional isolated `XDG_DATA_HOME` + `--config`, stdin
+/// disconnected (`/dev/null`), and a hard timeout.
+pub fn run_colab_command_env(
     bin: &Path,
+    xdg_data_home: Option<&Path>,
+    sessions_config: Option<&Path>,
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, ColabCliError> {
     let mut cmd = Command::new(bin);
+    if let Some(xdg) = xdg_data_home {
+        cmd.env("XDG_DATA_HOME", xdg);
+    }
+    if let Some(cfg) = sessions_config {
+        cmd.arg("--config").arg(cfg);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1236,9 +1436,249 @@ pub fn run_colab_command(
     Err(ColabCliError::Failed(msg))
 }
 
+/// Execute `colab <args...>` with stdin disconnected (`/dev/null`) and a hard timeout.
+pub fn run_colab_command(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, ColabCliError> {
+    run_colab_command_env(bin, None, None, args, timeout)
+}
+
+fn colab_accounts_dir(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(raw) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(raw).join("delegate").join("colab-accounts"));
+    }
+    home.map(|h| {
+        h.join(".local")
+            .join("state")
+            .join("delegate")
+            .join("colab-accounts")
+    })
+}
+
+fn discover_isolated_slots(accounts_dir: &Path) -> Vec<(String, PathBuf, PathBuf, usize)> {
+    let Ok(rd) = fs::read_dir(accounts_dir) else {
+        return Vec::new();
+    };
+    let mut slots = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let Some(alias) = fname.to_str() else {
+            continue;
+        };
+        if alias.is_empty() || alias.starts_with('.') {
+            continue;
+        }
+        let slot_dir = entry.path();
+        let data_dir = slot_dir.join("data");
+        let isolated_keyring = data_dir.join("python_keyring").join("keyring_pass.cfg");
+        if !isolated_keyring.is_file() {
+            continue;
+        }
+        let sessions_cfg = slot_dir.join("sessions.json");
+        let max_concurrent = fs::read_to_string(slot_dir.join("meta.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| {
+                v.get("maxConcurrent")
+                    .or_else(|| v.get("max_concurrent"))
+                    .and_then(Value::as_u64)
+            })
+            .filter(|&n| n > 0)
+            .unwrap_or(2) as usize;
+        slots.push((alias.to_string(), data_dir, sessions_cfg, max_concurrent));
+    }
+    slots.sort_by(|a, b| a.0.cmp(&b.0));
+    slots
+}
+
+fn poll_isolated_slots_once(
+    bin: &Path,
+    slots: &[(String, PathBuf, PathBuf, usize)],
+    status_file: Option<ColabStatusFile>,
+    prev: Option<&ColabState>,
+    now_epoch: i64,
+) -> (Option<ColabState>, bool, Option<String>) {
+    type SlotPoll = (
+        String,
+        usize,
+        Result<(ColabUsage, Vec<ColabCliSession>), ColabCliError>,
+    );
+    let results: Vec<SlotPoll> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(slots.len());
+        for (alias, data_dir, sessions_cfg, max_c) in slots {
+            let alias_owned = alias.clone();
+            let max_c = *max_c;
+            handles.push(scope.spawn(move || {
+                let res = run_colab_command_env(
+                    bin,
+                    Some(data_dir),
+                    Some(sessions_cfg),
+                    &["usage"],
+                    COLAB_CLI_TIMEOUT,
+                )
+                .and_then(|out| {
+                    parse_colab_usage(&out).ok_or_else(|| {
+                        ColabCliError::Failed("无法解析 colab usage 输出".to_string())
+                    })
+                })
+                .map(|usage| {
+                    let sessions = if usage.active_assignments > 0 {
+                        run_colab_command_env(
+                            bin,
+                            Some(data_dir),
+                            Some(sessions_cfg),
+                            &["sessions"],
+                            COLAB_CLI_TIMEOUT,
+                        )
+                        .ok()
+                        .map(|out| parse_colab_sessions(&out))
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (usage, sessions)
+                });
+                (alias_owned, max_c, res)
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    let sf_accounts = status_file
+        .as_ref()
+        .map(|f| f.accounts.as_slice())
+        .unwrap_or(&[]);
+    let sf_sessions = status_file
+        .as_ref()
+        .map(|f| f.sessions.as_slice())
+        .unwrap_or(&[]);
+
+    let mut accounts = Vec::with_capacity(results.len());
+    let mut auth_failed_accounts = Vec::new();
+    let mut all_sessions = Vec::new();
+    let mut total_balance_x100: i64 = 0;
+    let mut total_rate_x100: u64 = 0;
+    let mut total_active: usize = 0;
+    let mut total_capacity: usize = 0;
+    let mut any_ok = false;
+    let mut errors = Vec::new();
+
+    for (alias, max_c, res) in results {
+        total_capacity += max_c;
+        let cached_acc = sf_accounts.iter().find(|a| a.id == alias).or_else(|| {
+            prev.and_then(|p| p.accounts.iter().find(|a| a.id == alias))
+        });
+        match res {
+            Ok((usage, cli_sess)) => {
+                any_ok = true;
+                total_balance_x100 += usage.balance_x100;
+                total_rate_x100 += usage.rate_per_hr_x100;
+                total_active += usage.active_assignments;
+                let acc_file_sessions: Vec<ColabSession> = sf_sessions
+                    .iter()
+                    .filter(|s| s.account.as_deref() == Some(alias.as_str()))
+                    .cloned()
+                    .collect();
+                if usage.active_assignments > 0 {
+                    let mut merged_s = merge_sessions(
+                        Some(&cli_sess),
+                        (!acc_file_sessions.is_empty()).then_some(acc_file_sessions.as_slice()),
+                    );
+                    for s in &mut merged_s {
+                        if s.account.is_none() {
+                            s.account = Some(alias.clone());
+                        }
+                    }
+                    all_sessions.extend(merged_s);
+                }
+                accounts.push(ColabAccountState {
+                    id: alias,
+                    label: cached_acc.and_then(|a| a.label.clone()),
+                    email: cached_acc.and_then(|a| a.email.clone()),
+                    balance_x100: usage.balance_x100,
+                    rate_per_hr_x100: usage.rate_per_hr_x100,
+                    active_assignments: usage.active_assignments,
+                    max_concurrent: max_c,
+                    auth_failed: false,
+                    last_error: None,
+                });
+            }
+            Err(err) => {
+                let is_unauth = err.is_unauthorized();
+                let msg = err.message();
+                errors.push(format!("{alias}: {msg}"));
+                if is_unauth {
+                    auth_failed_accounts.push(alias.clone());
+                }
+                let bal = cached_acc.map(|a| a.balance_x100).unwrap_or(0);
+                let rate = cached_acc.map(|a| a.rate_per_hr_x100).unwrap_or(0);
+                let act = cached_acc.map(|a| a.active_assignments).unwrap_or(0);
+                total_balance_x100 += bal;
+                total_rate_x100 += rate;
+                total_active += act;
+                accounts.push(ColabAccountState {
+                    id: alias,
+                    label: cached_acc.and_then(|a| a.label.clone()),
+                    email: cached_acc.and_then(|a| a.email.clone()),
+                    balance_x100: bal,
+                    rate_per_hr_x100: rate,
+                    active_assignments: act,
+                    max_concurrent: max_c,
+                    auth_failed: is_unauth || cached_acc.is_some_and(|a| a.auth_failed),
+                    last_error: Some(msg),
+                });
+            }
+        }
+    }
+
+    let mut state = ColabState {
+        cli_available: true,
+        balance_x100: Some(total_balance_x100),
+        rate_per_hr_x100: total_rate_x100,
+        active_assignments: total_active,
+        total_capacity: Some(total_capacity),
+        sessions: all_sessions,
+        accounts,
+        updated_at_epoch: if any_ok {
+            Some(now_epoch)
+        } else {
+            prev.and_then(|p| p.updated_at_epoch)
+        },
+        orphan_active_since: prev.and_then(|p| p.orphan_active_since),
+        stale: !any_ok,
+        last_error: (!errors.is_empty()).then(|| errors.join("; ")),
+        idle_alert: None,
+        auth_failed_accounts,
+    };
+
+    let has_tracked_sessions = state.sessions.iter().any(|s| s.from_status_file);
+    if state.active_assignments > 0 && !has_tracked_sessions {
+        if state.orphan_active_since.is_none() {
+            state.orphan_active_since = Some(now_epoch);
+        }
+    } else {
+        state.orphan_active_since = None;
+    }
+    state.idle_alert = evaluate_idle_alert_with(&state, now_epoch, is_pid_alive);
+    let err_msg = state.last_error.clone();
+    (Some(state), false, err_msg)
+}
+
 fn poll_colab_once(
     colab_bin: Option<&Path>,
     status_path: Option<&Path>,
+    accounts_dir: Option<&Path>,
     prev: Option<&ColabState>,
 ) -> (Option<ColabState>, bool, Option<String>) {
     let status_file = status_path.and_then(read_colab_status_file);
@@ -1256,6 +1696,13 @@ fn poll_colab_once(
         );
         return (merged, false, None);
     };
+
+    if let Some(dir) = accounts_dir {
+        let slots = discover_isolated_slots(dir);
+        if !slots.is_empty() {
+            return poll_isolated_slots_once(bin, &slots, status_file, prev, now_epoch);
+        }
+    }
 
     let usage_res = run_colab_command(bin, &["usage"], COLAB_CLI_TIMEOUT).and_then(|out| {
         parse_colab_usage(&out)
@@ -1292,7 +1739,12 @@ fn poll_colab_once(
     (merged, unauthorized_silent, err_msg)
 }
 
-fn stop_colab_session(bin: &Path, session_name: Option<&str>) -> Result<String, String> {
+fn stop_colab_session(
+    bin: &Path,
+    session_name: Option<&str>,
+    accounts_dir: Option<&Path>,
+    cached: Option<&ColabState>,
+) -> Result<String, String> {
     let args: Vec<&str> = match session_name
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "?")
@@ -1300,7 +1752,29 @@ fn stop_colab_session(bin: &Path, session_name: Option<&str>) -> Result<String, 
         Some(name) => vec!["stop", "-s", name],
         None => vec!["stop"],
     };
-    match run_colab_command(bin, &args, COLAB_STOP_TIMEOUT) {
+    let target_account = cached.and_then(|st| {
+        session_name
+            .and_then(|nm| st.sessions.iter().find(|s| s.name.trim() == nm.trim()))
+            .or_else(|| st.primary_stop_session())
+            .and_then(|s| s.account.as_deref())
+    });
+    let slot_env = target_account.and_then(|alias| {
+        let dir = accounts_dir?;
+        let slot = dir.join(alias);
+        let data = slot.join("data");
+        if data.join("python_keyring").join("keyring_pass.cfg").is_file() {
+            Some((data, slot.join("sessions.json")))
+        } else {
+            None
+        }
+    });
+    let res = match slot_env {
+        Some((ref data, ref cfg)) => {
+            run_colab_command_env(bin, Some(data), Some(cfg), &args, COLAB_STOP_TIMEOUT)
+        }
+        None => run_colab_command(bin, &args, COLAB_STOP_TIMEOUT),
+    };
+    match res {
         Ok(out) => {
             let summary = out
                 .lines()
@@ -1328,6 +1802,7 @@ pub fn spawn_colab_worker(
     let handle = thread::spawn(move || {
         let colab_bin = find_colab_bin();
         let status_path = colab_status_path(home.as_deref());
+        let accounts_dir = colab_accounts_dir(home.as_deref());
         let mut cached: Option<ColabState> = None;
 
         while let Ok(cmd) = rx_cmd.recv() {
@@ -1336,6 +1811,7 @@ pub fn spawn_colab_worker(
                     let (state, unauthorized_silent, error) = poll_colab_once(
                         colab_bin.as_deref(),
                         status_path.as_deref(),
+                        accounts_dir.as_deref(),
                         cached.as_ref(),
                     );
                     cached = state.clone();
@@ -1353,13 +1829,19 @@ pub fn spawn_colab_worker(
                 }
                 ColabCmd::Stop { session_name } => {
                     let result = match colab_bin.as_deref() {
-                        Some(bin) => stop_colab_session(bin, session_name.as_deref()),
+                        Some(bin) => stop_colab_session(
+                            bin,
+                            session_name.as_deref(),
+                            accounts_dir.as_deref(),
+                            cached.as_ref(),
+                        ),
                         None => Err("未检测到 colab 命令".to_string()),
                     };
                     // Immediately re-sample after stop so UI reflects latest state.
                     let (state, _, _) = poll_colab_once(
                         colab_bin.as_deref(),
                         status_path.as_deref(),
+                        accounts_dir.as_deref(),
                         cached.as_ref(),
                     );
                     cached = state.clone();
@@ -1951,12 +2433,15 @@ mod tests {
         // 3. Stop args forwarding (`colab stop -s <name>` vs `colab stop`)
         let echo_stop = make_script("stop-colab", "echo \"args:$*\"");
         assert_eq!(
-            stop_colab_session(&echo_stop, Some("train-l4")).unwrap(),
+            stop_colab_session(&echo_stop, Some("train-l4"), None, None).unwrap(),
             "args:stop -s train-l4"
         );
-        assert_eq!(stop_colab_session(&echo_stop, None).unwrap(), "args:stop");
         assert_eq!(
-            stop_colab_session(&echo_stop, Some("?")).unwrap(),
+            stop_colab_session(&echo_stop, None, None, None).unwrap(),
+            "args:stop"
+        );
+        assert_eq!(
+            stop_colab_session(&echo_stop, Some("?"), None, None).unwrap(),
             "args:stop"
         );
 
@@ -1972,5 +2457,68 @@ mod tests {
         assert_eq!(sf.active_assignments, Some(0));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_slot_status_json_parses_total_capacity_accounts_and_formats_capsule() {
+        let raw = r#"{
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-02T03:00:00Z",
+            "balance": 4980.0,
+            "usageRate": 3.92,
+            "activeAssignments": 2,
+            "totalActive": 2,
+            "totalCapacity": 6,
+            "accounts": [
+                {
+                    "id": "acc1",
+                    "balance": 2400.0,
+                    "usageRate": 1.96,
+                    "activeAssignments": 1,
+                    "maxConcurrent": 2
+                },
+                {
+                    "id": "acc2",
+                    "balance": 1580.0,
+                    "usageRate": 1.96,
+                    "activeAssignments": 1,
+                    "maxConcurrent": 2
+                },
+                {
+                    "id": "acc3",
+                    "balance": 1000.0,
+                    "usageRate": 0.0,
+                    "activeAssignments": 0,
+                    "maxConcurrent": 2
+                }
+            ],
+            "sessions": [
+                {
+                    "name": "train-1",
+                    "gpu": "A100",
+                    "account": "acc1",
+                    "localPid": 1111,
+                    "lastLogAt": "2026-12-02T02:59:30Z"
+                }
+            ]
+        }"#;
+        let sf = parse_colab_status_json(raw).expect("parse multi-account status");
+        assert_eq!(sf.total_capacity, Some(6));
+        assert_eq!(sf.active_assignments, Some(2));
+        assert_eq!(sf.accounts.len(), 3);
+        assert_eq!(sf.accounts[0].max_concurrent, 2);
+
+        let now = parse_iso_utc_epoch("2026-12-02T03:00:00Z").unwrap();
+        let st = merge_colab_state_with(false, None, None, Some(sf), None, now, |_| true)
+            .expect("merged multi-account state");
+        assert!(st.is_multi_account());
+        assert_eq!(st.effective_capacity(), Some(6));
+        assert_eq!(st.active_assignments, 2);
+        let (kind, cap) = format_colab_capsule(&st);
+        assert_eq!(kind, ColabCapsuleKind::Running);
+        assert!(
+            cap.starts_with("Colab 2/6 · 4980 CU"),
+            "unexpected multi-account capsule: {cap}"
+        );
     }
 }

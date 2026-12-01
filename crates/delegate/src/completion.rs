@@ -420,12 +420,27 @@ pub fn complete_words_with_colab(
                     }
                     Vec::new()
                 }
-                "login" => complete_colab_account_target(
+                "login" | "import" => complete_colab_account_target(
                     &prev[2..],
                     cur,
                     colab_accounts_root,
                     &["--json"],
                 ),
+                "pick" => {
+                    if prev.last().map(String::as_str) == Some("--exclude") {
+                        return filter_prefix(
+                            crate::colab::list_account_aliases_for_completion(colab_accounts_root),
+                            cur,
+                        );
+                    }
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            vec!["--exclude".to_string(), "--json".to_string()],
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
                 "use" => complete_colab_account_target(
                     &prev[2..],
                     cur,
@@ -935,10 +950,15 @@ mod tests {
     fn colab_subcommand_completion_covers_all_subcommands_aliases_and_dispatch() {
         let missing = Path::new("/nonexistent/delegate-completion-dir");
         let colab_root = temp_accounts_dir("colab-slots");
+        // Support both legacy `<slot>/keyring_pass.cfg` and isolated `<slot>/data/python_keyring/keyring_pass.cfg`.
         fs::create_dir_all(colab_root.join("alpha")).unwrap();
         fs::write(colab_root.join("alpha/keyring_pass.cfg"), "tok-a").unwrap();
-        fs::create_dir_all(colab_root.join("beta")).unwrap();
-        fs::write(colab_root.join("beta/keyring_pass.cfg"), "tok-b").unwrap();
+        fs::create_dir_all(colab_root.join("beta/data/python_keyring")).unwrap();
+        fs::write(
+            colab_root.join("beta/data/python_keyring/keyring_pass.cfg"),
+            "tok-b",
+        )
+        .unwrap();
         // Directory without keyring_pass.cfg and hidden dir must be ignored.
         fs::create_dir_all(colab_root.join("empty-dir")).unwrap();
         fs::create_dir_all(colab_root.join(".hidden")).unwrap();
@@ -966,6 +986,26 @@ mod tests {
         assert_eq!(
             complete_words_with_colab(&svec(&["colab", "login", "-"]), missing, &colab_root),
             svec(&["--json"])
+        );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "import", "-"]), missing, &colab_root),
+            svec(&["--json"])
+        );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "import", "b"]), missing, &colab_root),
+            svec(&["beta"])
+        );
+        assert_eq!(
+            complete_words_with_colab(&svec(&["colab", "pick", "-"]), missing, &colab_root),
+            svec(&["--exclude", "--json"])
+        );
+        assert_eq!(
+            complete_words_with_colab(
+                &svec(&["colab", "pick", "--exclude", ""]),
+                missing,
+                &colab_root
+            ),
+            svec(&["alpha", "beta"])
         );
         assert_eq!(
             complete_words_with_colab(&svec(&["colab", "use", "-"]), missing, &colab_root),
