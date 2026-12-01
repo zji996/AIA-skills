@@ -32,7 +32,7 @@ EXPECTED_HINT_LINE = (
     '关闭 `delegate work close Wxx --evidence "…"`'
 )
 EXPECTED_KEYWORD_WARN = (
-    '这项像要所有者点头或等前置，仍放进就绪；若是，加 --needs-owner nod 或 --after-applied / --after-time'
+    '这项像要所有者点头或等前置，仍放进就绪；若是，加 --needs-owner nod 或 --after-applied / --after-time（或单建：delegate work ask nod "…" --blocks Wxx）'
 )
 
 

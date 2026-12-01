@@ -79,11 +79,144 @@ fn is_readonly_start_args(args: &[String]) -> bool {
     }
     false
 }
-const OWNER_WAIT_KEYWORDS: [&str; 8] = [
-    "点头", "确认", "真机", "对外", "发布", "删除", "不可逆", "所有者",
+const OWNER_WAIT_KEYWORDS: [&str; 11] = [
+    "点头", "确认", "真机", "对外", "发布", "删除", "不可逆", "所有者", "批准", "拍板", "审批",
 ];
 const OWNER_WAIT_WARNING: &str =
-    "这项像要所有者点头或等前置，仍放进就绪；若是，加 --needs-owner nod 或 --after-applied / --after-time";
+    "这项像要所有者点头或等前置，仍放进就绪；若是，加 --needs-owner nod 或 --after-applied / --after-time（或单建：delegate work ask nod \"…\" --blocks Wxx）";
+const OWNER_DEFER_KEYWORDS: [&str; 10] = [
+    "所有者",
+    "待拍板",
+    "等拍板",
+    "拍板",
+    "批准",
+    "审批",
+    "点头",
+    "用户决定",
+    "等用户",
+    "人工确认",
+];
+
+pub fn is_owner_pending_item(w: &WorkItem) -> bool {
+    w.state != "done"
+        && w.state != "deferred"
+        && w.owner
+            .as_ref()
+            .is_some_and(|o| matches!(o.kind.as_str(), "nod" | "act" | "card"))
+}
+
+pub fn owner_waiting_secs(w: &WorkItem, now_epoch: i64) -> i64 {
+    let anchor = if !w.state_since.trim().is_empty() {
+        w.state_since.trim()
+    } else {
+        w.created_at.trim()
+    };
+    iso_epoch(anchor)
+        .map(|ts| (now_epoch - ts).max(0))
+        .unwrap_or(0)
+}
+
+pub fn owner_blocking_ids(owner_id: &str, all_items: &[WorkItem]) -> Vec<String> {
+    waiting_work_for_owner(owner_id, all_items)
+        .into_iter()
+        .map(|w| w.id.clone())
+        .collect()
+}
+
+pub fn open_owner_ids(items: &[WorkItem]) -> HashSet<String> {
+    items
+        .iter()
+        .filter(|w| w.owner.is_some() && w.state != "done")
+        .map(|w| w.id.clone())
+        .collect()
+}
+
+pub fn item_has_open_owner_wait(item: &WorkItem, open_owners: &HashSet<String>) -> bool {
+    if open_owners.is_empty() {
+        return false;
+    }
+    item.wait_on.iter().any(|c| {
+        c.strip_prefix("owner:").is_some_and(|raw| {
+            let trimmed = raw.trim();
+            if let Some(norm) = normalize_work_id(trimmed) {
+                open_owners.contains(&norm)
+            } else {
+                open_owners.iter().any(|id| id.eq_ignore_ascii_case(trimmed))
+            }
+        })
+    })
+}
+
+fn owner_close_drop_hint(id: &str) -> String {
+    format!(
+        "delegate work close {id} --evidence \"所有者：…\"（否决：delegate work drop {id} --reason \"…\"）"
+    )
+}
+
+fn owner_backfill_hint(id: &str) -> String {
+    format!(
+        "补齐建议：delegate work wait {id} --rec \"…\" --if-undecided \"…\" --cost \"…\""
+    )
+}
+
+fn matches_owner_defer_keyword(reason: &str) -> bool {
+    OWNER_DEFER_KEYWORDS.iter().any(|kw| reason.contains(kw))
+}
+
+fn sole_open_owner_blocker<'a>(
+    conds: &[String],
+    item: &WorkItem,
+    all_items: &'a [WorkItem],
+    state: &Path,
+    now_epoch: i64,
+) -> Option<&'a WorkItem> {
+    let mut sole_owner_raw: Option<&str> = None;
+    let mut unsatisfied = 0usize;
+    for c in conds {
+        let ev = evaluate_condition(c, item, all_items, state, now_epoch);
+        if !ev.satisfied {
+            unsatisfied += 1;
+            if unsatisfied > 1 {
+                return None;
+            }
+            sole_owner_raw = c.strip_prefix("owner:").map(str::trim);
+        }
+    }
+    let raw = sole_owner_raw?;
+    let norm = normalize_work_id(raw);
+    all_items.iter().find(|q| {
+        q.owner.is_some()
+            && q.state != "done"
+            && (norm.as_deref() == Some(q.id.as_str()) || q.id.eq_ignore_ascii_case(raw))
+    })
+}
+
+fn format_sole_owner_gate_hint(q: &WorkItem, blocked_wid: &str) -> String {
+    let ask = q
+        .owner
+        .as_ref()
+        .map(|o| o.ask.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(q.title.as_str());
+    let clean_ask = ask.replace(['\n', '\r'], " ");
+    let rec = q
+        .owner
+        .as_ref()
+        .map(|o| o.recommendation.trim())
+        .unwrap_or("");
+    let rec_part = if rec.is_empty() {
+        String::new()
+    } else {
+        format!("建议：{} · ", clip_chars(&rec.replace(['\n', '\r'], " "), 36))
+    };
+    format!(
+        "待所有者拍板 [{}] {}（{rec_part}阻塞 {} · 闭环：delegate work close {} --evidence \"所有者：…\"）",
+        q.id,
+        clip_chars(clean_ask.trim(), 48),
+        blocked_wid,
+        q.id
+    )
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnerInfo {
@@ -6179,7 +6312,7 @@ pub fn on_runs_applied_with_options(
     }
 
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
-    let (outcome, verify_stays, conflict_stays, auto_closed) = {
+    let (outcome, verify_stays, conflict_stays, auto_closed, owner_gate_hints) = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return hints;
         };
@@ -6334,10 +6467,57 @@ pub fn on_runs_applied_with_options(
                 }
             }
         }
+        let now_epoch = epoch() as i64;
+        let mut affected_wids: HashSet<String> = HashSet::new();
+        for w in &closed {
+            affected_wids.insert(w.id.clone());
+        }
+        for (w, _) in &final_stays {
+            affected_wids.insert(w.id.clone());
+        }
+        if let Some(cid) = &closes_norm {
+            affected_wids.insert(cid.clone());
+        }
+        let mut owner_gates: Vec<String> = Vec::new();
+        let mut seen_gates: HashSet<(String, String)> = HashSet::new();
+        // (a) Downstream blocked items whose engineering prerequisites are now met and ONLY an open owner:Qxx remains
+        for w in &items {
+            if w.owner.is_some() || w.state != "blocked" {
+                continue;
+            }
+            let references_applied = w.wait_on.iter().any(|c| {
+                c.strip_prefix("run_applied:")
+                    .or_else(|| c.strip_prefix("run_delivered:"))
+                    .is_some_and(|r| all_applied_ids.iter().any(|aid| run_id_matches(aid, r)))
+                    || c.strip_prefix("work_applied:")
+                        .or_else(|| c.strip_prefix("work_closed:"))
+                        .and_then(normalize_work_id)
+                        .is_some_and(|u| affected_wids.contains(&u))
+            });
+            if !references_applied {
+                continue;
+            }
+            if let Some(q) = sole_open_owner_blocker(&w.wait_on, w, &items, &state, now_epoch) {
+                if seen_gates.insert((q.id.clone(), w.id.clone())) {
+                    owner_gates.push(format_sole_owner_gate_hint(q, &w.id));
+                }
+            }
+        }
+        // (b) Items entering/staying in `verify` whose `verify_on` has ONLY an open owner:Qxx left
+        for (w, _) in &final_stays {
+            if w.state == "verify" && !w.verify_on.is_empty() {
+                if let Some(q) = sole_open_owner_blocker(&w.verify_on, w, &items, &state, now_epoch)
+                {
+                    if seen_gates.insert((q.id.clone(), w.id.clone())) {
+                        owner_gates.push(format_sole_owner_gate_hint(q, &w.id));
+                    }
+                }
+            }
+        }
         if changed || rec.changed {
             let _ = save_raw(&state, &items);
         }
-        (rec, final_stays, conflict_stays, closed)
+        (rec, final_stays, conflict_stays, closed, owner_gates)
     };
 
     let dispatched = emit_reconcile_events_and_dispatch(&state, &outcome);
@@ -6426,7 +6606,14 @@ pub fn on_runs_applied_with_options(
         ));
     }
 
-    hints.truncate(4);
+    if !owner_gate_hints.is_empty() {
+        hints.truncate(3);
+        if let Some(h) = owner_gate_hints.into_iter().next() {
+            hints.push(h);
+        }
+    } else {
+        hints.truncate(4);
+    }
     hints
 }
 
@@ -6494,10 +6681,13 @@ pub fn hints_for_wait(settled_runs: &[PathBuf]) -> Vec<String> {
     });
 
     let mut hints = Vec::new();
+    let now_epoch = epoch() as i64;
     if work_path(&state).is_file() {
         let items = load_readonly_in(&state);
         if !items.is_empty() {
             let mut seen_work = HashSet::new();
+            let mut owner_gate_hints: Vec<String> = Vec::new();
+            let mut seen_gates: HashSet<(String, String)> = HashSet::new();
             for run_dir in settled_runs {
                 let meta = json(run_dir.join("meta.json"));
                 let rid = events::run_id_for(run_dir, &meta);
@@ -6527,6 +6717,20 @@ pub fn hints_for_wait(settled_runs: &[PathBuf]) -> Vec<String> {
                             ptr
                         ));
                     }
+                    if w.owner.is_none() && w.state != "done" {
+                        let sole_q = if w.state == "verify" && !w.verify_on.is_empty() {
+                            sole_open_owner_blocker(&w.verify_on, w, &items, &state, now_epoch)
+                        } else if !w.wait_on.is_empty() {
+                            sole_open_owner_blocker(&w.wait_on, w, &items, &state, now_epoch)
+                        } else {
+                            None
+                        };
+                        if let Some(q) = sole_q {
+                            if seen_gates.insert((q.id.clone(), w.id.clone())) {
+                                owner_gate_hints.push(format_sole_owner_gate_hint(q, &w.id));
+                            }
+                        }
+                    }
                 }
 
                 // 2. Downstream blocked/ready items waiting on this run (or any ancestor in parent chain / owning work)
@@ -6551,6 +6755,15 @@ pub fn hints_for_wait(settled_runs: &[PathBuf]) -> Vec<String> {
                     });
                     if !waiting_applied && !waiting_delivered {
                         continue;
+                    }
+                    if waiting_delivered && w.state == "blocked" {
+                        if let Some(q) =
+                            sole_open_owner_blocker(&w.wait_on, w, &items, &state, now_epoch)
+                        {
+                            if seen_gates.insert((q.id.clone(), w.id.clone())) {
+                                owner_gate_hints.push(format_sole_owner_gate_hint(q, &w.id));
+                            }
+                        }
                     }
                     if !seen_work.insert(format!("down:{}", w.id)) {
                         continue;
@@ -6583,7 +6796,14 @@ pub fn hints_for_wait(settled_runs: &[PathBuf]) -> Vec<String> {
                     }
                 }
             }
-            hints.truncate(4);
+            if !owner_gate_hints.is_empty() {
+                hints.truncate(3);
+                if let Some(h) = owner_gate_hints.into_iter().next() {
+                    hints.push(h);
+                }
+            } else {
+                hints.truncate(4);
+            }
         }
     }
 
@@ -7425,6 +7645,7 @@ pub(crate) struct TableRow {
     run_id: String,
     missing_class: bool,
     is_claimed: bool,
+    is_owner_pending: bool,
 }
 
 fn state_priority(st: &str) -> u8 {
@@ -8059,6 +8280,7 @@ fn ephemeral_run_rows_with_info(
                 run_id: rid.clone(),
                 missing_class: false,
                 is_claimed: false,
+                is_owner_pending: false,
             });
         }
     }
@@ -8275,6 +8497,10 @@ fn render_layer0_summary_with_pulse(
         counts.get("verify").copied().unwrap_or(0),
         counts.get("active").copied().unwrap_or(0),
     );
+    let owner_pending = counts.get("owner_pending").copied().unwrap_or(0);
+    if owner_pending > 0 {
+        line.push_str(&format!(" · 待拍板 {owner_pending}"));
+    }
     let claimed_cnt = counts.get("claimed").copied().unwrap_or(0);
     if claimed_cnt > 0 {
         line.push_str(&format!(" · 处理中 {claimed_cnt}"));
@@ -8442,6 +8668,9 @@ fn render_card_with_eta(
         if !ow.cost.is_empty() {
             lines.push(format!("成本：{}", ow.cost));
         }
+        if item.is_missing_owner_fields() && item.state != "done" {
+            lines.push(owner_backfill_hint(&item.id));
+        }
         let waiters = waiting_work_for_owner(&item.id, all_items);
         if !waiters.is_empty() {
             lines.push("在等它的工作：".to_string());
@@ -8455,6 +8684,9 @@ fn render_card_with_eta(
                 }
                 lines.push(format!("  - {}", parts.join(" · ")));
             }
+        }
+        if item.state != "done" {
+            lines.push(format!("闭环：{}", owner_close_drop_hint(&item.id)));
         }
     }
     if !item.class.is_empty() {
@@ -9152,6 +9384,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         "list" | "ls" => list_cmd(rest),
         "show" => show_cmd(rest),
         "add" | "new" => add_cmd(rest),
+        "ask" => ask_cmd(rest),
         "wait" => wait_cmd(rest),
         "close" => close_cmd(rest),
         "reopen" => reopen_cmd(rest),
@@ -9162,9 +9395,17 @@ pub fn command(args: &[String]) -> Res<i32> {
         "ack-drop" => ack_drop_cmd(rest),
         "import-md" => import_md_cmd(rest),
         "import-dag" => import_dag_cmd(rest),
-        other => Err(format!(
-            "unknown work subcommand: '{other}' (expected: list, show, add, wait, close, reopen, drop, defer, claim, unclaim, ack-drop, import-md, import-dag)"
-        )),
+        other => {
+            let mut msg = format!(
+                "unknown work subcommand: '{other}' (expected: list, show, add, ask, wait, close, reopen, drop, defer, claim, unclaim, ack-drop, import-md, import-dag)"
+            );
+            if matches!(other, "answer" | "decide" | "approve" | "reject") {
+                msg.push_str(
+                    "；闭环所有者事项请用 delegate work close <Qxx> --evidence \"所有者：…\"（否决用 delegate work drop <Qxx> --reason \"…\"）",
+                );
+            }
+            Err(msg)
+        }
     }
 }
 
@@ -9338,6 +9579,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
             "deferred": counts.get("deferred").copied().unwrap_or(0),
             "claimed": counts.get("claimed").copied().unwrap_or(0),
             "done": counts.get("done").copied().unwrap_or(0),
+            "ownerPending": counts.get("owner_pending").copied().unwrap_or(0),
             "ownerOpen": work_pulse.owner_open,
             "activePool": work_pulse.active_pool,
             "waitingDep": work_pulse.waiting_dep,
@@ -9571,6 +9813,7 @@ pub(crate) fn build_unified_work_view(
                 run_id: w.latest_run_id().unwrap_or("").to_string(),
                 missing_class: w.is_missing_class(),
                 is_claimed,
+                is_owner_pending: is_owner_pending_item(w),
             }
         })
         .collect();
@@ -9613,6 +9856,10 @@ pub(crate) fn build_unified_work_view(
 
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
     for r in &all_rows {
+        if r.is_owner_pending {
+            *counts.entry("owner_pending").or_insert(0) += 1;
+            continue;
+        }
         if r.is_claimed && r.state != "done" {
             *counts.entry("claimed").or_insert(0) += 1;
             continue;
@@ -9703,6 +9950,7 @@ fn render_owner_list(
         .collect();
 
     let mut open: Vec<&WorkItem> = Vec::new();
+    let mut deferred: Vec<&WorkItem> = Vec::new();
     let mut dropped: Vec<&WorkItem> = Vec::new();
     let mut closed: Vec<&WorkItem> = Vec::new();
     for w in owner_items.drain(..) {
@@ -9712,9 +9960,18 @@ fn render_owner_list(
             } else {
                 closed.push(w);
             }
+        } else if w.state == "deferred" {
+            deferred.push(w);
         } else {
             open.push(w);
         }
+    }
+
+    let mut blocking_by_id: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut wait_secs_by_id: HashMap<&str, i64> = HashMap::new();
+    for w in open.iter().chain(deferred.iter()).chain(dropped.iter()).chain(closed.iter()) {
+        blocking_by_id.insert(w.id.as_str(), owner_blocking_ids(&w.id, items));
+        wait_secs_by_id.insert(w.id.as_str(), owner_waiting_secs(w, now_epoch));
     }
 
     open.sort_by(|a, b| {
@@ -9728,7 +9985,29 @@ fn render_owner_list(
             .as_ref()
             .map(|o| OwnerInfo::kind_priority(&o.kind))
             .unwrap_or(9);
-        ka.cmp(&kb).then_with(|| a.id.cmp(&b.id))
+        let ba = !blocking_by_id.get(a.id.as_str()).is_none_or(Vec::is_empty);
+        let bb = !blocking_by_id.get(b.id.as_str()).is_none_or(Vec::is_empty);
+        let wa = wait_secs_by_id.get(a.id.as_str()).copied().unwrap_or(0);
+        let wb = wait_secs_by_id.get(b.id.as_str()).copied().unwrap_or(0);
+        ka.cmp(&kb)
+            .then_with(|| bb.cmp(&ba))
+            .then_with(|| wb.cmp(&wa))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    deferred.sort_by(|a, b| {
+        let ka = a
+            .owner
+            .as_ref()
+            .map(|o| OwnerInfo::kind_priority(&o.kind))
+            .unwrap_or(9);
+        let kb = b
+            .owner
+            .as_ref()
+            .map(|o| OwnerInfo::kind_priority(&o.kind))
+            .unwrap_or(9);
+        ka.cmp(&kb)
+            .then_with(|| a.defer_until.cmp(&b.defer_until))
+            .then_with(|| a.id.cmp(&b.id))
     });
     dropped.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
     closed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
@@ -9742,29 +10021,35 @@ fn render_owner_list(
     let n_nod = count_kind("nod");
     let n_card = count_kind("card");
     let n_dir = count_kind("direction");
+    let expand_deferred = show_all || state_filter == Some("deferred");
 
     if json_mode {
-        for w in &open {
+        let emit_owner_json = |w: &WorkItem| {
             let mut obj = w.to_json();
+            let ws = wait_secs_by_id.get(w.id.as_str()).copied().unwrap_or(0);
+            let bl = blocking_by_id.get(w.id.as_str()).cloned().unwrap_or_default();
             obj["repoLabel"] = json!(w.repo_label());
             obj["focus"] = json!(focus_for_item(w, items, state, now_epoch));
             obj["next"] = json!(next_action_for(w, items, state));
+            obj["waitingSecs"] = json!(ws);
+            obj["waitingAge"] = json!(crate::eta::format_age_short(ws));
+            obj["blocking"] = json!(bl);
             println!("{obj}");
+        };
+        for w in &open {
+            emit_owner_json(w);
+        }
+        if expand_deferred {
+            for w in &deferred {
+                emit_owner_json(w);
+            }
         }
         for w in &dropped {
-            let mut obj = w.to_json();
-            obj["repoLabel"] = json!(w.repo_label());
-            obj["focus"] = json!(focus_for_item(w, items, state, now_epoch));
-            obj["next"] = json!(next_action_for(w, items, state));
-            println!("{obj}");
+            emit_owner_json(w);
         }
         if show_all || state_filter == Some("done") {
             for w in &closed {
-                let mut obj = w.to_json();
-                obj["repoLabel"] = json!(w.repo_label());
-                obj["focus"] = json!(focus_for_item(w, items, state, now_epoch));
-                obj["next"] = json!(next_action_for(w, items, state));
-                println!("{obj}");
+                emit_owner_json(w);
             }
         }
         let drop_snap = crate::owner_drop::inspect_readonly(state, items, None);
@@ -9783,6 +10068,7 @@ fn render_owner_list(
             "nod": n_nod,
             "card": n_card,
             "direction": n_dir,
+            "deferred": deferred.len(),
             "dropped": dropped.len(),
             "closed": closed.len(),
         });
@@ -9793,13 +10079,18 @@ fn render_owner_list(
         return Ok(0);
     }
 
+    let deferred_part = if deferred.is_empty() {
+        String::new()
+    } else {
+        format!(" · 暂缓 {}", deferred.len())
+    };
     let dropped_part = if dropped.is_empty() {
         String::new()
     } else {
         format!(" · 已否 {}", dropped.len())
     };
     println!(
-        "等你 {}（动手 {n_act} · 点头 {n_nod} · 看卡 {n_card} · 方向 {n_dir}）{dropped_part}",
+        "等你 {}（动手 {n_act} · 点头 {n_nod} · 看卡 {n_card} · 方向 {n_dir}）{deferred_part}{dropped_part}",
         open.len()
     );
 
@@ -9822,12 +10113,19 @@ fn render_owner_list(
                 } else {
                     ow.ask.as_str()
                 };
+                let ws = wait_secs_by_id.get(w.id.as_str()).copied().unwrap_or(0);
+                let age_tag = format!(" · 已等 {}", crate::eta::format_age_short(ws));
                 let missing_tag = if w.is_missing_owner_fields() {
                     " · 缺建议"
                 } else {
                     ""
                 };
-                println!("[{}] [{}] {}{}", w.id, w.repo_label(), ask, missing_tag);
+                println!("[{}] [{}] {}{}{}", w.id, w.repo_label(), ask, age_tag, missing_tag);
+                if let Some(bl) = blocking_by_id.get(w.id.as_str()) {
+                    if !bl.is_empty() {
+                        println!("  阻塞：{}", bl.join("、"));
+                    }
+                }
                 if let Some(loc) = owner_drop_location_for(w) {
                     println!(
                         "  交付位置：本机材料可放 {loc}，主控会自动看到（跨机或网页操作请在对话说一声）"
@@ -9848,8 +10146,52 @@ fn render_owner_list(
                 if !w.brief.is_empty() {
                     println!("  卡片：{}", w.brief);
                 }
-                println!("  下一步：delegate {}", next_action_for(w, items, state));
+                if w.is_missing_owner_fields() {
+                    println!("  {}", owner_backfill_hint(&w.id));
+                }
+                println!("  下一步：{}", owner_close_drop_hint(&w.id));
             }
+        }
+    }
+
+    if !deferred.is_empty() {
+        if expand_deferred {
+            println!("\n## 暂缓 ({})", deferred.len());
+            for w in &deferred {
+                let ow = w.owner.as_ref().unwrap();
+                let ask = if ow.ask.is_empty() {
+                    w.title.as_str()
+                } else {
+                    ow.ask.as_str()
+                };
+                let until_str = if w.defer_until.is_empty() {
+                    "已到期"
+                } else {
+                    w.defer_until.as_str()
+                };
+                let reason_str = if w.defer_reason.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{}", w.defer_reason)
+                };
+                println!(
+                    "[{}] [{}] [{}] {} · 暂缓（至 {}{}）",
+                    w.id,
+                    OwnerInfo::kind_label(&ow.kind),
+                    w.repo_label(),
+                    ask,
+                    until_str,
+                    reason_str
+                );
+                if let Some(bl) = blocking_by_id.get(w.id.as_str()) {
+                    if !bl.is_empty() {
+                        println!("  阻塞：{}", bl.join("、"));
+                    }
+                }
+                println!("  下一步：{}", owner_close_drop_hint(&w.id));
+            }
+        } else {
+            println!("（另有 {} 项已暂缓：delegate work --owner --all）", deferred.len());
         }
     }
 
@@ -10278,6 +10620,10 @@ fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<ParsedWaitAr
                     wf.verify_on.push(cond);
                 }
             }
+            "--title" if allow_clear => {
+                let raw = take_val(key, &mut i)?;
+                extra.entry(key.to_string()).or_default().push(raw);
+            }
             "--needs-owner"
             | "--class"
             | "--files"
@@ -10330,8 +10676,8 @@ fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<ParsedWaitAr
                     "--drop-path",
                 ];
                 let usage = if allow_clear {
-                    valid.extend_from_slice(&["--no-needs-verify", "--no-auto", "--clear"]);
-                    "delegate work wait <Wxx|Qxx|Dxxx> [--repo DIR] [--class C] [--files P] [--after-applied X] [--after-work W] [--wait-owner Q] [--needs-owner K] [--drop-path P] [--brief FILE] [--no-auto] [--clear] [--json]"
+                    valid.extend_from_slice(&["--title", "--no-needs-verify", "--no-auto", "--clear"]);
+                    "delegate work wait <Wxx|Qxx|Dxxx> [--title TEXT] [--repo DIR] [--class C] [--files P] [--after-applied X] [--after-work W] [--wait-owner Q] [--needs-owner K] [--drop-path P] [--brief FILE] [--no-auto] [--clear] [--json]"
                 } else {
                     "delegate work add \"<title>\" [--repo DIR] [--class C] [--files P] [--done-when TEXT] [--brief FILE] [--after-applied X] [--needs-owner K] [--drop-path P] [--json]"
                 };
@@ -10873,6 +11219,431 @@ fn add_cmd(args: &[String]) -> Res<i32> {
     Ok(0)
 }
 
+fn suggest_owner_kind(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    let best = OWNER_KINDS
+        .iter()
+        .map(|&k| (levenshtein(&low, k), k))
+        .min_by_key(|&(d, _)| d);
+    match best {
+        Some((d, k)) if d <= 2 => format!("（你是不是想写 '{k}'？）"),
+        _ => String::new(),
+    }
+}
+
+fn ask_cmd(args: &[String]) -> Res<i32> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut kind_flag: Option<String> = None;
+    let mut title_flag: Option<String> = None;
+    let mut rec_raw: Option<String> = None;
+    let mut if_undecided_raw: Option<String> = None;
+    let mut cost_raw: Option<String> = None;
+    let mut blocks_raw: Vec<String> = Vec::new();
+    let mut drop_path_raw: Option<String> = None;
+    let mut brief_raw: Option<String> = None;
+    let mut repo_raw: Option<String> = None;
+    let mut class_raw: Option<String> = None;
+    let mut qid_raw: Option<String> = None;
+    let mut json_mode = crate::output::json_enabled();
+
+    let usage = "delegate work ask [nod|act|card|direction] \"<具体问句>\" [--kind K] [--title \"<短标题>\"] --rec \"<推荐>\" --if-undecided \"<不定后果>\" --cost \"<成本>\" [--blocks W318[,W319]] [--drop-path <rel>] [--brief <file>] [--repo <dir>] [--class <c>] [--qid Qxx|Dxxx] [--json]";
+    let valid_flags = [
+        "--kind",
+        "--title",
+        "--rec",
+        "--recommendation",
+        "--if-undecided",
+        "--cost",
+        "--blocks",
+        "--drop-path",
+        "--brief",
+        "--repo",
+        "--class",
+        "--qid",
+        "--id",
+        "--json",
+    ];
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let (key, inline) = a
+            .split_once('=')
+            .map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+        let take_val = |k: &str, idx: &mut usize| -> Res<String> {
+            match inline {
+                Some(v) => Ok(v.to_string()),
+                None => {
+                    *idx += 1;
+                    args.get(*idx)
+                        .cloned()
+                        .ok_or_else(|| format!("argument {k}: expected one argument"))
+                }
+            }
+        };
+        match key {
+            "--json" => json_mode = true,
+            "--kind" => kind_flag = Some(take_val(key, &mut i)?),
+            "--title" => title_flag = Some(take_val(key, &mut i)?),
+            "--rec" | "--recommendation" => rec_raw = Some(take_val(key, &mut i)?),
+            "--if-undecided" => if_undecided_raw = Some(take_val(key, &mut i)?),
+            "--cost" => cost_raw = Some(take_val(key, &mut i)?),
+            "--blocks" => blocks_raw.push(take_val(key, &mut i)?),
+            "--drop-path" => drop_path_raw = Some(take_val(key, &mut i)?),
+            "--brief" => brief_raw = Some(take_val(key, &mut i)?),
+            "--repo" => repo_raw = Some(take_val(key, &mut i)?),
+            "--class" => class_raw = Some(take_val(key, &mut i)?),
+            "--qid" | "--id" => qid_raw = Some(take_val(key, &mut i)?),
+            other if other.starts_with('-') => {
+                return Err(unrecognized_arg(a, &valid_flags, usage));
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let kind_from_flag = match kind_flag.as_deref() {
+        Some(raw) => {
+            let k = raw.trim();
+            if !OWNER_KINDS.contains(&k) {
+                return Err(format!(
+                    "invalid --kind '{k}' (expected: {}){}",
+                    OWNER_KINDS.join("|"),
+                    suggest_owner_kind(k)
+                ));
+            }
+            Some(k.to_string())
+        }
+        None => None,
+    };
+
+    let (kind, ask_str) = match positional.len() {
+        0 => return Err(format!("usage: {usage}")),
+        1 => {
+            let p0 = positional[0].trim();
+            if OWNER_KINDS.contains(&p0) {
+                return Err(format!(
+                    "delegate work ask {p0} 缺少 <具体问句>（例：delegate work ask {p0} \"是否允许…？\" --rec \"…\" --if-undecided \"…\" --cost \"…\"）"
+                ));
+            }
+            let k = kind_from_flag.unwrap_or_else(|| "nod".to_string());
+            (k, p0.to_string())
+        }
+        2 => {
+            let k0 = positional[0].trim();
+            let ask0 = positional[1].trim();
+            if !OWNER_KINDS.contains(&k0) {
+                return Err(format!(
+                    "invalid owner kind '{k0}' (expected: {}){}",
+                    OWNER_KINDS.join("|"),
+                    suggest_owner_kind(k0)
+                ));
+            }
+            if let Some(ref kf) = kind_from_flag {
+                if kf != k0 {
+                    return Err(format!(
+                        "冲突的类别：位置参数 '{k0}' 与 --kind '{kf}' 不一致"
+                    ));
+                }
+            }
+            (k0.to_string(), ask0.to_string())
+        }
+        _ => {
+            return Err(
+                "delegate work ask 收到过多位置参数（问句如含空格请用引号括起来，例如：delegate work ask nod \"是否允许…？\" --rec \"…\" --if-undecided \"…\" --cost \"…\"）"
+                    .into(),
+            );
+        }
+    };
+
+    if ask_str.is_empty() {
+        return Err("delegate work ask 需要非空 <具体问句>".into());
+    }
+
+    let explicit_title = match title_flag.as_deref() {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return Err("--title requires a non-empty value".into());
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+
+    let drop_path = match drop_path_raw.as_deref() {
+        Some(raw) => crate::config::validate_relative_drop_path(raw, "--drop-path")?,
+        None => String::new(),
+    };
+
+    let (final_title, owner_info) = if kind == "direction" {
+        let t = explicit_title.unwrap_or_else(|| clip_chars(&ask_str, 60));
+        (
+            t,
+            OwnerInfo {
+                kind: kind.clone(),
+                ask: ask_str.clone(),
+                recommendation: rec_raw.as_deref().map(str::trim).unwrap_or("").to_string(),
+                if_undecided: if_undecided_raw
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string(),
+                cost: cost_raw.as_deref().map(str::trim).unwrap_or("").to_string(),
+                drop_path,
+                last_drop_hint: String::new(),
+            },
+        )
+    } else {
+        let validated = validate_owner_fields(
+            Some(ask_str.as_str()),
+            rec_raw.as_deref(),
+            if_undecided_raw.as_deref(),
+            cost_raw.as_deref(),
+            explicit_title.as_deref(),
+        )?;
+        let t = explicit_title.unwrap_or_else(|| clip_chars(&validated.ask, 60));
+        (
+            t,
+            OwnerInfo {
+                kind: kind.clone(),
+                ask: validated.ask,
+                recommendation: validated.recommendation,
+                if_undecided: validated.if_undecided,
+                cost: validated.cost,
+                drop_path,
+                last_drop_hint: String::new(),
+            },
+        )
+    };
+
+    let explicit_id = if let Some(raw_id) = qid_raw {
+        let norm = normalize_work_id(&raw_id)
+            .ok_or_else(|| format!("invalid id '{raw_id}' (expected Qxx or Dxxx)"))?;
+        if !is_owner_id(&norm) {
+            return Err(format!(
+                "owner work item id must start with Q or D (got '{norm}')"
+            ));
+        }
+        Some(norm)
+    } else {
+        None
+    };
+
+    let mut blocks_ids: Vec<String> = Vec::new();
+    for raw in &blocks_raw {
+        let mut parsed_any = false;
+        for part in raw.split(',') {
+            let tok = part.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let norm = normalize_work_id(tok)
+                .ok_or_else(|| format!("invalid --blocks work id '{tok}' (expected W001...)"))?;
+            if !blocks_ids.contains(&norm) {
+                blocks_ids.push(norm);
+            }
+            parsed_any = true;
+        }
+        if !parsed_any {
+            return Err("argument --blocks: expected one or more work ids (e.g. W318 or W318,W319)".into());
+        }
+    }
+
+    let repo_explicit = repo_raw.is_some();
+    let repo = match repo_raw.as_deref() {
+        Some(p) => normalize_repo_arg(p)?,
+        None => current_repo_str(),
+    };
+    let work_class = match class_raw.as_deref() {
+        Some(raw) => validate_work_class(raw)?,
+        None => String::new(),
+    };
+    let brief = brief_raw.unwrap_or_default();
+
+    let state = state_dir();
+    fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+    touch_caller_session();
+    let cur_caller = caller().unwrap_or_default();
+    let now_iso = iso();
+    let prefetch = prefetch_reconcile_for_state(&state, &[]);
+
+    let (created_id, dup_warnings, hooked_targets, outcome) = {
+        let _guard = crate::locks::acquire_state(&state).map_err(|e| e.to_string())?;
+        let mut items = load_raw(&state);
+        let _ = migrate_legacy_locked(&state, &mut items);
+
+        let qid = if let Some(ref eid) = explicit_id {
+            if items.iter().any(|w| w.id == *eid) {
+                return Err(format!("work item '{eid}' already exists"));
+            }
+            eid.clone()
+        } else {
+            next_owner_id(&items, &kind)
+        };
+
+        // Atomically validate all --blocks targets before any mutation
+        let mut target_positions: Vec<usize> = Vec::with_capacity(blocks_ids.len());
+        let owner_cond = format!("owner:{qid}");
+        for tid in &blocks_ids {
+            let Some(pos) = items.iter().position(|w| w.id == *tid) else {
+                return Err(format!(
+                    "work item '{tid}' not found (list with: delegate work --all)"
+                ));
+            };
+            if items[pos].state == "done" {
+                return Err(format!("work item '{tid}' is already done"));
+            }
+            if items[pos].owner.is_some() {
+                return Err(format!(
+                    "work item '{tid}' is an owner item and cannot be targeted by --blocks"
+                ));
+            }
+            if has_work_cycle(&items, tid, std::slice::from_ref(&owner_cond)) {
+                return Err(format!("dependency cycle detected when blocking '{tid}'"));
+            }
+            target_positions.push(pos);
+        }
+
+        // Same-repo duplicate check (non-blocking, stderr only)
+        let repo_key = canonical_repo_key(&repo);
+        let new_toks = tokenize_for_match(&owner_info.ask);
+        let mut dups: Vec<String> = Vec::new();
+        for existing in &items {
+            if existing.state == "done" || existing.owner.is_none() {
+                continue;
+            }
+            if !repo_key.is_empty() && canonical_repo_key(&existing.repo) != repo_key {
+                continue;
+            }
+            let existing_ow = existing.owner.as_ref().unwrap();
+            let existing_ask = if existing_ow.ask.trim().is_empty() {
+                existing.title.as_str()
+            } else {
+                existing_ow.ask.as_str()
+            };
+            let existing_waiters = waiting_work_for_owner(&existing.id, &items);
+            let shared_blocks: Vec<&str> = blocks_ids
+                .iter()
+                .filter(|bid| existing_waiters.iter().any(|w| &w.id == *bid))
+                .map(String::as_str)
+                .collect();
+            let mut reason_tag = if !shared_blocks.is_empty() {
+                Some(format!("已阻塞 {}", shared_blocks.join("、")))
+            } else {
+                None
+            };
+            if reason_tag.is_none() && new_toks.len() >= 2 {
+                let old_toks = tokenize_for_match(&format!("{} {}", existing.title, existing_ask));
+                if old_toks.len() >= 2 {
+                    let shared = new_toks.intersection(&old_toks).count();
+                    let denom = new_toks.len().min(old_toks.len()).max(1);
+                    let ratio = shared as f64 / denom as f64;
+                    if (shared >= 2 && ratio >= 0.5) || (shared >= 3 && ratio >= 0.45) {
+                        reason_tag = Some(format!("问句相近（重合 {shared} 词）"));
+                    }
+                }
+            }
+            if let Some(why) = reason_tag {
+                dups.push(format!(
+                    "提示：同仓已有未关闭所有者项 [{}] {}（{}）",
+                    existing.id,
+                    clip_chars(existing_ask, 36),
+                    why
+                ));
+                if dups.len() >= 2 {
+                    break;
+                }
+            }
+        }
+
+        let init_state = if kind == "direction" {
+            "active"
+        } else {
+            "attention"
+        };
+        let q_item = WorkItem {
+            id: qid.clone(),
+            title: final_title,
+            repo: repo.clone(),
+            repo_explicit,
+            state: init_state.to_string(),
+            class: work_class,
+            brief,
+            owner: Some(owner_info),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso.clone(),
+            origin: "manual".into(),
+            caller: cur_caller,
+            ..Default::default()
+        };
+        items.push(q_item);
+
+        let mut hooked: Vec<(String, Vec<String>)> = Vec::with_capacity(target_positions.len());
+        for pos in target_positions {
+            let target = &mut items[pos];
+            if !target.wait_on.contains(&owner_cond) {
+                target.wait_on.push(owner_cond.clone());
+            }
+            if target.owner_ref.is_empty() {
+                target.owner_ref = qid.clone();
+            }
+            target.defer_reason.clear();
+            target.defer_until.clear();
+            target.defer_streak = 0;
+            target.run_defers.clear();
+            target.updated_at = now_iso.clone();
+            hooked.push((target.id.clone(), target.runs.clone()));
+        }
+
+        let _ = crate::owner_drop::sync_locked(&state, &mut items, None);
+        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        save_raw(&state, &items)?;
+        (qid, dups, hooked, rec)
+    };
+
+    let _ = emit_reconcile_events_and_dispatch(&state, &outcome);
+    for (wid, w_runs) in &hooked_targets {
+        crate::hook::record_action("wait_on", w_runs, Some(wid), false);
+    }
+    for warn in &dup_warnings {
+        eprintln!("{warn}");
+    }
+
+    let items = load_raw(&state);
+    let final_item = items.iter().find(|w| w.id == created_id).unwrap();
+    if json_mode {
+        let mut out = final_item.to_json();
+        if !blocks_ids.is_empty() {
+            out["blocking"] = json!(blocks_ids);
+        }
+        println!("{out}");
+    } else {
+        let ask_disp = final_item
+            .owner
+            .as_ref()
+            .map(|o| o.ask.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&final_item.title);
+        let block_suffix = if blocks_ids.is_empty() {
+            String::new()
+        } else {
+            format!(" · 阻塞：{}", blocks_ids.join("、"))
+        };
+        println!(
+            "已登记 [{}] [{}] {}（{}）{block_suffix} · 卡片：delegate work show {}",
+            final_item.id,
+            OwnerInfo::kind_label(&kind),
+            ask_disp,
+            final_item.state,
+            final_item.id
+        );
+        println!("拍板后闭环：{}", owner_close_drop_hint(&final_item.id));
+    }
+    Ok(0)
+}
+
 fn wait_cmd(args: &[String]) -> Res<i32> {
     let ParsedWaitArgs {
         positional,
@@ -10901,6 +11672,16 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
                 ));
             }
             Some(k.to_string())
+        }
+        None => None,
+    };
+    let title_update = match extra.get("--title").and_then(|v| v.last()) {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return Err("--title requires a non-empty value".into());
+            }
+            Some(t.to_string())
         }
         None => None,
     };
@@ -10952,10 +11733,11 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
         && repo_update.is_none()
         && class_update.is_none()
         && files_update.is_none()
+        && title_update.is_none()
         && needs_owner_kind.is_none()
         && !has_owner_field_updates
     {
-        return Err("work wait requires at least one condition (--repo / --class / --files / --after-applied / --after-delivered / --after-work / --wait-owner / --needs-owner / --after-time / --needs-verify / --verify-on / --brief / --ask / --recommendation / --if-undecided / --cost / --drop-path / --no-auto / --clear)".into());
+        return Err("work wait requires at least one condition (--title / --repo / --class / --files / --after-applied / --after-delivered / --after-work / --wait-owner / --needs-owner / --after-time / --needs-verify / --verify-on / --brief / --ask / --recommendation / --if-undecided / --cost / --drop-path / --no-auto / --clear)".into());
     }
 
     let recorded_wait_on = !wf.wait_on.is_empty() || needs_owner_kind.is_some();
@@ -11057,6 +11839,24 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
             extra_owner_ref = Some(qid.clone());
             Some(qid)
         } else {
+            let old_title_trimmed = target_title.trim().to_string();
+            let old_ask_trimmed = items[pos]
+                .owner
+                .as_ref()
+                .map(|o| o.ask.trim().to_string())
+                .unwrap_or_default();
+            let title_derived_from_ask = !old_ask_trimmed.is_empty()
+                && (old_title_trimmed == old_ask_trimmed
+                    || old_title_trimmed == clip_chars(&old_ask_trimmed, 60));
+            let mut sync_title_from_ask: Option<String> = None;
+            if let Some(ref new_t) = title_update {
+                if let Some(ref ow) = items[pos].owner {
+                    let eff_ask = ask_raw.as_deref().map(str::trim).unwrap_or(ow.ask.trim());
+                    if ow.kind != "direction" && !eff_ask.is_empty() && new_t == eff_ask {
+                        return Err("--ask 须写具体问句，不能直接等于标题".into());
+                    }
+                }
+            }
             if has_owner_field_updates {
                 let Some(ow) = items[pos].owner.as_mut() else {
                     return Err("--ask / --recommendation / --if-undecided / --cost / --drop-path 仅用于所有者事项（Q/D）或配合 --needs-owner 使用".into());
@@ -11066,8 +11866,16 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
                     if v.is_empty() {
                         return Err("--ask requires a non-empty question".into());
                     }
-                    if ow.kind != "direction" && v == target_title.trim() {
-                        return Err("--ask 须写具体问句，不能直接等于标题".into());
+                    if ow.kind != "direction" {
+                        if let Some(ref new_t) = title_update {
+                            if v == new_t.as_str() {
+                                return Err("--ask 须写具体问句，不能直接等于标题".into());
+                            }
+                        } else if title_derived_from_ask {
+                            sync_title_from_ask = Some(clip_chars(v, 60));
+                        } else if v == old_title_trimmed.as_str() {
+                            return Err("--ask 须写具体问句，不能直接等于标题".into());
+                        }
                     }
                     ow.ask = v.to_string();
                 }
@@ -11095,6 +11903,11 @@ fn wait_cmd(args: &[String]) -> Res<i32> {
                 if let Some(ref dp) = drop_path_update {
                     ow.drop_path = dp.clone();
                 }
+            }
+            if let Some(new_t) = title_update {
+                items[pos].title = new_t;
+            } else if let Some(synced_t) = sync_title_from_ask {
+                items[pos].title = synced_t;
             }
             None
         };
@@ -11799,13 +12612,19 @@ fn defer_cmd(args: &[String]) -> Res<i32> {
     fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let now_iso = iso();
 
-    let (deferred_item, deferred_run_only): (WorkItem, Option<String>) = {
+    let raw_reason = r.clone();
+    let (deferred_item, deferred_run_only, has_open_owner_wait, open_repo_owners): (
+        WorkItem,
+        Option<String>,
+        bool,
+        Vec<(String, String)>,
+    ) = {
         let _guard = crate::locks::acquire_state(&state).map_err(|e| e.to_string())?;
         let mut items = load_raw(&state);
         let _ = migrate_legacy_locked(&state, &mut items);
         let _ = crate::owner_drop::sync_locked(&state, &mut items, None);
 
-        if let Some(norm) = normalize_work_id(&raw) {
+        let (snap, run_only_rid) = if let Some(norm) = normalize_work_id(&raw) {
             let pos = items.iter().position(|w| w.id == norm).ok_or_else(|| {
                 format!("work item '{norm}' not found (list with: delegate work --all)")
             })?;
@@ -11880,8 +12699,71 @@ fn defer_cmd(args: &[String]) -> Res<i32> {
                 save_raw(&state, &items)?;
                 (snap, None)
             }
-        }
+        };
+
+        let open_owners = open_owner_ids(&items);
+        let has_owner_wait = item_has_open_owner_wait(&snap, &open_owners);
+        let target_repo_key = canonical_repo_key(&snap.repo);
+        let mut same_repo_owners: Vec<(&WorkItem, bool, i64)> = items
+            .iter()
+            .filter(|w| is_owner_pending_item(w))
+            .filter(|w| {
+                target_repo_key.is_empty() || canonical_repo_key(&w.repo) == target_repo_key
+            })
+            .map(|w| {
+                let has_bl = !owner_blocking_ids(&w.id, &items).is_empty();
+                let ws = owner_waiting_secs(w, now_epoch);
+                (w, has_bl, ws)
+            })
+            .collect();
+        same_repo_owners.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        let top_owners: Vec<(String, String)> = same_repo_owners
+            .into_iter()
+            .take(2)
+            .map(|(w, _, _)| {
+                let label = w
+                    .owner
+                    .as_ref()
+                    .map(|o| o.ask.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(w.title.as_str());
+                (w.id.clone(), label.to_string())
+            })
+            .collect();
+        (snap, run_only_rid, has_owner_wait, top_owners)
     };
+
+    if deferred_item.owner.is_none()
+        && !has_open_owner_wait
+        && matches_owner_defer_keyword(&raw_reason)
+    {
+        if !open_repo_owners.is_empty() {
+            let existing_hints: Vec<String> = open_repo_owners
+                .iter()
+                .map(|(qid, label)| {
+                    format!(
+                        "[{qid}] {} → delegate work wait {} --wait-owner {qid}",
+                        clip_chars(label, 24),
+                        deferred_item.id
+                    )
+                })
+                .collect();
+            eprintln!(
+                "提示：暂缓原因含所有者拍板语义；若在等所有者决定，优先关联既有项（{}），或新建：delegate work ask nod \"<问题>\" --rec \"…\" --if-undecided \"…\" --cost \"…\" --blocks {}",
+                existing_hints.join("；"),
+                deferred_item.id
+            );
+        } else {
+            eprintln!(
+                "提示：暂缓原因含所有者拍板语义；若在等所有者决定，建议登记所有者案头以免遗忘：delegate work ask nod \"<问题>\" --rec \"…\" --if-undecided \"…\" --cost \"…\" --blocks {}",
+                deferred_item.id
+            );
+        }
+    }
 
     if let Some(ref rid) = deferred_run_only {
         events::mark_runs_read(std::slice::from_ref(rid));
@@ -13201,6 +14083,7 @@ mod tests {
             run_id: String::new(),
             missing_class: false,
             is_claimed: false,
+            is_owner_pending: false,
         };
         let rendered = format_table_row(&row);
         assert!(rendered.chars().count() <= 100, "row too long: {rendered}");
@@ -14100,7 +14983,8 @@ mod tests {
 成本：半天开发
 在等它的工作：
   - [W001] 接入新路由 · 完成条件：全量单测与灰度通过 · 说明：docs/plan/routing-a.md
-  - [W002] 清理旧路由配置 · 完成条件：删除旧配置并跑通冒烟";
+  - [W002] 清理旧路由配置 · 完成条件：删除旧配置并跑通冒烟
+闭环：delegate work close Q10 --evidence \"所有者：…\"（否决：delegate work drop Q10 --reason \"…\"）";
         assert_eq!(card, expected);
 
         let _ = fs::remove_dir_all(&dir);
@@ -14429,6 +15313,7 @@ mod tests {
             run_id: String::new(),
             missing_class: items[0].is_missing_class(),
             is_claimed: false,
+            is_owner_pending: false,
         };
         let rendered = format_table_row(&row);
         assert!(rendered.ends_with(" · 缺类别"), "{rendered}");
@@ -14570,6 +15455,7 @@ mod tests {
             run_id: String::new(),
             missing_class: true,
             is_claimed: false,
+            is_owner_pending: false,
         };
         let rendered = format_table_row(&row);
         assert!(rendered.chars().count() <= 100, "len={} {rendered}", rendered.chars().count());
@@ -15566,6 +16452,7 @@ mod tests {
             run_id: r1.clone(),
             missing_class: false,
             is_claimed: false,
+            is_owner_pending: false,
         };
         let rendered = format_table_row_with_width(&row, 200);
         assert!(

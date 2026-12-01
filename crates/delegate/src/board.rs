@@ -672,6 +672,9 @@ pub struct ResumeOwnerItem {
     pub recommendation: String,
     pub drop_hint: Option<String>,
     pub repo: String,
+    pub waiting_secs: i64,
+    pub waiting_age: String,
+    pub blocking: Vec<String>,
     pub next: String,
 }
 
@@ -692,6 +695,7 @@ pub struct ResumeBoard {
     pub unregistered_active: Vec<ResumeUnregisteredRun>,
     pub pending_deliveries: Vec<ResumePendingDelivery>,
     pub owner_items: Vec<ResumeOwnerItem>,
+    pub deferred_owner_count: usize,
     pub colab: ResumeColabSummary,
 }
 
@@ -758,6 +762,9 @@ impl ResumeBoard {
                     "ask": o.ask,
                     "recommendation": o.recommendation,
                     "repo": o.repo,
+                    "waitingSecs": o.waiting_secs,
+                    "waitingAge": o.waiting_age,
+                    "blocking": o.blocking,
                     "next": o.next,
                 });
                 if let Some(ref dh) = o.drop_hint {
@@ -874,6 +881,21 @@ impl ResumeBoard {
                 } else {
                     format!(" [{}]", o.repo)
                 };
+                let text = if o.ask.trim().is_empty() {
+                    o.title.as_str()
+                } else {
+                    o.ask.as_str()
+                };
+                let age_part = if o.waiting_age.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · 已等 {}", o.waiting_age)
+                };
+                let blocking_part = if o.blocking.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · 阻塞 {}", o.blocking.join("、"))
+                };
                 let rec_part = if o.recommendation.is_empty() {
                     String::new()
                 } else {
@@ -886,10 +908,16 @@ impl ResumeBoard {
                     .map(|h| format!(" · 新交付：{}", history::clip_chars(&clean_inline(h), 36)))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "- [{}] [{}]{repo_part} {}{rec_part}{drop_part} · {}\n",
-                    o.id, o.kind_label, o.title, o.next
+                    "- [{}] [{}]{repo_part} {text}{age_part}{blocking_part}{rec_part}{drop_part} · {}\n",
+                    o.id, o.kind_label, o.next
                 ));
             }
+        }
+        if self.deferred_owner_count > 0 {
+            out.push_str(&format!(
+                "（另有 {} 项已暂缓：delegate work --owner --all）\n",
+                self.deferred_owner_count
+            ));
         }
 
         out.push_str("\n## Colab 状态\n");
@@ -1158,30 +1186,45 @@ pub fn build_resume_summary_in(
     unregistered_active.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut active_cards: Vec<(u8, String, ResumeActiveCard)> = Vec::new();
-    let mut owner_items: Vec<(u8, String, ResumeOwnerItem)> = Vec::new();
+    let mut owner_items: Vec<ResumeOwnerItem> = Vec::new();
+    let mut deferred_owner_count: usize = 0;
 
     for w in &work_items {
-        if w.state == "done" || w.state == "deferred" {
+        if w.state == "done" {
+            continue;
+        }
+        if w.state == "deferred" {
+            if w.owner
+                .as_ref()
+                .is_some_and(|o| matches!(o.kind.as_str(), "nod" | "act" | "card"))
+            {
+                deferred_owner_count += 1;
+            }
             continue;
         }
         let repo = short_repo_name(&w.repo);
         if let Some(ref ow) = w.owner {
-            owner_items.push((
-                work::OwnerInfo::kind_priority(&ow.kind),
-                w.id.clone(),
-                ResumeOwnerItem {
-                    id: w.id.clone(),
-                    kind: ow.kind.clone(),
-                    kind_label: work::OwnerInfo::kind_label(&ow.kind).to_string(),
-                    title: history::clip_chars(&clean_inline(&w.title), 60),
-                    ask: history::clip_chars(&clean_inline(&ow.ask), 80),
-                    recommendation: history::clip_chars(&clean_inline(&ow.recommendation), 80),
-                    drop_hint: (!ow.last_drop_hint.trim().is_empty())
-                        .then(|| ow.last_drop_hint.trim().to_string()),
-                    repo,
-                    next: format!("delegate work show {}", w.id),
-                },
-            ));
+            if !matches!(ow.kind.as_str(), "nod" | "act" | "card") {
+                continue;
+            }
+            let wait_secs = work::owner_waiting_secs(w, now_epoch);
+            let wait_age = crate::eta::format_age_short(wait_secs);
+            let blocking = work::owner_blocking_ids(&w.id, &work_items);
+            owner_items.push(ResumeOwnerItem {
+                id: w.id.clone(),
+                kind: ow.kind.clone(),
+                kind_label: work::OwnerInfo::kind_label(&ow.kind).to_string(),
+                title: history::clip_chars(&clean_inline(&w.title), 60),
+                ask: history::clip_chars(&clean_inline(&ow.ask), 80),
+                recommendation: history::clip_chars(&clean_inline(&ow.recommendation), 80),
+                drop_hint: (!ow.last_drop_hint.trim().is_empty())
+                    .then(|| ow.last_drop_hint.trim().to_string()),
+                repo,
+                waiting_secs: wait_secs,
+                waiting_age: wait_age,
+                blocking,
+                next: format!("delegate work show {}", w.id),
+            });
             continue;
         }
 
@@ -1253,7 +1296,12 @@ pub fn build_resume_summary_in(
 
     active_cards.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     pending_deliveries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    owner_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    owner_items.sort_by(|a, b| {
+        (!b.blocking.is_empty())
+            .cmp(&(!a.blocking.is_empty()))
+            .then_with(|| b.waiting_secs.cmp(&a.waiting_secs))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let colab = match crate::colab::inspect_readonly_in(cache, now_epoch) {
         Some(snap) => {
@@ -1298,7 +1346,8 @@ pub fn build_resume_summary_in(
         active_cards: active_cards.into_iter().map(|(_, _, c)| c).collect(),
         unregistered_active: unregistered_active.into_iter().map(|(_, _, r)| r).collect(),
         pending_deliveries: pending_deliveries.into_iter().map(|(_, _, d)| d).collect(),
-        owner_items: owner_items.into_iter().map(|(_, _, o)| o).collect(),
+        owner_items,
+        deferred_owner_count,
         colab,
     }
 }
@@ -1654,6 +1703,117 @@ mod tests {
         let summary_no_colab = build_resume_summary_in(&state, &empty_cache, &runs_list, now);
         assert!(!summary_no_colab.colab.configured);
         assert_eq!(summary_no_colab.colab.compact_line, "Colab: 未配置");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_owner_items_show_ask_age_blocking_order_exclude_direction_and_note_deferred() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-board-owner-resume-{}-{}",
+            std::process::id(),
+            epoch()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let now = iso_epoch("2026-12-01T12:00:00Z").unwrap();
+        let work_lines = [
+            json!({
+                "id": "D001",
+                "title": "长期架构方向",
+                "repo": "/tmp/demo-repo",
+                "state": "active",
+                "owner": {"kind": "direction", "ask": "是否转向微服务？"},
+                "createdAt": "2026-11-20T00:00:00Z",
+                "stateSince": "2026-11-20T00:00:00Z",
+            }),
+            json!({
+                "id": "Q01",
+                "title": "旧待拍板标题",
+                "repo": "/tmp/demo-repo",
+                "state": "attention",
+                "owner": {"kind": "nod", "ask": "是否允许删旧表？", "recommendation": "建议删"},
+                "createdAt": "2026-11-30T00:00:00Z",
+                "stateSince": "2026-11-30T00:00:00Z",
+            }),
+            json!({
+                "id": "Q02",
+                "title": "新阻塞项标题",
+                "repo": "/tmp/demo-repo",
+                "state": "attention",
+                "owner": {"kind": "act", "ask": "请提供测试证书", "recommendation": "上传到 drop"},
+                "createdAt": "2026-12-01T10:00:00Z",
+                "stateSince": "2026-12-01T10:00:00Z",
+            }),
+            json!({
+                "id": "Q03",
+                "title": "空问句回退标题",
+                "repo": "/tmp/demo-repo",
+                "state": "attention",
+                "owner": {"kind": "card", "ask": "", "recommendation": "看报告"},
+                "createdAt": "2026-12-01T11:30:00Z",
+                "stateSince": "2026-12-01T11:30:00Z",
+            }),
+            json!({
+                "id": "Q04",
+                "title": "已暂缓所有者项",
+                "repo": "/tmp/demo-repo",
+                "state": "deferred",
+                "deferReason": "等下周",
+                "deferUntil": "2026-12-10T00:00:00Z",
+                "owner": {"kind": "nod", "ask": "下周是否上线？", "recommendation": "建议"},
+                "createdAt": "2026-12-01T00:00:00Z",
+                "stateSince": "2026-12-01T00:00:00Z",
+            }),
+            json!({
+                "id": "W318",
+                "title": "配置证书并验证",
+                "repo": "/tmp/demo-repo",
+                "state": "blocked",
+                "waitOn": ["owner:Q02"],
+                "createdAt": "2026-12-01T10:00:00Z",
+                "stateSince": "2026-12-01T10:00:00Z",
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        fs::write(state.join("work.jsonl"), work_lines).unwrap();
+
+        let summary = build_resume_summary_in(&state, &cache, &[], now);
+        // Excludes D001 (direction) and Q04 (deferred); keeps Q02, Q01, Q03.
+        assert_eq!(summary.owner_items.len(), 3);
+        assert_eq!(summary.deferred_owner_count, 1);
+        // Sorted by blocking first (Q02 blocks W318), then longest wait (Q01 = 36h > Q03 = 30m).
+        assert_eq!(summary.owner_items[0].id, "Q02");
+        assert_eq!(summary.owner_items[0].blocking, vec!["W318".to_string()]);
+        assert_eq!(summary.owner_items[0].waiting_secs, 7200);
+        assert_eq!(summary.owner_items[0].waiting_age, "2h");
+        assert_eq!(summary.owner_items[1].id, "Q01");
+        assert_eq!(summary.owner_items[2].id, "Q03");
+
+        let md = summary.render_markdown();
+        assert!(md.contains("待所有者拍板 3"), "{md}");
+        assert!(!md.contains("[D001]"), "direction must be excluded: {md}");
+        assert!(md.contains("请提供测试证书"), "must render ask not just title: {md}");
+        assert!(md.contains("已等 2h"), "{md}");
+        assert!(md.contains("阻塞 W318"), "{md}");
+        assert!(md.contains("是否允许删旧表？"), "must render Q01 ask: {md}");
+        assert!(md.contains("空问句回退标题"), "empty ask falls back to title: {md}");
+        assert!(md.contains("（另有 1 项已暂缓：delegate work --owner --all）"), "{md}");
+
+        let js = summary.to_json();
+        assert_eq!(js["counts"]["ownerItems"], 3);
+        assert_eq!(js["ownerItems"][0]["id"], "Q02");
+        assert_eq!(js["ownerItems"][0]["waitingSecs"], 7200);
+        assert_eq!(js["ownerItems"][0]["waitingAge"], "2h");
+        assert_eq!(js["ownerItems"][0]["blocking"], json!(["W318"]));
 
         let _ = fs::remove_dir_all(&dir);
     }

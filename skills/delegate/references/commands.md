@@ -15,7 +15,7 @@
 | `apply [<run> …] [--dry-run] [--merge] [--allow-dirty-overlap] [--resume-regenerate] [--verify\|--no-verify] [--keep] [--keep-open] [--keep-commits\|--commit [-m "<标题>" \| --message "<标题>" \| -F <文件>]] [--closes <Wxx>] [--json]` | 按序将 worktree 改动合入源工作区（只写入不提交），先检目标文件是否已有未提交改动（忽略本 run 自写相同内容），有重叠默认拒绝并给先提交或 `--allow-dirty-overlap` 两选项；人读 stdout 首行与末行固定 `APPLY OK <run>` / `APPLY FAILED（<阶段>） <run>`，默认不提交并列同事标题，成功倒数第二行印 `delegate files <run>`，遇错即停报 `failedStep`/`writtenFiles`；`acceptStillValid` 不为 true 时末次合入后经 lane 重跑验收（`applyVerify: false` 关闭）。`--keep-commits` 按序 cherry-pick；`--commit` 按全链文件集暂存并压成单提交（支持 `-m`/`--message`/`-F` 空格传值，提交失败时维持取消暂存）；合入默认自动关闭关联工作项（`--keep-open` 强制留 `verify`，`--closes <Wxx>` 显式关闭）；尾部提示解锁下游与 `verify` 留存原因，成功后按 `worktree.cleanOnApply` 归档删 worktree |
 | `busy <资源名>` | 有实际运行的匹配命令时逐行列 run、命令和持续秒数，退出 0；空闲无输出、退出 1 |
 | `wait [<run>...\|--all] [--since <SEQ>] [--max <时长>] [--no-result] [--full] [--progress]` | 无参和带名字的 `wait <run>...` 默认同 `--any`：返回上次 wait 之后所有进入终态或提问态的 run（首个给全文，其余给一行摘要加 `result` 命令）；`--since <SEQ>` 仅返回 `seq > SEQ` 的事件并输出新游标，同时更新 `cursors.json`；`--all` / `--until-all` 等全部（单次最多 50 分钟）。人读末行给本会话剩余数和原样重跑命令 |
-| `work [list\|show\|add\|wait\|close\|drop\|defer\|import-md\|import-dag] ...` | 统一工作表（7 态/6 列/卡片、`--class feat\|unblock\|infra\|docs`、`import-dag` 批量导依赖图、`--after-applied`、`owner:Qxx`、`--auto`、`defer`），见 [工作表](worktable.md) |
+| `work [list\|show\|add\|ask\|wait\|close\|drop\|defer\|import-md\|import-dag] ...` | 统一工作表（7 态/6 列/卡片、`work ask` 一等所有者案头登记与 `--blocks` 原子阻塞、`--class`、`import-dag`、`--after-applied`、`owner:Qxx`、`--auto`、`defer` 误用护栏），见 [工作表](worktable.md) |
 | `fill stats [--since 24h] [--repo <路径>] [--all] [--json]` | 按当前 `fill.target` 统计 premerge 冲突率、返工率、未合入峰值、lane 排队占比、每 10 次交付 agy 周额度、只读 run 数与 agy 占比，并提示停止线（仅提醒不自动降档） |
 | `hook check [--format claude\|agy\|json] [--cwd <目录>]` | 零锁零 git Stop 钩子内核：单件渐进披露、卡链分与跨仓 30m 穿透、Claude/`agy` 双格式适配 |
 | `hook pending [--json] [--cwd <目录>]` | 按优先级每项一行列出全部待办类别、状态与下一步命令（第 2 层视图，只读不写冷却） |
@@ -25,14 +25,14 @@
 | `sign [--check] [--json] [<run>]` | 记录或校验 `controllerReviewPaths` diff 的 SHA-256 签字（`sign.json`）；改一字即失效（`--check` 有效退出 0，未签/失效退出 1），供合入员验签，不改 `apply` 语义 |
 | `merge [--ready\|<run>...] [--name <名>] [--json]` | 独立集成 worktree 串行 3-way 合入（重生、逐个 `accept`、末尾 `mergeAccept`，按 `autoMerge` 出 `merge-report.md` 供 `apply --keep-commits` 落回）；`merge list [--all]` 查批次，见 [合入员与 Radar](merge-and-radar.md) |
 | `radar [run\|list\|board\|pick\|schedule]` | 跑 `radar.collect` 算指纹，变化时派只读 scout 去重写 `<state>/radar/<repo>/board.md`；`pick <id>` 出草稿，`schedule` 给定时说明，见 [合入员与 Radar](merge-and-radar.md) |
-| `status [<run>...] [--all] [--json] [--files]` | 跨本机已登记仓库（`repos.json` 与活跃 `*.slot`，非当前仓标 `[<repo>]`；远端执行标 `远端:@<host>`/命令/时长，不跨机聚合远端机器本地独立 run）首行计数并列待处理任务与未完成待办（零锁直读 `index.json`；人读默认与 `--all` 均将 reply 链折为末环一行「`<名>（第 N 轮）`」，`--json` 保留每轮，`--json --files` 带文件数组），`status <run>` 展开实际工作树路径/已清理归档与本机试跑命令、各轮原文与远端输出尾部，末行指向 `history` |
+| `status [<run>...] [--all] [--json] [--files]` | 跨本机已登记仓库（`repos.json` 与活跃 `*.slot`，非当前仓标 `[<repo>]`；远端标 `远端:@<host>`/命令/时长）首行计数（有开放非暂缓 `nod/act/card` 所有者项时追加 `· 待拍板 N`、尾部附 1 行紧缩索引、`--json` 输出 `ownerPending`）并列待处理任务与未完成待办（零锁直读 `index.json`，人读折 reply 链为末环，`--json --files` 带文件数组），`status <run>` 展开工作树/归档、试跑命令与各轮原文，末行指 `history` |
 | `snapshot --json [--repo <路径>...] [--events-limit N]` | 零锁、零子进程一次输出全机 runs、work、events、lane、queue、merges 与 candidates 快照（供 TUI 与工具使用） |
 | `note [<run> ["<文字>"\|--done [<序号>\|--all]]] [--all] [--json]` | `work.jsonl` 薄壳：追加、查看或完成 run/续做链待办，自动迁入旧 `notes.json`，`clean` 后保留 |
 | `handoff [--out <路径>]` | 生成未清理未合入任务与待办的一页交接索引（默认 `.local/run/delegate/HANDOFF.md`），含净改动、新增 `TODO(master)`、迁移文件与重叠文件 |
 | `adopt <run>…` | `/clear` 后接手整链 caller（已归档时支持从归档续接） |
 | `history [关键词…] [--since <时长>] [--state <状态>] [--limit N] [--json]` | 查本仓库永久追加索引 `history.jsonl`（老的在上新的在下，每条一行指向 `show`）；关键词匹配名字、提示词与结论，中文支持单字加二元组 |
 | `show [<run>] [--json]` | 第二层单 run 摘要：提示词前几行、确定性结论段、验收行、实际工作树路径（含 pool 槽位，已清理标归档位置）、合入后源仓库同文件提交（现查 `git log`）、续做链与归档路径，末行指向 `result`/`patch`/本机试跑/归档原文；clean 后从归档读，归档过期说明「原文已过期，仅剩索引」 |
-| `board [--path\|--resume\|--json]` | 无参刷新并打印本工作区自动委派看板（默认 `BOARD.md`，`.delegate.json` `board` 可配）；`--resume` / `--json` 零锁只读输出一屏开发 Board 恢复摘要（推进中卡片及当前阶段、待合入交付、待所有者拍板 `owner` 项与 Colab 只读状态），面向压缩上下文或新开会话 |
+| `board [--path\|--resume\|--json]` | 无参刷新并打印本工作区看板（默认 `BOARD.md`）；`--resume` / `--json` 零锁只读输出一屏恢复摘要（推进中卡片、待合入交付、待所有者拍板具体 `ask`/已等时长/阻塞下游且排除 `direction` 并尾注暂缓数、Colab 只读状态） |
 | `result [<run>] [--round N\|--all\|--rounds] [--path] [--no-mark] [--json]` | 输出答复；`--round N`/`--all`/`--rounds` 查单轮、全部或索引 |
 | `stop <run>...` | 终止任务及其 scope、进程组；若丢弃未投递追加，输出丢弃条数与 `appends.json` 原文路径 |
 | `clean <run>...\|--finished [--force] [--sync]` | 删除已结束任务（默认原子移入 trash 异步回收，`--sync` 同步；清理前先归档全文与补丁，并检测是否已进 HEAD 以解锁 `run_applied`）；`.truncated` 不阻止清理，`--finished` 默认保留未合入工作树与未回报结果 |

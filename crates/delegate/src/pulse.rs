@@ -396,6 +396,17 @@ pub fn split_pending_runs_refs(
     let mut open_work_run_ids: HashSet<&str> = HashSet::new();
     let mut suppressed_work_ids: HashSet<&str> = HashSet::new();
     let mut suppressed_run_ids: HashSet<&str> = HashSet::new();
+    let mut open_owner_ids_upper: HashSet<String> = HashSet::new();
+    for w in work_items_json {
+        if !b(w, "ephemeral") && s(w, "state") != "done" && w["owner"].is_object() {
+            let wid = s(w, "id").trim();
+            if !wid.is_empty() {
+                open_owner_ids_upper.insert(wid.to_ascii_uppercase());
+            }
+        }
+    }
+    let mut owner_blocked_work_ids: HashSet<&str> = HashSet::new();
+    let mut owner_blocked_run_ids: HashSet<&str> = HashSet::new();
     for w in work_items_json {
         if b(w, "ephemeral") || s(w, "state") == "done" {
             continue;
@@ -408,6 +419,18 @@ pub fn split_pending_runs_refs(
         if item_suppressed && !wid.is_empty() {
             suppressed_work_ids.insert(wid);
         }
+        let item_owner_blocked = !w["owner"].is_object()
+            && !open_owner_ids_upper.is_empty()
+            && w["waitOn"].as_array().is_some_and(|arr| {
+                arr.iter().filter_map(Value::as_str).any(|c| {
+                    c.strip_prefix("owner:").is_some_and(|raw| {
+                        open_owner_ids_upper.contains(&raw.trim().to_ascii_uppercase())
+                    })
+                })
+            });
+        if item_owner_blocked && !wid.is_empty() {
+            owner_blocked_work_ids.insert(wid);
+        }
         if let Some(runs_arr) = w["runs"].as_array() {
             for r in runs_arr {
                 if let Some(rid) = r.as_str() {
@@ -415,6 +438,9 @@ pub fn split_pending_runs_refs(
                         open_work_run_ids.insert(rid);
                         if item_suppressed {
                             suppressed_run_ids.insert(rid);
+                        }
+                        if item_owner_blocked {
+                            owner_blocked_run_ids.insert(rid);
                         }
                     }
                 }
@@ -495,6 +521,18 @@ pub fn split_pending_runs_refs(
         let question = b(st, "question") && !replied;
         let result_read = !s(st, "resultReadAt").trim().is_empty();
         let zero_change = hook_check::is_zero_change_delivery_ref(st, &by_id);
+        if state == "delivered"
+            && mode == "write"
+            && !applied
+            && !cleaned
+            && !replied
+            && !question
+            && result_read
+            && (owner_blocked_run_ids.contains(rid)
+                || (!wid.is_empty() && owner_blocked_work_ids.contains(wid)))
+        {
+            continue;
+        }
         if !hook_check::is_run_pending_actionable(
             state,
             mode,
@@ -1546,6 +1584,98 @@ mod tests {
         assert_eq!(
             hook_check::classify_pending_runs(&owned),
             vec!["20261130-140000-genuine-pending".to_string()]
+        );
+    }
+
+    #[test]
+    fn split_pending_runs_exempts_read_unmerged_write_blocked_on_open_owner_q() {
+        let now_ep = parse_iso_or_date_ep("2026-12-01T12:00:00Z").unwrap();
+        let r_read = json!({
+            "run": "20261201-100000-write-read",
+            "name": "write-read",
+            "state": "delivered",
+            "mode": "write",
+            "applied": false,
+            "workId": "W318",
+            "resultReadAt": "2026-12-01T10:10:00Z",
+            "finishedAt": "2026-12-01T10:05:00Z",
+            "changes": {"files": 2, "added": 10, "deleted": 1},
+        });
+        let r_unread = json!({
+            "run": "20261201-101500-write-unread",
+            "name": "write-unread",
+            "state": "delivered",
+            "mode": "write",
+            "applied": false,
+            "workId": "W319",
+            "finishedAt": "2026-12-01T10:15:00Z",
+            "changes": {"files": 1, "added": 5, "deleted": 0},
+        });
+        let r_question = json!({
+            "run": "20261201-102000-write-question",
+            "name": "write-question",
+            "state": "delivered",
+            "mode": "write",
+            "applied": false,
+            "question": true,
+            "workId": "W318",
+            "resultReadAt": "2026-12-01T10:21:00Z",
+            "finishedAt": "2026-12-01T10:20:00Z",
+            "changes": {"files": 1, "added": 3, "deleted": 0},
+        });
+        let all = vec![&r_read, &r_unread, &r_question];
+
+        let works_open = vec![
+            json!({
+                "id": "Q01",
+                "state": "attention",
+                "owner": {"kind": "nod", "ask": "是否允许合入？"},
+            }),
+            json!({
+                "id": "W318",
+                "state": "blocked",
+                "waitOn": ["owner:Q01"],
+                "runs": ["20261201-100000-write-read", "20261201-102000-write-question"],
+            }),
+            json!({
+                "id": "W319",
+                "state": "blocked",
+                "waitOn": ["owner:Q01"],
+                "runs": ["20261201-101500-write-unread"],
+            }),
+        ];
+        let split_open = split_pending_runs_refs(&all, &works_open, now_ep);
+        assert!(
+            !split_open.active_pending.contains(&"20261201-100000-write-read".to_string()),
+            "read unmerged write run blocked on open owner:Q01 must be excluded: {split_open:?}"
+        );
+        assert!(
+            split_open.active_pending.contains(&"20261201-101500-write-unread".to_string()),
+            "unread write delivery must NOT be exempted: {split_open:?}"
+        );
+        assert!(
+            split_open.active_pending.contains(&"20261201-102000-write-question".to_string()),
+            "questioning run must NOT be exempted: {split_open:?}"
+        );
+
+        // Once Q01 is closed (`done`), W318's read unmerged run immediately returns to controllerPending.
+        let works_closed = vec![
+            json!({
+                "id": "Q01",
+                "state": "done",
+                "owner": {"kind": "nod", "ask": "是否允许合入？"},
+            }),
+            json!({
+                "id": "W318",
+                "state": "attention",
+                "waitOn": ["owner:Q01"],
+                "runs": ["20261201-100000-write-read"],
+            }),
+        ];
+        let split_closed = split_pending_runs_refs(&[&r_read], &works_closed, now_ep);
+        assert!(
+            split_closed.active_pending.contains(&"20261201-100000-write-read".to_string()),
+            "closing Q01 must restore run to controllerPending: {split_closed:?}"
         );
     }
 }

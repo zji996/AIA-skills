@@ -2055,6 +2055,29 @@ fn work_deferred_runs(work_items: &[WorkItem], now: i64) -> (HashSet<String>, Ha
     (fresh, expired)
 }
 
+fn work_owner_blocked_refs(work_items: &[WorkItem]) -> (HashSet<String>, HashSet<String>) {
+    let open_owners = work::open_owner_ids(work_items);
+    let mut blocked_wids = HashSet::new();
+    let mut blocked_runs = HashSet::new();
+    if open_owners.is_empty() {
+        return (blocked_wids, blocked_runs);
+    }
+    for item in work_items {
+        if item.state == "done" || item.owner.is_some() {
+            continue;
+        }
+        if work::item_has_open_owner_wait(item, &open_owners) {
+            blocked_wids.insert(item.id.clone());
+            for r in &item.runs {
+                if !r.is_empty() {
+                    blocked_runs.insert(r.clone());
+                }
+            }
+        }
+    }
+    (blocked_wids, blocked_runs)
+}
+
 fn resolve_source_repo_for_run(obj: &Value, repo_root: Option<&Path>) -> Option<PathBuf> {
     if let Some(rr) = repo_root {
         if rr.is_dir() {
@@ -3592,6 +3615,7 @@ fn evaluate_core(
     let mut adoptable_seen: HashSet<String> = HashSet::new();
 
     let (work_fresh_def, work_expired_def) = work_deferred_runs(&work_items, now);
+    let (work_owner_blocked_wids, work_owner_blocked_runs) = work_owner_blocked_refs(&work_items);
     let work_overlays = work::collect_active_run_overlays(&work_items, now);
     let mut claimed_items: Vec<ClaimedDisplay> = Vec::new();
     for item in &work_items {
@@ -3756,6 +3780,23 @@ fn evaluate_core(
             // Check stall-chain cross-repo / cross-session penetration (追加 1)
             let zero_change = is_zero_change_delivery(&obj, &all_by_id);
             let is_unmerged_write = st == "delivered" && run_mode == "write" && !zero_change;
+            let has_result_read_for_owner_gate = if !s(&obj, "resultReadAt").trim().is_empty() {
+                true
+            } else {
+                let rdir_raw = s(&obj, "dir").trim();
+                if !rdir_raw.is_empty() {
+                    let meta = json(Path::new(rdir_raw).join("meta.json"));
+                    !s(&meta, "resultReadAt").trim().is_empty()
+                } else {
+                    false
+                }
+            };
+            let is_owner_blocked_chain = is_unmerged_write
+                && has_result_read_for_owner_gate
+                && ((!wid_meta.is_empty() && work_owner_blocked_wids.contains(wid_meta))
+                    || chain_ids
+                        .iter()
+                        .any(|cid| work_owner_blocked_runs.contains(cid)));
             if is_unmerged_write
                 && is_run_verbatim_in_source_head(
                     &obj,
@@ -3770,6 +3811,7 @@ fn evaluate_core(
                 && is_unmerged_write
                 && !blocked_downstream.is_empty()
                 && !is_deferred_chain
+                && !is_owner_blocked_chain
                 && (caller_dead || wait_secs >= stall_penetrate_secs);
             let can_takeover = allow_cross_session
                 && repo.is_current
@@ -3869,7 +3911,7 @@ fn evaluate_core(
                 ) {
                     continue;
                 }
-                if is_deferred_chain {
+                if is_deferred_chain || is_owner_blocked_chain {
                     continue;
                 }
                 record_adoptable();

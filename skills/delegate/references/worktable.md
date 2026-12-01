@@ -11,22 +11,22 @@
 
 ## 2. 四层渐进式披露
 
-1. **第 0 层**：`delegate work` 首行输出 `工作表：需处理 … · 就绪 … · 待闭环 … · 推进中 … · 等待 … · 暂缓 …`。
+1. **第 0 层**：`delegate work` 首行输出 `工作表：需处理 … · 就绪 … · 待闭环 … · 推进中 … · 等待 … · 暂缓 …`（有开放非暂缓 `nod/act/card` 所有者项时另剥离显 `· 待拍板 N`，不计入主控 `需处理`；0 时不印）。
 2. **第 1 层**：6 列紧凑表（`id` / `repo` / `title` / `state` / `focus` / `next`）；未绑定工作项的活跃/待处理 run 自动按续做链折叠合表为完整可粘贴的 `R:<引用>`（唯一 slug 或完整 run id，不截断加省略号），`next` 列命令亦完整可直接复制执行；默认折叠 `blocked`/`deferred` 计数，`--all` 展开，`--state done` 查已关闭。
 3. **第 2 层**：`delegate work show <ID>` 展示完整卡片（完成条件、前置逐条 `✓/⏳`、关联运行链、产物、待办、暂缓/关闭依据）与宿主确定性写出的第 3 层原文指针。
 4. **第 3 层**：按卡片指针按需读取 `delegate result <run>`、`delegate diff <run> --total`、任务说明文件或 `docs/owner/README.md`。
 
 ## 3. 命令速查
 
-- `delegate work [--owner] [--all] [--state <态>] [--repo <名>] [--rebuild] [--json]`：查看工作表（`--owner` 按 动手/点头/看卡/方向 与 已否 纯文本展示所有者事项，缺字段的既有 Q 项行尾标「缺建议」；`--rebuild` 强制重算派生状态与迁移）。
-- `delegate work show <Wxx|Qxx|Dxxx|R:id> [--json]`：查看工作项或所有者事项卡片（Q 项卡片附「在等它的工作」列出挂 `owner:<Qxx>` 的 W 项）。
-- `delegate work add "<标题>" [--repo <目录>] [--class feat|unblock|infra|docs] [--files <前缀>] [--done-when "<条件>"] [--needs-verify] [--brief <文件>] [--needs-owner nod|act|card --ask "…" --recommendation "…" --if-undecided "…" --cost "…" [--drop-path <相对路径>]] [--verify-on <条件>] [--after-applied <run|Wxx>] [--after-delivered <run>] [--after-work <Wxx>] [--wait-owner <Qxx>] [--after-time <4h|YYYY-MM-DD|ISO>] [--artifact <路径>] [--owner-kind act|nod|card|direction --ask "…" --qid <Qxx|Dxxx> --recommendation "…" --if-undecided "…" --cost "…" [--drop-path <相对路径>]] [--auto -- <start参数>]`：立项或新建所有者事项（`Q`/`D` 编号，卡片路径用 `--brief`）；`--brief` 指向其它仓库、或标题/说明点名路径都在另一个已登记仓库时登记会提醒一句（不阻断）。
-  - 自动派发仓库优先级：显式 `--repo <目录>`（`add`/`wait` 可设可改）> 前置运行（`--after-applied <run|Wxx>` 对应最近一次运行）所在仓库 > 登记时仓库（旧无 `repo` 项保持原 `cwd` 行为）；最终选定仓库写入派发日志与工作表。
-  - `--class feat|unblock|infra|docs`（`add`/`wait`）：价值类别（功能/解锁/基建/文档）；缺类别不参与补位且 `work` 行尾标「缺类别」。
-  - `--needs-owner <nod|act|card>`（`add`/`wait`）：建 `Qxx` 并挂 `owner:Qxx` 进 `blocked`；与 `--owner-kind <act|nod|card>` 均须填 `--ask`（非标题问句）、`--recommendation`、`--if-undecided`、`--cost`（`direction` 除外）；可选 `--drop-path <相对路径>` 指定精确交接路径，配了仓库 `ownerDrop` 或 `--drop-path` 的 `act` 项在 `work show` 与 `work --owner` 展示交付位置。命中审批/对外/删除/不可逆等词且无前置仅警告。
-  - `--needs-verify` / `--verify-on <COND>`（`add`/`wait`）：`apply` 默认自动关为 `done`（`closedKind: auto`）；仅显式 `--needs-verify`、未满足 `--verify-on`（`run_applied:`/`work_applied:`/`work_closed:`/`owner:`/`commit_exists:<sha>`/`human:<文字>`，拒 `cmd:`）、`artifacts`、未勾 `followups`、仍有在跑/提问 run、合入未过 run、所有者项或 `apply --keep-open` 时留 `verify` 并说明原因。`human:<文字>` 恒为待人工确认、仅能 `work close --evidence` 关闭；无 `runs`、无 `--brief` 且无 `--auto` 的项挂 `human:` 或 `--needs-verify` 时解锁后直接进入并停在 `verify` 态（有 `--brief`/`--auto` 的未跑项仍先留 `ready`）；如需上 `work --owner` 案头请所有者动手仍建 `Qxx`。
-  - 缺说明：`add`/`import-md` 没带 `--brief` 且无 `--auto`、无 `runs` 时不计入写链 ETA、也不提示 `delegate start`（改为提示补 `--brief` 或直接 `work close --evidence`），建好 1 小时宽限后进入 Stop 钩子提醒，工作表标 `缺说明`。
-- `delegate work wait <Wxx|Qxx> [--repo <目录>] [--class <类>] [--files <前缀>] [同上前置] [--needs-verify|--no-needs-verify] [--needs-owner nod|act|card ...] [--ask … --recommendation … --if-undecided … --cost … --drop-path <相对路径>] [--verify-on <条件>] [--brief <文件>] [--no-auto] [--clear]`：更新仓库、类别、路径、前置、闭环策略或说明（同态不重置 `state_since`）；`--clear` 仅清 `wait_on`、不清除 `--auto`（清自动派发用 `--no-auto`，同一次调用替换前置直接落 `blocked` 不经 `ready`）；run/Wxx/Qxx 参数按格式严格校验。
+- `delegate work [--owner] [--all] [--state <态>] [--repo <名>] [--rebuild] [--json]`：查看工作表；`--owner` 按 动手/点头/看卡/方向 分组（组内有阻塞下游优先→等待久降序，显示 `已等 …`、阻塞下游与 `close`/`drop` 双命令；暂缓项默认折叠并在顶行计 `· 暂缓 N`，`--all` 展开；缺字段 Q 项标「缺建议」并印 `work wait` 补齐命令）。
+- `delegate work ask [nod|act|card|direction] "<具体问句>" [--kind <k>] [--title "<短标题>"] --rec "<推荐>" --if-undecided "<后果>" --cost "<成本>" [--blocks Wxx[,Wyy]] [--drop-path <相对路径>] [--brief <文件>] [--repo <目录>] [--class <类>] [--qid Qxx|Dxxx] [--json]`：一等所有者案头登记命令（1 个位置参数默认 `nod`，2 个位置参数严检首参枚举防拼错，省略 `--title` 自动裁剪问句 60 字不自锁，`direction` 免填推荐/后果/成本；`--blocks` 同锁原子挂 `owner:Qxx` 并清目标 `defer_*`/`run_defers` 转 `blocked`，任一目标非法原子报错；同仓重复仅写 stderr 不污染 `--json`）。
+- `delegate work show <Wxx|Qxx|Dxxx|R:id> [--json]`：查看工作项或所有者事项卡片（Q 项卡片附「在等它的工作」、缺字段补齐建议与 `close`/`drop` 闭环双命令）。
+- `delegate work add "<标题>" [--repo <目录>] [--class feat|unblock|infra|docs] [--files <前缀>] [--done-when "<条件>"] [--needs-verify] [--brief <文件>] [--needs-owner nod|act|card --ask "…" --rec "…" --if-undecided "…" --cost "…"] [--verify-on <条件>] [--after-applied <run|Wxx>] [--after-delivered <run>] [--after-work <Wxx>] [--wait-owner <Qxx>] [--after-time <4h|YYYY-MM-DD|ISO>] [--artifact <路径>] [--owner-kind <k> ...] [--auto -- <start参数>]`：立项或建项（`--brief`/路径指向他仓仅提醒不阻断）。
+  - 自动派发仓库优先级：显式 `--repo`（`add`/`wait` 可设可改）> `--after-applied` 最近 run 仓库 > 登记时仓库。
+  - `--class feat|unblock|infra|docs`（`add`/`wait`）：价值类别；缺类别不参与补位且行尾标「缺类别」。
+  - `--needs-owner` / `--owner-kind`：非 `direction` 须填四字段；`act` 配仓库 `ownerDrop` 或 `--drop-path` 时在 `work show`/`work --owner` 展交付位置。命中拍板/批准/审批/对外/删除/不可逆等词且无前置仅警告并提示 `work ask`。
+  - `--needs-verify` / `--verify-on <COND>`：`apply` 默认自动关 `done`；仅显式 `--needs-verify`、未满足 `--verify-on`（`run_applied:`/`work_applied:`/`work_closed:`/`owner:`/`commit_exists:<sha>`/`human:<文字>`，拒 `cmd:`）、`artifacts`、未勾 `followups`、在跑/提问/未过 run、所有者项或 `apply --keep-open` 留 `verify`。无 `runs`/`--brief`/`--auto` 且挂 `human:`/`--needs-verify` 解锁直入 `verify`；无 `--brief`/`--auto`/`runs` 的 `ready` 项 1h 后进 Stop 提醒并标 `缺说明`。
+- `delegate work wait <Wxx|Qxx> [--title "<标题>"] [--repo <目录>] [--class <类>] [--files <前缀>] [同上前置] [--needs-verify|--no-needs-verify] [--needs-owner nod|act|card ...] [--ask … --rec … --if-undecided … --cost … --drop-path <相对路径>] [--verify-on <条件>] [--brief <文件>] [--no-auto] [--clear]`：更新字段、前置、闭环策略或补齐 Q 项四字段（`title` 由 `ask` 派生时改 `--ask` 自动同步 `title` 不自锁；`--clear` 仅清 `wait_on`，清自动派发用 `--no-auto`）。
 - `delegate work ack-drop [<path>|--all] [--repo <目录>] [--json]`：确认仓库 `ownerDrop` 交接目录的无关新文件为已读（同一 `(mtimeNs, size)` 不再拦截或唤醒 `deferred`）；`work close/drop <Qxx>` 自动确认匹配该项的文件，`events --since` 读过对应 `seq` 亦视为已读。
 - `delegate work import-dag <FILE> [--dry-run] [--repo <目录>] [--json]`：读 `{"items":[{"key","title","class","brief","doneWhen","after":[key…],"files":[前缀…],"tier","model","thinking"}]}` 批量建项（`after` 转 `work_closed:`、`files` 存前缀并附 `--auto`）；`--dry-run` 仅预览；重 key、成环或 brief 缺失整批拒绝。
 - `delegate fill stats [--since 24h] [--repo <目录>] [--all] [--json]`：按 `fill.target` 报冲突率（`>10%`）、返工率（`>28.3%`）、未合入峰值（`>5`）、lane 排队占比（`>15%`）、每 10 交付 agy 周额度与只读占比；越线仅提醒不降档，放开节奏见 [容量](capacity.md)。
@@ -34,7 +34,7 @@
 - `delegate work close <Wxx|Qxx|Dxxx|run> --evidence "<SHA/测试/所有者结论>"` / `delegate apply --closes <Wxx> <run>`：带证据关闭（支持完整 run id、`R:` 引用与唯一前缀；关闭所有者事项自动解锁等它的 `owner:Qxx` 下游；`apply --merge` 留下冲突标记时不自动关闭，工作项进入 `attention` 标「合入中（有冲突）」并提示解冲突后 `work close` 或撤销后 `reply --sync=agent`）。
 - `delegate work reopen <Wxx|Qxx|Dxxx> --reason "<重开原因>"`：将误关闭或误放弃的 `done` 工作项重新打开（记录 `reopenReason`/`reopenedAt`，清理关联 run 的 `workClosed*` 标记并按现场重算状态）。
 - `delegate work drop <Wxx|Qxx|Dxxx> --reason "<放弃/否决理由>"`：留痕放弃/否决（不自动解锁下游，TUI 按 `x` 可查「已否」）。
-- `delegate work defer <Wxx|run> --reason "<原因>" --until <4h|24h|YYYY-MM-DD|ISO>`：暂缓工作项或 run（支持完整 run id、`R:` 引用与唯一前缀，自动升格为暂缓项，必须提供理由与到期时间，取代旧 `deferred.tsv`）；已暂缓的 run 在 `status`/TUI 显示「暂缓至 HH:MM：`<原因>`」、不计入待合入且 Stop hook（含提问项）不再催促，到期照旧浮出；同一项连续暂缓 3 次在工作表标「反复暂缓」（只显示不拦截）。
+- `delegate work defer <Wxx|run> --reason "<原因>" --until <4h|24h|YYYY-MM-DD|ISO>`：暂缓工作项或 run（自动升格暂缓项，必须给理由与到期时间）；非所有者项未挂 `owner:Qxx` 却在原始 `--reason` 命中所有者/拍板/批准/审批/点头等词时在 stderr 给非阻断护栏（优先指向同仓既有 `Qxx` 或 `work ask --blocks` 模板，`--json` stdout 保持纯净）；连续暂缓 3 次标「反复暂缓」。
 - `delegate work claim <run|Wxx> --note "<在做什么>" [--until <2h|4h|ISO>]` / `delegate work unclaim <run|Wxx>`：标记主控正在亲自处理（支持完整 run id、`R:` 引用与唯一前缀；默认 2h 到期重新浮出提醒，不设硬上限）；`status`/`work`/TUI/Stop hook 统一显示「主控处理中：`<note>`（已 N 分钟）」，不计入待合入/未通过/需处理计数、Stop hook 不催；执行 `apply`、`reply`、`stop`、`clean` 或 `work close/drop/defer` 时自动清除，也可 `work unclaim` 手动清除。
 - **自动收敛假「卡主控」**：两步派发中写手已启动并采用地图的探路 run 自动标「地图已采用」并关闭（不进 attention、不催主控），探路名基于完整写手名生成不再被首句 18 字截断；只读侦察报告里无问号的陈述性清单/未核实项不再误判为提问；`reply`（含 `reply --now`）开出续作后上一轮提问与关联物化工作项自动转 `done`（证据记续作 run id）；已回复的异常终态与已清理的物化单 run 项亦随事实自动收敛。
 - `delegate hook check [--format claude|agy|json] [--cwd <目录>]`：零锁零 git Stop 钩子内核（第 1 层），单回合只拦最高优先级 1 件并把其余合进 `另有 N 件：delegate hook pending`；支持 Claude（`block`/静默）与 `agy`（`continue`/`{}`、跳过非 `NO_TOOL_CALL` 与同事进程）。
@@ -52,9 +52,7 @@
 ## 5. 适时提示、Stop Hook 分级与迁移
 
 - **尾部追加（零前缀变动）**：所有提示仅追加在命令 stdout 尾部并附宿主写出的原文位置指针：
-  - `wait` / `wait --since`：附所属工作项 1 行及受影响下游（≤3 行，沿 `parent` 链把续做叶子归到根 run 并匹配 `run_applied:`/`work_applied:`/`work_closed:`）。
-  - `apply`：立即求值 `run_applied`、`work_applied` 与 `work_closed`，打印被解锁的可执行 `start --work` 命令或自动派发结果、自动关项证据或留在 `verify` 的具体原因（`--keep-open` 强制留 `verify`）。
-  - `merge`：提示本次批次合入落盘后将解锁哪些下游项。
-  - `clean`：对未关闭工作项印 1 行保留确认，不阻断清理、不写 Stop hook 拦截事件。
-- **Stop Hook 渐进披露、卡链升级与 TUI 一致口径**：`hooks/claude-code-stop.py` 缩为薄壳委托 `delegate hook check --format claude`，与 `hook pending`、`delegate-tui` 共用同一「待处理」规则（仅计未合入非零改写 run、提问、未读失败/被拒与未读只读答复；已读只读与 `cleaned` 归 TUI 默认折叠的「已收取」，续做链被取代轮次不计）。钩子严格零锁零 git，保留按 caller 隔离游标、W058 判旧/6h 接盘与同终端/目录 `adopt` 提示；优先级为 提问 > 卡链阻塞（`卡链分 = 传递阻塞下游数 × 等待分钟`，沿 `parent` 链归根；挡下游 ≥1 且原 caller 失效或满 30m 未 `defer` 时跨仓跨会话穿透带可执行命令；挡下游 `verify` 阈值 30m 且所有 `verify` 不受空闲位门控，`blocked` 项本身不报警）> 未读交付 > 在跑无人等 > 已交付未合入 > 工作项（缺说明建好 1h 宽限后提醒；冷却仍按「项 × 会话」6h 且仅把真正显示出的那 1 项记为已提醒）。每次拦截写入 `<state>/stop-hook.jsonl` 供 `delegate hook stats` 统计。
+  - `wait` / `wait --since` / `apply`：附所属工作项、受影响下游及 `verify` 留存原因；若合入/收尾后某项工程前置已全满足、唯一剩余未满足条件为开放 `owner:Qxx`（含 `verify_on`），尾部追加 1 行 `待所有者拍板 [Qxx] <问句>（建议：… · 阻塞 Wxx · 闭环：…）`。
+  - `merge` / `clean`：`merge` 提示解锁下游；`clean` 印 1 行保留确认不阻断。
+- **Stop Hook 渐进披露、所有者豁免与 TUI 一致口径**：`hooks/claude-code-stop.py` 委托 `delegate hook check`，零锁零 git，与 `hook pending`/`delegate-tui` 共用「待处理」口径。开放 `Qxx` 本身不触发 Stop 拦截；若非 `done` 工作项 `Wxx` 挂有未关闭的 `owner:Qxx`，其关联的**已读终态**未合入写任务 run 在 `Qxx` 关闭前豁免 Tier 2/5 `unmerged` 拦截且不计入 `controllerPending`（仍不豁免 Tier 1 `question` 与 Tier 3 `unread_delivery`），`work close Qxx` 后自动恢复提醒合入。优先级：提问 > 卡链阻塞（30m 跨仓穿透）> 未读交付 > 在跑无人等 > 未合入 > 工作项（6h 冷却）。每次拦截写 `<state>/stop-hook.jsonl` 供 `hook stats` 统计。
 - **自动迁移**：升级或读写 `work.jsonl` 时自动幂等迁入已登记仓库未完成的 `notes.json`（入 `verify`）与未过期的历史 `deferred.tsv`（入 `deferred`），遇旧 `manual:` 前置一次性去掉、原文按「原手动前置：…」追加进 `followup`、无其他未满足前置即转 `ready` 并写回与记一条 `work_migrated` 事件；Stop hook 不再读取 `deferred.tsv`；`delegate note` 保留为薄壳读写 `work.jsonl`。

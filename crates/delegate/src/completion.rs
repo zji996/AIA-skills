@@ -212,6 +212,177 @@ pub fn complete_words_with_colab(
             }
             Vec::new()
         }
+        "work" => {
+            const WORK_SUBCOMMANDS: &[&str] = &[
+                "list",
+                "show",
+                "add",
+                "ask",
+                "wait",
+                "close",
+                "reopen",
+                "drop",
+                "defer",
+                "claim",
+                "unclaim",
+                "ack-drop",
+                "import-md",
+                "import-dag",
+            ];
+            if prev.len() == 1 {
+                if cur.starts_with('-') {
+                    return filter_prefix(
+                        ["--owner", "--all", "--state", "--repo", "--rebuild", "--json"]
+                            .iter()
+                            .map(|s| (*s).to_string()),
+                        cur,
+                    );
+                }
+                return filter_prefix(
+                    WORK_SUBCOMMANDS.iter().map(|s| (*s).to_string()),
+                    cur,
+                );
+            }
+            match prev[1].as_str() {
+                "ask" => {
+                    let last = prev.last().map(String::as_str).unwrap_or("");
+                    if last == "--kind" {
+                        return filter_prefix(
+                            crate::work::OWNER_KINDS.iter().map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    if last == "--class" {
+                        return filter_prefix(
+                            crate::work::WORK_CLASSES.iter().map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            [
+                                "--kind",
+                                "--title",
+                                "--rec",
+                                "--recommendation",
+                                "--if-undecided",
+                                "--cost",
+                                "--blocks",
+                                "--drop-path",
+                                "--brief",
+                                "--repo",
+                                "--class",
+                                "--qid",
+                                "--id",
+                                "--json",
+                            ]
+                            .iter()
+                            .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    if prev.len() == 2 {
+                        return filter_prefix(
+                            crate::work::OWNER_KINDS.iter().map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                "wait" => {
+                    let last = prev.last().map(String::as_str).unwrap_or("");
+                    if last == "--class" {
+                        return filter_prefix(
+                            crate::work::WORK_CLASSES.iter().map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    if last == "--needs-owner" {
+                        return filter_prefix(
+                            crate::work::NEEDS_OWNER_KINDS.iter().map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            [
+                                "--title",
+                                "--repo",
+                                "--class",
+                                "--files",
+                                "--after-applied",
+                                "--after-delivered",
+                                "--after-work",
+                                "--wait-owner",
+                                "--needs-owner",
+                                "--after-time",
+                                "--needs-verify",
+                                "--no-needs-verify",
+                                "--verify-on",
+                                "--brief",
+                                "--ask",
+                                "--rec",
+                                "--recommendation",
+                                "--if-undecided",
+                                "--cost",
+                                "--drop-path",
+                                "--auto",
+                                "--no-auto",
+                                "--clear",
+                                "--json",
+                            ]
+                            .iter()
+                            .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                "list" | "ls" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--owner", "--all", "--state", "--repo", "--rebuild", "--json"]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                "defer" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--reason", "--until", "--json"]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                "close" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--evidence", "--reason", "--json"]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                "drop" | "reopen" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--reason", "--json"].iter().map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            }
+        }
         "start" | "run" => {
             if cur.starts_with('-') {
                 let collect = prev[0] == "run";
@@ -778,5 +949,19 @@ mod tests {
         let (_, _, start_opts) = help::command_spec("start").expect("start help entry");
         assert!(start_opts.iter().any(|(flag, _)| flag.starts_with("--card")));
         assert!(start_opts.iter().any(|(flag, _)| *flag == "--no-card"));
+
+        // Work subcommand & `work ask` completion + help consistency.
+        let work_subs = complete_words(&svec(&["work", ""]), missing);
+        assert!(work_subs.contains(&"ask".to_string()));
+        assert!(work_subs.contains(&"wait".to_string()));
+        let ask_kinds = complete_words(&svec(&["work", "ask", ""]), missing);
+        assert_eq!(ask_kinds, svec(&["act", "nod", "card", "direction"]));
+        let ask_flags = complete_words(&svec(&["work", "ask", "--b"]), missing);
+        assert!(ask_flags.contains(&"--blocks".to_string()));
+        assert!(ask_flags.contains(&"--brief".to_string()));
+        let wait_title = complete_words(&svec(&["work", "wait", "--t"]), missing);
+        assert!(wait_title.contains(&"--title".to_string()));
+        let (_, _, work_opts) = help::command_spec("work").expect("work help entry");
+        assert!(work_opts.iter().any(|(flag, _)| flag.starts_with("ask ")));
     }
 }

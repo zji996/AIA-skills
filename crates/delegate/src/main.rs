@@ -4235,6 +4235,22 @@ fn main_inner(args: &[String]) -> Res<i32> {
 
             let now_ts = epoch() as i64;
             let work_items_all = work::load_readonly_in(&state_root);
+            let mut owner_pending_items: Vec<(&work::WorkItem, Vec<String>, i64)> = work_items_all
+                .iter()
+                .filter(|w| work::is_owner_pending_item(w))
+                .map(|w| {
+                    let bl = work::owner_blocking_ids(&w.id, &work_items_all);
+                    let ws = work::owner_waiting_secs(w, now_ts);
+                    (w, bl, ws)
+                })
+                .collect();
+            owner_pending_items.sort_by(|a, b| {
+                (!b.1.is_empty())
+                    .cmp(&(!a.1.is_empty()))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.id.cmp(&b.0.id))
+            });
+            let owner_pending = owner_pending_items.len();
             let open_work_json: Vec<Value> = work_items_all
                 .iter()
                 .filter(|w| w.state != "done")
@@ -4467,6 +4483,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     "otherActionable": other_actionable,
                     "claimed": claimed_count,
                     "deferred": deferred_count,
+                    "ownerPending": owner_pending,
                     "controllerPending": pending_split.active_pending.len(),
                     "stalePending": pending_split.stale_pending.len(),
                     "finished": finished_count,
@@ -4527,6 +4544,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 }
                 if deferred_count > 0 {
                     counts.push_str(&format!(" · 暂缓 {deferred_count}"));
+                }
+                if owner_pending > 0 {
+                    counts.push_str(&format!(" · 待拍板 {owner_pending}"));
                 }
                 println!("{counts}");
                 for (run, status) in &shown {
@@ -4591,6 +4611,36 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     if let Some(line) = snap.format_status_compact_line() {
                         println!("{line}");
                     }
+                }
+                if owner_pending > 0 {
+                    let preview: Vec<String> = owner_pending_items
+                        .iter()
+                        .take(2)
+                        .map(|(w, _, _)| {
+                            let ask = w
+                                .owner
+                                .as_ref()
+                                .map(|o| o.ask.trim())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(w.title.as_str());
+                            let clean_ask = ask.replace(['\n', '\r'], " ");
+                            format!(
+                                "{} [{}] {}",
+                                w.id,
+                                w.repo_label(),
+                                history::clip_chars(clean_ask.trim(), 32)
+                            )
+                        })
+                        .collect();
+                    let more = if owner_pending > 2 {
+                        format!(" 等 {owner_pending} 项")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "待拍板：{}{more}（全览：delegate work --owner）",
+                        preview.join("；")
+                    );
                 }
             }
             for (run, st, _) in &entries {
