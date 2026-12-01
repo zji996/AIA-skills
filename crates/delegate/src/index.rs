@@ -649,6 +649,8 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
     let superseded_id_refs: std::collections::HashSet<&str> =
         superseded_ids.iter().map(String::as_str).collect();
     let mut wave_etas: Vec<crate::eta::RunEta> = Vec::new();
+    let discovered_repo_paths: Vec<PathBuf> =
+        raw_groups.iter().map(|g| g.repo_path.clone()).collect();
     let mut repo_groups = Vec::with_capacity(raw_groups.len());
     for RawSnapshotGroup {
         repo_path,
@@ -812,6 +814,23 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         now_ts,
     );
     crate::pulse::append_disk_alerts(&mut pulse, &mut alerts, &disk_health);
+
+    let table_repos = collect_snapshot_table_repos(
+        &state,
+        &explicit_repos,
+        root.as_deref(),
+        &discovered_repo_paths,
+        &unified_work.items,
+    );
+    let tables_json = collect_snapshot_tables_and_alerts(
+        &state,
+        &table_repos,
+        &unified_work.items,
+        now_ts,
+        &mut pulse,
+        &mut alerts,
+    );
+
     let alerts_json: Vec<Value> = alerts
         .iter()
         .map(crate::pulse::ActiveAlert::to_json)
@@ -831,6 +850,7 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         "dagQueue": dag_queue,
         "merges": merges,
         "candidates": candidates,
+        "tables": tables_json,
         "agyAccounts": agy_accounts,
         "analytics": analytics_bundle.analytics,
         "recentDeliveries": analytics_bundle.recent_deliveries,
@@ -855,4 +875,325 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
     }
     println!("{payload}");
     Ok(0)
+}
+
+fn collect_snapshot_table_repos(
+    state: &Path,
+    explicit_repos: &[PathBuf],
+    root: Option<&Path>,
+    discovered_repo_paths: &[PathBuf],
+    work_items: &[crate::work::WorkItem],
+) -> Vec<PathBuf> {
+    if !explicit_repos.is_empty() {
+        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for p in explicit_repos {
+            let k = crate::owner_drop::canonical_repo_key(&p.to_string_lossy());
+            if !k.is_empty() {
+                set.insert(k);
+            }
+        }
+        return set.into_iter().map(PathBuf::from).collect();
+    }
+    let mut extra = discovered_repo_paths.to_vec();
+    if let Some(r) = root {
+        if r.join(".delegate.json").is_file() {
+            extra.push(r.to_path_buf());
+        }
+    }
+    let cur_repo = crate::owner_drop::current_repo_fast();
+    crate::tables::collect_target_repos(state, work_items, cur_repo.as_deref(), &extra)
+}
+
+/// Strictly read-only (zero locks, zero subprocesses) external table snapshot export +
+/// active `high` alert ingestion into `pulse` / `alerts`.
+pub(crate) fn collect_snapshot_tables_and_alerts(
+    state: &Path,
+    table_repos: &[PathBuf],
+    work_items: &[crate::work::WorkItem],
+    now_ts: i64,
+    pulse: &mut crate::pulse::SnapshotPulse,
+    alerts: &mut Vec<crate::pulse::ActiveAlert>,
+) -> Vec<Value> {
+    if table_repos.is_empty() {
+        return Vec::new();
+    }
+    let loaded = crate::tables::inspect_repos_readonly(table_repos, now_ts);
+    if loaded.is_empty() {
+        return Vec::new();
+    }
+    let remind = crate::tables::TableRemindState::load(state);
+    crate::pulse::append_table_alerts(pulse, alerts, &loaded, &remind, work_items, now_ts);
+    crate::tables::export_snapshot_tables_json(&loaded, &remind, work_items, now_ts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_tables_export_fields_and_pulse_alerts_handle_active_stale_broken_empty_and_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-index-tables-test-{}-{}",
+            std::process::id(),
+            epoch()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let repo = dir.join("norvane");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let now_ts = 1_764_000_000i64;
+        let fresh_ts = format_epoch(now_ts - 120, false, "%Y-%m-%dT%H:%M:%SZ");
+        let stale_ts = format_epoch(now_ts - 7200, false, "%Y-%m-%dT%H:%M:%SZ");
+        let until_ts = format_epoch(now_ts + 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        // Configure 5 tables: active, stale, empty, broken, missing.
+        // Also attach a refreshCmd that would fail if ever executed (verifies zero-subprocess constraint).
+        write_json(
+            repo.join(".delegate.json"),
+            &json!({
+                "tables": [
+                    {
+                        "id": "gpu-queue",
+                        "title": "GPU 训练队列",
+                        "snapshotPath": "gpu.json",
+                        "refreshCmd": "exit 99",
+                        "hook": "high"
+                    },
+                    {
+                        "id": "stale-qa",
+                        "title": "过旧 QA 表",
+                        "snapshotPath": "stale.json",
+                        "hook": "high"
+                    },
+                    {
+                        "id": "empty-tbl",
+                        "title": "空表",
+                        "snapshotPath": "empty.json",
+                        "hook": "normal"
+                    },
+                    {
+                        "id": "broken-tbl",
+                        "title": "损坏表",
+                        "snapshotPath": "broken.json",
+                        "hook": "high"
+                    },
+                    {
+                        "id": "missing-tbl",
+                        "title": "尚未生成表",
+                        "snapshotPath": "does-not-exist.json",
+                        "hook": "high"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        write_json(
+            repo.join("gpu.json"),
+            &json!({
+                "version": 1,
+                "updatedAt": fresh_ts,
+                "staleAfterSeconds": 900,
+                "summary": "在训 1 · 待训 2 (P0×1)",
+                "alerts": [
+                    {
+                        "id": "8.18-idle-p0",
+                        "severity": "high",
+                        "message": "8.18 空闲 12m，P0 任务就绪待派",
+                        "next": "uv run python scripts/train_queue.py dispatch --next",
+                        "workId": "W416",
+                        "detailPath": "configs/qwen3.yaml",
+                        "cooldownSeconds": 1800
+                    },
+                    {
+                        "id": "snoozed-alert",
+                        "severity": "high",
+                        "message": "已暂缓的高优告警",
+                        "next": "noop"
+                    },
+                    {
+                        "id": "claimed-alert",
+                        "severity": "high",
+                        "message": "已认领工单的高优告警",
+                        "next": "noop",
+                        "workId": "W417"
+                    },
+                    {
+                        "id": "p1-normal",
+                        "severity": "normal",
+                        "message": "普通 P1 待派",
+                        "next": "uv run train p1"
+                    }
+                ],
+                "rows": [
+                    {
+                        "id": "T042",
+                        "title": "qwen3-rerank-v2",
+                        "state": "ready",
+                        "focus": "P0 · ≥24G",
+                        "next": "uv run python scripts/train_queue.py dispatch T042",
+                        "workId": "W416",
+                        "detail": "lr=2e-5, bs=64",
+                        "detailPath": "configs/qwen3.yaml"
+                    },
+                    {
+                        "id": "T010",
+                        "title": "历史已完成实验",
+                        "state": "done",
+                        "focus": "eval=0.91",
+                        "next": ""
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        write_json(
+            repo.join("stale.json"),
+            &json!({
+                "version": 1,
+                "updatedAt": stale_ts,
+                "staleAfterSeconds": 900,
+                "summary": "过旧摘要",
+                "alerts": [{
+                    "id": "stale-high",
+                    "severity": "high",
+                    "message": "过期告警不应进 pulse",
+                    "next": "noop"
+                }],
+                "rows": []
+            }),
+        )
+        .unwrap();
+
+        write_json(
+            repo.join("empty.json"),
+            &json!({
+                "version": 1,
+                "updatedAt": fresh_ts,
+                "staleAfterSeconds": 3600,
+                "summary": "",
+                "alerts": [],
+                "rows": []
+            }),
+        )
+        .unwrap();
+
+        fs::write(repo.join("broken.json"), "{not-valid-json").unwrap();
+
+        let repo_canon = crate::owner_drop::canonical_repo_key(&repo.to_string_lossy());
+        let mut remind = crate::tables::TableRemindState::default();
+        remind.snoozes.insert(
+            crate::tables::alert_key(&repo_canon, "gpu-queue", "snoozed-alert"),
+            crate::tables::SnoozeEntry {
+                until: until_ts.clone(),
+                until_epoch: now_ts + 3600,
+                reason: "人工维护".into(),
+                at: fresh_ts.clone(),
+            },
+        );
+        remind.save(&state, now_ts).unwrap();
+
+        let mut w417 = crate::work::WorkItem::default();
+        w417.id = "W417".to_string();
+        w417.state = "active".to_string();
+        w417.claim_note = "手动排障中".to_string();
+        w417.claim_at = fresh_ts.clone();
+        w417.claim_until = until_ts;
+
+        // Verify `repos.json` standard `{"repos": { ... }}` discovery works too.
+        write_json(
+            state.join("repos.json"),
+            &json!({
+                "repos": {
+                    repo.join(".local/run/delegate").to_string_lossy().to_string(): {
+                        "repo": repo.to_string_lossy().to_string(),
+                        "runs": repo.join(".local/run/delegate").to_string_lossy().to_string(),
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let discovered = crate::tables::collect_target_repos(&state, &[], None, &[]);
+        assert!(
+            discovered.iter().any(|p| crate::owner_drop::canonical_repo_key(&p.to_string_lossy()) == repo_canon),
+            "collect_target_repos must discover repos from standard state/repos.json schema: {discovered:?}"
+        );
+
+        let mut pulse = crate::pulse::SnapshotPulse::default();
+        let mut alerts = Vec::new();
+        let tables_json = collect_snapshot_tables_and_alerts(
+            &state,
+            &[repo.clone()],
+            &[w417],
+            now_ts,
+            &mut pulse,
+            &mut alerts,
+        );
+
+        // Missing table is silently omitted; remaining 4 tables are exported.
+        assert_eq!(tables_json.len(), 4, "got tables: {tables_json:?}");
+        assert!(tables_json.iter().all(|t| s(t, "id") != "missing-tbl"));
+
+        // Every exported table has all required canonical keys.
+        for t in &tables_json {
+            let obj = t.as_object().unwrap();
+            for key in [
+                "repo",
+                "id",
+                "title",
+                "summary",
+                "stale",
+                "error",
+                "updatedAt",
+                "alerts",
+                "rows",
+            ] {
+                assert!(obj.contains_key(key), "missing key '{key}' in {t}");
+            }
+        }
+
+        let gpu = tables_json.iter().find(|t| s(t, "id") == "gpu-queue").unwrap();
+        assert_eq!(s(gpu, "repo"), repo_canon);
+        assert_eq!(s(gpu, "title"), "GPU 训练队列");
+        assert_eq!(s(gpu, "summary"), "在训 1 · 待训 2 (P0×1)");
+        assert!(!b(gpu, "stale"));
+        assert!(gpu["error"].is_null());
+        assert_eq!(s(gpu, "updatedAt"), fresh_ts);
+        assert_eq!(gpu["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(gpu["alerts"].as_array().unwrap().len(), 4);
+        assert!(b(&gpu["alerts"][0], "active"));
+        assert!(b(&gpu["alerts"][1], "snoozed"));
+        assert!(!b(&gpu["alerts"][1], "active"));
+        assert!(b(&gpu["alerts"][2], "claimed"));
+        assert!(!b(&gpu["alerts"][2], "active"));
+
+        let stale_t = tables_json.iter().find(|t| s(t, "id") == "stale-qa").unwrap();
+        assert!(b(stale_t, "stale"));
+        assert!(!b(&stale_t["alerts"][0], "active"));
+
+        let empty_t = tables_json.iter().find(|t| s(t, "id") == "empty-tbl").unwrap();
+        assert_eq!(s(empty_t, "summary"), "");
+        assert!(!b(empty_t, "stale"));
+        assert!(empty_t["error"].is_null());
+        assert!(empty_t["alerts"].as_array().unwrap().is_empty());
+        assert!(empty_t["rows"].as_array().unwrap().is_empty());
+
+        let broken_t = tables_json.iter().find(|t| s(t, "id") == "broken-tbl").unwrap();
+        assert!(!b(broken_t, "stale"));
+        assert!(broken_t["error"].as_str().is_some_and(|e| e.contains("JSON")));
+        assert!(broken_t["updatedAt"].is_null());
+
+        // Pulse receives ONLY the 1 active high unsnoozed unclaimed alert.
+        assert!(pulse.p0_alert);
+        assert_eq!(alerts.len(), 1, "unexpected pulse alerts: {alerts:?}");
+        assert_eq!(alerts[0].kind, "table_alert");
+        assert_eq!(alerts[0].label, "外挂表·GPU 训练队列");
+        assert!(alerts[0].message.contains("8.18 空闲 12m"));
+        assert_eq!(alerts[0].target_tab, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -155,10 +155,14 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
     //   2. 工作表推进链 (primary top-left card, exact height to rows — zero empty void)
     //   3. 正在运行与波次预估 (exact height to rows)
     //   4. 最近交付 (moved to bottom-left, absorbs remaining height for 6-8+ lines)
+    let attn_visual_rows: usize = attention_entries
+        .iter()
+        .map(|ent| attention_entry_visual_lines(app, ent))
+        .sum();
     let need_attn: usize = if attention_entries.is_empty() {
         1
     } else {
-        attention_entries.len() + 2
+        attn_visual_rows + 2
     };
     let has_work_footnote = pulse.work_timed > 0 || pulse.work_deferred > 0;
     let need_work: usize = if work_rows.is_empty() {
@@ -303,6 +307,22 @@ pub(crate) fn allocate_left_4_heights(
     (h_attn, h_work, h_run, h_deliv)
 }
 
+fn attention_entry_visual_lines(app: &App, ent: &OverviewAttentionEntry) -> usize {
+    match ent {
+        OverviewAttentionEntry::TableAlert {
+            table_idx,
+            alert_idx,
+        } if !app.snapshot.tables[*table_idx].alerts[*alert_idx]
+            .next
+            .trim()
+            .is_empty() =>
+        {
+            2
+        }
+        _ => 1,
+    }
+}
+
 fn render_attention_card(
     frame: &mut Frame,
     app: &mut App,
@@ -346,10 +366,21 @@ fn render_attention_card(
         return;
     }
 
-    let title_str = format!(
-        " 需要关注 (等你 {} · 待主控 {}) ",
-        pulse.owner_open, pulse.controller_pending
-    );
+    let table_alert_count = entries
+        .iter()
+        .filter(|e| matches!(e, OverviewAttentionEntry::TableAlert { .. }))
+        .count();
+    let title_str = if table_alert_count > 0 {
+        format!(
+            " 需要关注 (等你 {} · 待主控 {} · 外挂表 {}) ",
+            pulse.owner_open, pulse.controller_pending, table_alert_count
+        )
+    } else {
+        format!(
+            " 需要关注 (等你 {} · 待主控 {}) ",
+            pulse.owner_open, pulse.controller_pending
+        )
+    };
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
 
@@ -381,39 +412,66 @@ fn render_attention_card(
         app.overview_attention_sel = entries.len().saturating_sub(1);
     }
     let sel = app.overview_attention_sel;
+    let heights: Vec<usize> = entries
+        .iter()
+        .map(|ent| attention_entry_visual_lines(app, ent))
+        .collect();
+    let total_visual_lines: usize = heights.iter().sum();
+
     if sel < app.overview_attention_scroll {
         app.overview_attention_scroll = sel;
-    } else if inner_h > 0 && sel >= app.overview_attention_scroll + inner_h {
-        app.overview_attention_scroll = sel + 1 - inner_h;
+    } else if inner_h > 0 {
+        while app.overview_attention_scroll < sel {
+            let span: usize = heights[app.overview_attention_scroll..=sel].iter().sum();
+            if span <= inner_h {
+                break;
+            }
+            app.overview_attention_scroll += 1;
+        }
     }
-    let max_scroll = entries.len().saturating_sub(inner_h);
+
+    let max_scroll = if inner_h == 0 || entries.is_empty() {
+        0
+    } else {
+        let mut used = 0usize;
+        let mut start = entries.len();
+        while start > 0 {
+            let h = heights[start - 1];
+            if used > 0 && used + h > inner_h {
+                break;
+            }
+            used += h;
+            start -= 1;
+            if used >= inner_h {
+                break;
+            }
+        }
+        start
+    };
     if app.overview_attention_scroll > max_scroll {
         app.overview_attention_scroll = max_scroll;
     }
 
-    if entries.len() > inner_h && inner_h > 0 {
-        let first = app.overview_attention_scroll + 1;
-        let last = (app.overview_attention_scroll + inner_h).min(entries.len());
-        block = block.title_bottom(Line::from(Span::styled(
-            format!(" {first}-{last}/{} ", entries.len()),
-            muted(),
-        )));
-    }
     let inner = block.inner(area);
-    frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
+        frame.render_widget(block, area);
         return;
     }
 
     let mut lines = Vec::with_capacity(inner_h);
+    let mut rendered_entries = 0usize;
     for (idx, ent) in entries
         .iter()
         .enumerate()
         .skip(app.overview_attention_scroll)
-        .take(inner_h)
     {
+        let ent_h = heights[idx];
+        if lines.len() >= inner_h || (!lines.is_empty() && lines.len() + ent_h > inner_h) {
+            break;
+        }
+        rendered_entries += 1;
         let is_sel = focused && idx == sel;
-        let line = match ent {
+        match ent {
             OverviewAttentionEntry::OwnerWork { work_idx } => {
                 let w = &app.snapshot.work[*work_idx];
                 let (glyph, col) = work_item_glyph_color(w);
@@ -425,7 +483,34 @@ fn render_attention_card(
                     w.display_title(),
                     live
                 );
-                style_overview_row(&txt, col.unwrap_or(STATUS_PENDING), is_sel, inner_w)
+                lines.push(style_overview_row(
+                    &txt,
+                    col.unwrap_or(STATUS_PENDING),
+                    is_sel,
+                    inner_w,
+                ));
+            }
+            OverviewAttentionEntry::TableAlert {
+                table_idx,
+                alert_idx,
+            } => {
+                let tbl = &app.snapshot.tables[*table_idx];
+                let al = &tbl.alerts[*alert_idx];
+                let (glyph, col) = if al.severity == "high" {
+                    ("▲", STATUS_FAILED)
+                } else {
+                    ("!", STATUS_PENDING)
+                };
+                let txt = format!("{glyph} [外挂表] {} · {}", tbl.title, al.message);
+                lines.push(style_overview_row(&txt, col, is_sel, inner_w));
+                let next_trimmed = al.next.trim();
+                if !next_trimmed.is_empty() && lines.len() < inner_h {
+                    let next_txt = format!("  ↳ 下一步：{next_trimmed}");
+                    lines.push(Line::from(Span::styled(
+                        truncate(&next_txt, inner_w),
+                        Style::default().fg(STATUS_QUEUED),
+                    )));
+                }
             }
             OverviewAttentionEntry::PendingRun { repo_idx, run_idx } => {
                 let r = &app.snapshot.repos[*repo_idx].runs[*run_idx];
@@ -474,18 +559,31 @@ fn render_attention_card(
                     pad_right(&truncate(&short_repo, 10), 10),
                     r.display_name_with_round()
                 );
-                style_overview_row(&txt, col.unwrap_or(STATUS_PENDING), is_sel, inner_w)
+                lines.push(style_overview_row(
+                    &txt,
+                    col.unwrap_or(STATUS_PENDING),
+                    is_sel,
+                    inner_w,
+                ));
             }
             OverviewAttentionEntry::StaleFold { count } => {
                 let arrow = if app.overview_stale_expanded { "▾" } else { "▸" };
                 let txt = format!(
                     "{arrow} 更早陈旧待处理 {count} 条（静默 >24h，Space 展开或按 2 查看）"
                 );
-                style_overview_row(&txt, Color::DarkGray, is_sel, inner_w)
+                lines.push(style_overview_row(&txt, Color::DarkGray, is_sel, inner_w));
             }
-        };
-        lines.push(line);
+        }
     }
+    if total_visual_lines > inner_h && inner_h > 0 && rendered_entries > 0 {
+        let first = app.overview_attention_scroll + 1;
+        let last = (app.overview_attention_scroll + rendered_entries).min(entries.len());
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {first}-{last}/{} ", entries.len()),
+            muted(),
+        )));
+    }
+    frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -1716,23 +1814,42 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     // ① 需要关注
+    let att = app.overview_attention_entries();
+    let table_alert_count = att
+        .iter()
+        .filter(|e| matches!(e, OverviewAttentionEntry::TableAlert { .. }))
+        .count();
+    let has_high_table_alert = att.iter().any(|e| match e {
+        OverviewAttentionEntry::TableAlert {
+            table_idx,
+            alert_idx,
+        } => app.snapshot.tables[*table_idx].alerts[*alert_idx].severity == "high",
+        _ => false,
+    });
+    let attn_hdr = if table_alert_count > 0 {
+        format!(
+            "▸ 需要关注 (等你 {} · 待主控 {} · 外挂表 {})",
+            pulse.owner_open, pulse.controller_pending, table_alert_count
+        )
+    } else {
+        format!(
+            "▸ 需要关注 (等你 {} · 待主控 {})",
+            pulse.owner_open, pulse.controller_pending
+        )
+    };
     lines.push(Line::from(Span::styled(
-        truncate(
-            &format!(
-                "▸ 需要关注 (等你 {} · 待主控 {})",
-                pulse.owner_open, pulse.controller_pending
-            ),
-            inner_w,
-        ),
+        truncate(&attn_hdr, inner_w),
         Style::default()
-            .fg(if pulse.owner_open > 0 || pulse.controller_pending > 0 {
+            .fg(if has_high_table_alert {
+                STATUS_FAILED
+            } else if table_alert_count > 0 || pulse.owner_open > 0 || pulse.controller_pending > 0
+            {
                 STATUS_PENDING
             } else {
                 STATUS_RUNNING
             })
             .add_modifier(Modifier::BOLD),
     )));
-    let att = app.overview_attention_entries();
     if att.is_empty() {
         lines.push(Line::from(Span::styled(
             truncate("  ✓ 所有者待拍板 0 · 待主控 0（无阻塞）", inner_w),
@@ -1740,25 +1857,51 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
         )));
     } else {
         for ent in &att {
-            let txt = match ent {
+            match ent {
                 OverviewAttentionEntry::OwnerWork { work_idx } => {
                     let w = &app.snapshot.work[*work_idx];
-                    format!("  ! [{}] {} · {}", w.id, w.display_title(), w.state_badge())
+                    let txt = format!("  ! [{}] {} · {}", w.id, w.display_title(), w.state_badge());
+                    lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
+                }
+                OverviewAttentionEntry::TableAlert {
+                    table_idx,
+                    alert_idx,
+                } => {
+                    let tbl = &app.snapshot.tables[*table_idx];
+                    let al = &tbl.alerts[*alert_idx];
+                    let (glyph, col) = if al.severity == "high" {
+                        ("▲", STATUS_FAILED)
+                    } else {
+                        ("!", STATUS_PENDING)
+                    };
+                    let txt = format!("  {glyph} [外挂表] {} · {}", tbl.title, al.message);
+                    lines.push(Line::from(Span::styled(
+                        truncate(&txt, inner_w),
+                        Style::default().fg(col).add_modifier(Modifier::BOLD),
+                    )));
+                    if !al.next.trim().is_empty() {
+                        let nxt = format!("    ↳ 下一步：{}", al.next.trim());
+                        lines.push(Line::from(Span::styled(
+                            truncate(&nxt, inner_w),
+                            Style::default().fg(STATUS_QUEUED),
+                        )));
+                    }
                 }
                 OverviewAttentionEntry::PendingRun { repo_idx, run_idx } => {
                     let r = &app.snapshot.repos[*repo_idx].runs[*run_idx];
-                    format!(
+                    let txt = format!(
                         "  ◆ {} {} {}",
                         r.state_badge(),
                         r.display_repo_name(),
                         r.display_name_with_round()
-                    )
+                    );
+                    lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
                 }
                 OverviewAttentionEntry::StaleFold { count } => {
-                    format!("  ▸ 更早陈旧待处理 {count} 条（按 2 展开）")
+                    let txt = format!("  ▸ 更早陈旧待处理 {count} 条（按 2 展开）");
+                    lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
                 }
-            };
-            lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
+            }
         }
     }
     lines.push(Line::raw(""));

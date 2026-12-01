@@ -3021,6 +3021,19 @@ pub(crate) fn work_item_glyph_color(w: &WorkItem) -> (&'static str, Option<Color
     }
 }
 
+pub(crate) fn table_row_state_glyph_color(state: &str) -> (&'static str, Option<Color>) {
+    match state {
+        "attention" => ("!", Some(STATUS_PENDING)),
+        "verify" => ("◎", Some(STATUS_PENDING)),
+        "active" => ("●", Some(STATUS_RUNNING)),
+        "ready" => ("▸", Some(STATUS_QUEUED)),
+        "blocked" => ("◌", Some(STATUS_QUEUED)),
+        "deferred" => ("·", None),
+        "done" => ("✓", None),
+        _ => ("·", None),
+    }
+}
+
 fn render_work_tab(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.width >= NARROW_BREAKPOINT {
         let body = Layout::default()
@@ -3045,6 +3058,24 @@ fn render_work_detail_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     if let Some(cand) = app.selected_work_candidate().cloned() {
         render_candidate_detail_item(frame, app, &cand, area, focused);
+        return;
+    }
+    if let Some((tbl, row)) = app
+        .selected_external_table_row()
+        .map(|(t, r)| (t.clone(), r.clone()))
+    {
+        render_external_table_row_detail(frame, app, &tbl, &row, area, focused);
+        return;
+    }
+    if let Some(tbl) = app.selected_external_table_header().cloned() {
+        render_external_table_header_detail(frame, app, &tbl, area, focused);
+        return;
+    }
+    if let Some((tbl, count, expanded)) = app
+        .selected_external_table_folded_rows()
+        .map(|(t, c, e)| (t.clone(), c, e))
+    {
+        render_external_table_folded_detail(frame, &tbl, count, expanded, area, focused);
         return;
     }
     if let Some(&WorkRow::FoldToggle {
@@ -3130,6 +3161,7 @@ fn render_fold_toggle_detail(
         WorkFoldKind::UnregisteredHistory => "历史已收敛",
         WorkFoldKind::DagQueue => "续派队列",
         WorkFoldKind::Merges => "合入批次",
+        WorkFoldKind::ExternalTables => "外挂表",
     };
     let title_str = format!(" 分组摘要 · {group_name} ({count} 条) ");
     let block = rounded_block(
@@ -3240,6 +3272,50 @@ fn render_fold_toggle_detail(
                 muted(),
             )));
         }
+        WorkFoldKind::ExternalTables => {
+            let visible_tables: Vec<&ExternalTableItem> = app
+                .snapshot
+                .tables
+                .iter()
+                .filter(|t| {
+                    t.status != "missing"
+                        && (!t.is_empty_quiet() || app.show_all)
+                        && app.matches_repo_scope(&t.repo_label)
+                })
+                .collect();
+            let active_alerts: usize = visible_tables.iter().map(|t| t.active_alerts().len()).sum();
+            let stale_cnt = visible_tables.iter().filter(|t| t.stale).count();
+            let broken_cnt = visible_tables.iter().filter(|t| t.error.is_some()).count();
+            lines.push(Line::from(vec![
+                Span::styled(" 概况：", muted()),
+                Span::styled(
+                    format!("活跃告警 {active_alerts}"),
+                    if active_alerts > 0 {
+                        Style::default().fg(STATUS_FAILED).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(STATUS_RUNNING)
+                    },
+                ),
+                Span::styled(format!(" · 过旧 {stale_cnt} · 异常 {broken_cnt}"), muted()),
+            ]));
+            if !visible_tables.is_empty() {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(" 外挂表预览", bold_primary())));
+                for t in visible_tables.iter().take(6) {
+                    let status_note = if let Some(ref err) = t.error {
+                        format!("⚠ {err}")
+                    } else if t.stale {
+                        "⚠ 快照过旧".to_string()
+                    } else if !t.summary.is_empty() {
+                        t.summary.clone()
+                    } else {
+                        format!("{} 行", t.rows.len())
+                    };
+                    let row = format!("  · [{}] {} — {}", t.id, t.title, status_note);
+                    lines.push(Line::from(Span::styled(truncate(&row, inner_w), primary())));
+                }
+            }
+        }
     }
 
     lines.push(Line::raw(""));
@@ -3264,6 +3340,392 @@ fn render_fold_toggle_detail(
         ]));
     }
 
+    let visible: Vec<Line> = lines.into_iter().take(inner_h).collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
+fn format_table_age_compact(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s < 86_400 {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        if m > 0 && h < 6 {
+            format!("{h}h{m}m")
+        } else {
+            format!("{h}h")
+        }
+    } else {
+        format!("{}d", s / 86_400)
+    }
+}
+
+fn render_external_table_header_detail(
+    frame: &mut Frame,
+    app: &mut App,
+    tbl: &ExternalTableItem,
+    area: Rect,
+    focused: bool,
+) {
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let repo_part = if tbl.repo_label.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", tbl.repo_label)
+    };
+    let title_str = format!(" 外挂表 · {} ({}){repo_part} ", tbl.title, tbl.id);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let (status_label, status_color) = if tbl.error.is_some() {
+        ("快照异常", STATUS_FAILED)
+    } else if tbl.stale {
+        ("快照过旧", STATUS_PENDING)
+    } else if !tbl.active_high_alerts().is_empty() {
+        ("高优告警", STATUS_FAILED)
+    } else if !tbl.active_alerts().is_empty() {
+        ("有告警", STATUS_PENDING)
+    } else {
+        ("正常", STATUS_RUNNING)
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" 状态：", muted()),
+        Span::styled(
+            status_label,
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "  ·  行 {} 条（活跃 {} / 折叠 {}）",
+                tbl.rows.len(),
+                tbl.rows.iter().filter(|r| !r.is_folded_by_default()).count(),
+                tbl.rows.iter().filter(|r| r.is_folded_by_default()).count()
+            ),
+            muted(),
+        ),
+    ]));
+
+    if let Some(ref ts) = tbl.updated_at {
+        let stale_note = if tbl.stale {
+            let age_part = tbl
+                .age_seconds
+                .map(|a| format!(" {}", format_table_age_compact(a)))
+                .unwrap_or_default();
+            format!("（⚠ 快照过旧{age_part} · 告警已自动静默）")
+        } else {
+            String::new()
+        };
+        let ts_line = format!(" 更新时间：{ts}{stale_note}");
+        let ts_style = if tbl.stale {
+            Style::default().fg(STATUS_PENDING)
+        } else {
+            primary()
+        };
+        lines.push(Line::from(Span::styled(truncate(&ts_line, inner_w), ts_style)));
+    } else {
+        lines.push(Line::from(Span::styled(" 更新时间：未知", muted())));
+    }
+
+    if let Some(ref err) = tbl.error {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            " ⚠ 快照解析错误",
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for l in render_markdown(err, "  ", inner_w.max(8)) {
+            lines.push(l);
+        }
+    }
+
+    if !tbl.summary.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(" 摘要", bold_primary())));
+        for l in render_markdown(&tbl.summary, "  ", inner_w.max(8)) {
+            lines.push(l);
+        }
+    }
+
+    if !tbl.alerts.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!(" 告警 ({})", tbl.alerts.len()),
+            Style::default()
+                .fg(if !tbl.active_high_alerts().is_empty() {
+                    STATUS_FAILED
+                } else {
+                    STATUS_PENDING
+                })
+                .add_modifier(Modifier::BOLD),
+        )));
+        for al in &tbl.alerts {
+            let sev_tag = if al.severity == "high" { "HIGH" } else { "NORM" };
+            let mut flags = Vec::new();
+            if tbl.stale {
+                flags.push("过旧静默");
+            }
+            if al.snoozed {
+                flags.push("已暂缓");
+            }
+            if al.claimed {
+                flags.push("已认领");
+            }
+            let flag_part = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join("/"))
+            };
+            let wid_part = al
+                .work_id
+                .as_deref()
+                .map(|w| format!(" ({w})"))
+                .unwrap_or_default();
+            let head_col = if !al.is_active() || tbl.stale {
+                Color::DarkGray
+            } else if al.severity == "high" {
+                STATUS_FAILED
+            } else {
+                STATUS_PENDING
+            };
+            let head = format!("[{sev_tag}]{flag_part}{wid_part} {}", al.message);
+            for wline in wrap_text(&head, inner_w.saturating_sub(2).max(8)) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {wline}"),
+                    Style::default().fg(head_col).add_modifier(Modifier::BOLD),
+                )));
+            }
+            if !al.next.is_empty() {
+                let nxt = format!("下一步：{}", al.next);
+                for wline in wrap_text(&nxt, inner_w.saturating_sub(4).max(8)) {
+                    lines.push(Line::from(Span::styled(
+                        format!("    {wline}"),
+                        Style::default().fg(STATUS_QUEUED),
+                    )));
+                }
+            }
+            if let Some(ref dp) = al.detail_path {
+                let raw = format!("原文：{dp}");
+                for wline in wrap_text(&raw, inner_w.saturating_sub(4).max(8)) {
+                    lines.push(Line::from(Span::styled(format!("    {wline}"), muted())));
+                }
+            }
+        }
+    } else if tbl.error.is_none() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            " 告警：0 条",
+            Style::default().fg(STATUS_RUNNING),
+        )));
+    }
+
+    if tbl.stale || tbl.error.is_some() {
+        if let Some(ref cmd) = tbl.refresh_cmd {
+            lines.push(Line::raw(""));
+            let hint = format!(" 刷新命令：delegate table refresh {}  ({cmd})", tbl.id);
+            lines.push(Line::from(Span::styled(
+                truncate(&hint, inner_w),
+                Style::default().fg(STATUS_QUEUED),
+            )));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        truncate(" 提示：Space 展收行项 · j/↓ 查看行详情 · y 复制命令", inner_w),
+        muted(),
+    )));
+
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(inner_h);
+    if app.detail_scroll > max_scroll {
+        app.detail_scroll = max_scroll;
+    }
+    let mut block = rounded_block(
+        Line::from(Span::styled(
+            truncate(&title_str, inner_w.saturating_sub(2).max(8)),
+            if focused { bold_primary() } else { muted() },
+        )),
+        focused,
+    );
+    if total > inner_h && inner_h > 0 {
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {}/{} ", app.detail_scroll + 1, total),
+            muted(),
+        )));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let visible: Vec<Line> = lines
+        .into_iter()
+        .skip(app.detail_scroll)
+        .take(inner_h)
+        .collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
+fn render_external_table_row_detail(
+    frame: &mut Frame,
+    app: &mut App,
+    tbl: &ExternalTableItem,
+    row: &ExternalTableRow,
+    area: Rect,
+    focused: bool,
+) {
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let title_str = format!(" 外挂表行 · {} · {} ", tbl.title, row.id);
+
+    let (glyph, col) = table_row_state_glyph_color(&row.state);
+    let badge_style = col
+        .map(|c| Style::default().fg(c).add_modifier(Modifier::BOLD))
+        .unwrap_or_else(muted);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut header_spans = vec![
+        Span::raw(" "),
+        Span::styled(format!("{glyph} [{}]", row.state_badge()), badge_style),
+        Span::styled(format!("  {}", row.id), bold_primary()),
+    ];
+    if let Some(ref wid) = row.work_id {
+        header_spans.push(Span::styled(
+            format!("  · 关联 {wid}"),
+            Style::default().fg(STATUS_QUEUED),
+        ));
+    }
+    if !tbl.repo_label.is_empty() {
+        header_spans.push(Span::styled(format!("  [{}]", tbl.repo_label), muted()));
+    }
+    lines.push(Line::from(header_spans));
+
+    if !row.title.is_empty() {
+        for wline in wrap_text(&row.title, inner_w.saturating_sub(1).max(8)) {
+            lines.push(Line::from(Span::styled(format!(" {wline}"), bold_primary())));
+        }
+    }
+
+    if !row.focus.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(" 焦点", bold_primary())));
+        for l in render_markdown(&row.focus, "  ", inner_w.max(8)) {
+            lines.push(l);
+        }
+    }
+
+    if !row.next.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled(" 下一步", bold_primary()),
+            Span::styled("（按 y 复制）", muted()),
+        ]));
+        for wline in wrap_text(&row.next, inner_w.saturating_sub(2).max(8)) {
+            lines.push(Line::from(Span::styled(
+                format!("  {wline}"),
+                Style::default().fg(STATUS_QUEUED),
+            )));
+        }
+    }
+
+    if let Some(ref detail) = row.detail {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(" 详情", bold_primary())));
+        lines.extend(render_markdown(detail, "  ", inner_w.max(8)));
+    }
+
+    if let Some(ref dp) = row.detail_path {
+        lines.push(Line::raw(""));
+        let raw_line = format!("原文：{dp}");
+        for wline in wrap_text(&raw_line, inner_w.saturating_sub(1).max(8)) {
+            lines.push(Line::from(Span::styled(format!(" {wline}"), muted())));
+        }
+    }
+
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(inner_h);
+    if app.detail_scroll > max_scroll {
+        app.detail_scroll = max_scroll;
+    }
+    let mut block = rounded_block(
+        Line::from(Span::styled(
+            truncate(&title_str, inner_w.saturating_sub(2).max(8)),
+            if focused { bold_primary() } else { muted() },
+        )),
+        focused,
+    );
+    if total > inner_h && inner_h > 0 {
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {}/{} ", app.detail_scroll + 1, total),
+            muted(),
+        )));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let visible: Vec<Line> = lines
+        .into_iter()
+        .skip(app.detail_scroll)
+        .take(inner_h)
+        .collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
+fn render_external_table_folded_detail(
+    frame: &mut Frame,
+    tbl: &ExternalTableItem,
+    count: usize,
+    expanded: bool,
+    area: Rect,
+    focused: bool,
+) {
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let title_str = format!(" 已折叠行 · {} ({count} 条) ", tbl.title);
+    let block = rounded_block(
+        Line::from(Span::styled(
+            truncate(&title_str, inner_w.saturating_sub(2).max(8)),
+            if focused { bold_primary() } else { muted() },
+        )),
+        focused,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" 状态：", muted()),
+        Span::styled(
+            if expanded { "已展开" } else { "已折叠" },
+            if expanded {
+                Style::default()
+                    .fg(STATUS_RUNNING)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                muted()
+            },
+        ),
+        Span::styled(format!("  ·  共 {count} 条（等待/暂缓/完成）"), primary()),
+    ]));
+    lines.push(Line::raw(""));
+    for r in tbl.rows.iter().filter(|r| r.is_folded_by_default()).take(8) {
+        let row = format!("  · [{}] {}  {}", r.state_badge(), r.id, r.title);
+        lines.push(Line::from(Span::styled(truncate(&row, inner_w), muted())));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        truncate(
+            if expanded {
+                " 按 Space 折叠等待/暂缓/完成行项"
+            } else {
+                " 按 Space 展开等待/暂缓/完成行项"
+            },
+            inner_w,
+        ),
+        Style::default().fg(STATUS_QUEUED),
+    )));
     let visible: Vec<Line> = lines.into_iter().take(inner_h).collect();
     frame.render_widget(Paragraph::new(visible), inner);
 }
@@ -3520,6 +3982,29 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                 selected,
                 inner_w,
             )],
+            WorkRow::ExternalTableHeader {
+                table_idx,
+                expanded,
+                row_count,
+            } => vec![render_external_table_header_row(
+                &app.snapshot.tables[*table_idx],
+                *expanded,
+                *row_count,
+                selected,
+                show_inline_repo,
+                inner_w,
+            )],
+            WorkRow::ExternalTableRow { table_idx, row_idx } => {
+                let tbl = &app.snapshot.tables[*table_idx];
+                vec![render_external_table_item_row(
+                    &tbl.rows[*row_idx],
+                    selected,
+                    inner_w,
+                )]
+            }
+            WorkRow::ExternalTableFoldedRows {
+                count, expanded, ..
+            } => vec![render_external_table_folded_row(*count, *expanded, selected, inner_w)],
             WorkRow::Item {
                 work_idx,
                 depth,
@@ -3819,6 +4304,13 @@ fn render_work_fold_row(
         }
         WorkFoldKind::DagQueue => format!("{arrow} 续派队列 {count} 条"),
         WorkFoldKind::Merges => format!("{arrow} 合入批次 {count} 条"),
+        WorkFoldKind::ExternalTables => {
+            if expanded {
+                format!("{arrow} 外挂表 {count} 张")
+            } else {
+                format!("{arrow} 外挂表 {count} 张（Space 展开）")
+            }
+        }
     };
     if selected {
         let rev = Style::default().add_modifier(Modifier::REVERSED);
@@ -3842,13 +4334,188 @@ fn render_work_fold_row(
         ]);
     }
     let style = match kind {
-        WorkFoldKind::Candidates | WorkFoldKind::DagQueue | WorkFoldKind::Merges => {
-            Style::default().fg(STATUS_QUEUED)
-        }
+        WorkFoldKind::Candidates
+        | WorkFoldKind::DagQueue
+        | WorkFoldKind::Merges
+        | WorkFoldKind::ExternalTables => Style::default().fg(STATUS_QUEUED),
         WorkFoldKind::Unregistered => Style::default().fg(STATUS_PENDING),
         _ => muted(),
     };
     Line::from(Span::styled(truncate(&format!(" {label}"), width), style))
+}
+
+fn render_external_table_header_row(
+    tbl: &ExternalTableItem,
+    expanded: bool,
+    row_count: usize,
+    selected: bool,
+    show_repo: bool,
+    width: usize,
+) -> Line<'static> {
+    let arrow = if row_count == 0 {
+        "·"
+    } else if expanded {
+        "▾"
+    } else {
+        "▸"
+    };
+    let active_high = tbl.active_high_alerts().len();
+    let active_all = tbl.active_alerts().len();
+    let repo_part = if show_repo && !tbl.repo_label.is_empty() {
+        format!(" [{}]", tbl.repo_label)
+    } else {
+        String::new()
+    };
+    let (status_tag, accent) = if tbl.error.is_some() {
+        ("⚠ 快照异常".to_string(), Some(STATUS_FAILED))
+    } else if tbl.stale {
+        let age = tbl
+            .age_seconds
+            .map(|a| format!(" {}", format_table_age_compact(a)))
+            .unwrap_or_default();
+        (format!("⚠ 过旧{age}"), Some(STATUS_PENDING))
+    } else if active_high > 0 {
+        (format!("▲ 告警 {active_all}"), Some(STATUS_FAILED))
+    } else if active_all > 0 {
+        (format!("! 告警 {active_all}"), Some(STATUS_PENDING))
+    } else {
+        (String::new(), Some(STATUS_QUEUED))
+    };
+    let mut tail_parts: Vec<String> = Vec::new();
+    if !status_tag.is_empty() {
+        tail_parts.push(status_tag);
+    }
+    if !tbl.summary.is_empty() {
+        tail_parts.push(tbl.summary.clone());
+    } else if row_count > 0 && tbl.error.is_none() {
+        tail_parts.push(format!("{row_count} 行"));
+    }
+    let tail = if tail_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", tail_parts.join(" · "))
+    };
+    let body = format!("{arrow} [{}] {}{repo_part}{tail}", tbl.id, tbl.title);
+    if selected {
+        let rev = Style::default().add_modifier(Modifier::REVERSED);
+        let accent_style = accent
+            .map(|c| Style::default().fg(c).add_modifier(Modifier::BOLD))
+            .unwrap_or_else(bold_primary);
+        let clipped = truncate(&body, width.saturating_sub(3));
+        let pad = width.saturating_sub(3 + display_width(&clipped));
+        Line::from(vec![
+            Span::styled("▎", accent_style),
+            Span::styled("  ", rev),
+            Span::styled(clipped, rev.add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(pad), rev),
+        ])
+    } else {
+        let lead_style = accent
+            .map(|c| Style::default().fg(c).add_modifier(Modifier::BOLD))
+            .unwrap_or_else(bold_primary);
+        let head = format!("  {arrow} [{}] {}{repo_part}", tbl.id, tbl.title);
+        let head_clipped = truncate(&head, width);
+        let head_w = display_width(&head_clipped);
+        let rem = width.saturating_sub(head_w);
+        if rem > 1 && !tail.is_empty() {
+            let tail_style = if tbl.error.is_some() || active_high > 0 {
+                Style::default().fg(STATUS_FAILED)
+            } else if tbl.stale || active_all > 0 {
+                Style::default().fg(STATUS_PENDING)
+            } else {
+                muted()
+            };
+            Line::from(vec![
+                Span::styled(head_clipped, lead_style),
+                Span::styled(truncate(&tail, rem), tail_style),
+            ])
+        } else {
+            Line::from(Span::styled(head_clipped, lead_style))
+        }
+    }
+}
+
+fn render_external_table_item_row(
+    row: &ExternalTableRow,
+    selected: bool,
+    width: usize,
+) -> Line<'static> {
+    let (glyph, color) = table_row_state_glyph_color(&row.state);
+    let badge = pad_right(row.state_badge(), 6);
+    let focus_part = if row.focus.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", row.focus)
+    };
+    let text = format!("{badge} {} {}{focus_part}", row.id, row.title);
+    if selected {
+        let rev = Style::default().add_modifier(Modifier::REVERSED);
+        let accent = color
+            .map(|c| Style::default().fg(c).add_modifier(Modifier::BOLD))
+            .unwrap_or_else(bold_primary);
+        let avail = width.saturating_sub(6);
+        let clipped = truncate(&text, avail);
+        let pad = width.saturating_sub(6 + display_width(&clipped));
+        Line::from(vec![
+            Span::styled("▎", accent),
+            Span::styled(format!("   {glyph} "), rev.add_modifier(Modifier::BOLD)),
+            Span::styled(clipped, rev),
+            Span::styled(" ".repeat(pad), rev),
+        ])
+    } else {
+        let st = color
+            .map(|c| Style::default().fg(c).add_modifier(Modifier::BOLD))
+            .unwrap_or_else(muted);
+        let badge_w = display_width(&badge);
+        let prefix_w = 4 + 2 + badge_w + 1; // "    " + "{glyph} " + "{badge}" + " "
+        let rest_raw = format!("{} {}{focus_part}", row.id, row.title);
+        let rest_style = if row.is_folded_by_default() {
+            muted()
+        } else {
+            primary()
+        };
+        if width <= prefix_w {
+            let flat = format!("    {glyph} {text}");
+            Line::from(Span::styled(truncate(&flat, width), st))
+        } else {
+            Line::from(vec![
+                Span::raw("    "),
+                Span::styled(format!("{glyph} {badge} "), st),
+                Span::styled(truncate(&rest_raw, width.saturating_sub(prefix_w)), rest_style),
+            ])
+        }
+    }
+}
+
+fn render_external_table_folded_row(
+    count: usize,
+    expanded: bool,
+    selected: bool,
+    width: usize,
+) -> Line<'static> {
+    let arrow = if expanded { "▾" } else { "▸" };
+    let label = if expanded {
+        format!("{arrow} 已折叠 {count} 条（等待/暂缓/完成）")
+    } else {
+        format!("{arrow} 已折叠 {count} 条（等待/暂缓/完成 · Space 展开）")
+    };
+    if selected {
+        let rev = Style::default().add_modifier(Modifier::REVERSED);
+        let avail = width.saturating_sub(5);
+        let clipped = truncate(&label, avail);
+        let pad = width.saturating_sub(5 + display_width(&clipped));
+        Line::from(vec![
+            Span::styled("▎", bold_primary()),
+            Span::styled("    ", rev),
+            Span::styled(clipped, rev),
+            Span::styled(" ".repeat(pad), rev),
+        ])
+    } else {
+        Line::from(Span::styled(
+            truncate(&format!("    {label}"), width),
+            muted(),
+        ))
+    }
 }
 
 pub(crate) fn format_tree_prefix_wide(depth: usize, branch_guides: &[bool], is_last_sibling: bool) -> String {

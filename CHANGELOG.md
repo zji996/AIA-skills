@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `delegate`：外挂自定义表 Phase 2 接入 `delegate snapshot` 与 `delegate-tui`（严守现有 4 标签页、零锁零子进程只读、不回写 `snapshotPath`）——`snapshot` 导出完整 `tables[]`（`repo`/`id`/`title`/`summary`/`stale`/`error`/`updatedAt`/`alerts[]`/`rows[]`，并修复 `repos.json` 嵌套对象发现）且将未过旧/未暂缓/未因 `workId` 认领豁免的活跃 `high` 级告警汇入 `pulse`/`alerts`；`delegate-tui` 顶栏告警条与 `1 总览`「需要关注」自动联动展示 `[外挂表] <title>`、`message` 与 `下一步`（无告警零占位，`Enter` 直跳对应表），`2 工作` 左侧树底部增设「外挂表」可折叠分组（有活跃/告警表默认展开、空静默表零噪音、复用 7 态徽章并默认折叠 `blocked/deferred/done` 行），右侧详情面板支持表头摘要/过旧与异常告警展示及行项 Markdown `detail`/`focus`/`next`/`原文：<detailPath>` 渲染，适配 `80x24`/`120x38`/`160x45` 宽度。
 - `delegate`：新增仓库级只读外挂表标准协议（`.delegate.json` `"tables"`，v1 快照 ≤256 KiB、仅读普通文件防 FIFO/OOM、过旧快照自动静默告警、绝不回写 `snapshotPath`），提供 `delegate table [<id> [<row_id>]] [--all] [--state <态>] [--refresh] [--json]`、`table refresh` 与时间有界 `table snooze --until --reason`（无永久 `ack`，状态落 `<state>/table-remind.json`）；接入 Stop Hook（`high` 排 Tier 3 卡链后/未读与 `waiter` 前、`normal` 排 Tier 8、遵守跨会话/跨仓隔离与 `workId` claim 豁免，并打通 `hook stats` 归因）、`status`（无告警零输出，活跃告警或坏快照顶行 `⚠`，`--json` 挂 `statusSummary.tables`）与 `board --resume`（非空/告警/过旧时追加 `## 外挂表`）。
 - `agent-handoff`：升级 `scripts/handoff-snapshot.sh` 与 `SKILL.md`——检测到 `delegate` 可用时优先采集 `delegate board --resume` 一屏推进链摘要（无 `delegate` 或不支持时优雅降级扫描本地 `.local/run/delegate/` 与 `.local/run/pi/`），存在本地 `colab-status.json` 且有活跃实例时显著标出防交接漏关机，并将旧 `delegate apply` 提示更新为 `delegate land`。
 - `iteration-speed`：在 `references/python.md` 补充通用「多端 GPU 算力分工与防空烧」参考（本地 GPU 排雷、云端按量 GPU 并发消融与 4 层防空烧护栏）。

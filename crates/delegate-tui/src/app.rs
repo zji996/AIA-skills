@@ -72,6 +72,7 @@ impl OverviewFocus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverviewAttentionEntry {
     OwnerWork { work_idx: usize },
+    TableAlert { table_idx: usize, alert_idx: usize },
     PendingRun { repo_idx: usize, run_idx: usize },
     StaleFold { count: usize },
 }
@@ -94,6 +95,7 @@ pub enum WorkFoldKind {
     UnregisteredHistory,
     DagQueue,
     Merges,
+    ExternalTables,
 }
 
 fn is_unregistered_active_run(r: &RunItem) -> bool {
@@ -157,6 +159,20 @@ pub enum WorkRow {
     MergeEntry {
         idx: usize,
     },
+    ExternalTableHeader {
+        table_idx: usize,
+        expanded: bool,
+        row_count: usize,
+    },
+    ExternalTableRow {
+        table_idx: usize,
+        row_idx: usize,
+    },
+    ExternalTableFoldedRows {
+        table_idx: usize,
+        count: usize,
+        expanded: bool,
+    },
 }
 
 impl WorkRow {
@@ -169,6 +185,9 @@ impl WorkRow {
                 | WorkRow::Candidate { .. }
                 | WorkRow::DagQueueEntry { .. }
                 | WorkRow::MergeEntry { .. }
+                | WorkRow::ExternalTableHeader { .. }
+                | WorkRow::ExternalTableRow { .. }
+                | WorkRow::ExternalTableFoldedRows { .. }
         )
     }
 }
@@ -315,6 +334,9 @@ pub struct App {
     pub work_dropped_expanded: bool,
     pub work_dag_queue_expanded: Option<bool>,
     pub work_merges_expanded: bool,
+    pub work_tables_expanded: Option<bool>,
+    pub work_table_expanded: HashMap<String, bool>,
+    pub work_table_folded_expanded: HashMap<String, bool>,
     pub filter: String,
     pub filter_mode: bool,
     pub show_all: bool,
@@ -399,6 +421,9 @@ impl App {
             work_dropped_expanded: false,
             work_dag_queue_expanded: None,
             work_merges_expanded: false,
+            work_tables_expanded: None,
+            work_table_expanded: HashMap::new(),
+            work_table_folded_expanded: HashMap::new(),
             filter: String::new(),
             filter_mode: false,
             show_all: false,
@@ -680,6 +705,25 @@ impl App {
                 .merges
                 .get(*idx)
                 .map(|m| format!("__merge__{}", m.merge_run)),
+            WorkRow::ExternalTableHeader { table_idx, .. } => self
+                .snapshot
+                .tables
+                .get(*table_idx)
+                .map(|t| format!("__table__{}", t.selection_key())),
+            WorkRow::ExternalTableRow { table_idx, row_idx } => self
+                .snapshot
+                .tables
+                .get(*table_idx)
+                .and_then(|t| {
+                    t.rows
+                        .get(*row_idx)
+                        .map(|r| format!("__table_row__{}::{}", t.selection_key(), r.id))
+                }),
+            WorkRow::ExternalTableFoldedRows { table_idx, .. } => self
+                .snapshot
+                .tables
+                .get(*table_idx)
+                .map(|t| format!("__table_fold__{}", t.selection_key())),
             WorkRow::FoldToggle { kind, .. } => Some(match kind {
                 WorkFoldKind::Deferred => "__fold_deferred__".to_string(),
                 WorkFoldKind::Candidates => "__fold_candidates__".to_string(),
@@ -689,6 +733,7 @@ impl App {
                 WorkFoldKind::UnregisteredHistory => "__fold_unregistered_history__".to_string(),
                 WorkFoldKind::DagQueue => "__fold_dag_queue__".to_string(),
                 WorkFoldKind::Merges => "__fold_merges__".to_string(),
+                WorkFoldKind::ExternalTables => "__fold_tables__".to_string(),
             }),
             WorkRow::GroupHeader { .. } => None,
         }
@@ -957,6 +1002,11 @@ impl App {
         for m in &self.snapshot.merges {
             push(&m.repo_label);
         }
+        for t in &self.snapshot.tables {
+            if !t.is_empty_quiet() {
+                push(&t.repo_label);
+            }
+        }
         for ev in &self.snapshot.events {
             if !ev.repo.is_empty() {
                 push(&ev.repo);
@@ -1142,6 +1192,9 @@ impl App {
                 }
                 if a.target_tab == 2 {
                     if let Some(ref tid) = a.target_id {
+                        if let Some((_, tbl)) = self.find_table_by_target_id(tid) {
+                            return self.matches_repo_scope(&tbl.repo_label);
+                        }
                         if let Some((_, _, run)) = self.snapshot.find_run_by_id(tid) {
                             return self.matches_repo_scope(&run.display_repo_name());
                         }
@@ -1717,6 +1770,101 @@ impl App {
             }
         }
 
+        // 10. Optional External Tables (外挂表) collapsible section — hidden when empty/quiet
+        let lane_tables: Vec<usize> = self
+            .snapshot
+            .tables
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.status != "missing"
+                    && (!t.is_empty_quiet() || self.show_all)
+                    && self.matches_work_repo_lane(&t.repo_label)
+                    && (!filtering || t.matches_filter(&query))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if mode == WorkFilterMode::All && !lane_tables.is_empty() {
+            let any_active_or_alert = lane_tables
+                .iter()
+                .any(|&ti| self.snapshot.tables[ti].has_active_or_alert());
+            let default_expanded = any_active_or_alert || self.show_all || filtering;
+            let expanded = self.work_tables_expanded.unwrap_or(default_expanded);
+            rows.push(WorkRow::FoldToggle {
+                kind: WorkFoldKind::ExternalTables,
+                count: lane_tables.len(),
+                expanded,
+            });
+            if expanded {
+                for table_idx in lane_tables {
+                    let tbl = &self.snapshot.tables[table_idx];
+                    let tkey = tbl.selection_key();
+                    let mut active_rows: Vec<usize> = Vec::new();
+                    let mut folded_rows: Vec<usize> = Vec::new();
+                    for (ri, r) in tbl.rows.iter().enumerate() {
+                        if filtering && !r.matches_filter(&query) && !tbl.title.to_lowercase().contains(&query) && !tbl.id.to_lowercase().contains(&query) {
+                            continue;
+                        }
+                        if r.is_folded_by_default() {
+                            folded_rows.push(ri);
+                        } else {
+                            active_rows.push(ri);
+                        }
+                    }
+                    active_rows.sort_by(|&a, &b| {
+                        let ra = &tbl.rows[a];
+                        let rb = &tbl.rows[b];
+                        ra.state_priority()
+                            .cmp(&rb.state_priority())
+                            .then_with(|| ra.id.cmp(&rb.id))
+                    });
+                    folded_rows.sort_by(|&a, &b| {
+                        let ra = &tbl.rows[a];
+                        let rb = &tbl.rows[b];
+                        ra.state_priority()
+                            .cmp(&rb.state_priority())
+                            .then_with(|| ra.id.cmp(&rb.id))
+                    });
+                    let total_rows = active_rows.len() + folded_rows.len();
+                    let tbl_expanded = if filtering {
+                        true
+                    } else {
+                        self.work_table_expanded
+                            .get(&tkey)
+                            .copied()
+                            .unwrap_or(true)
+                    };
+                    rows.push(WorkRow::ExternalTableHeader {
+                        table_idx,
+                        expanded: tbl_expanded,
+                        row_count: total_rows,
+                    });
+                    if tbl_expanded {
+                        for row_idx in active_rows {
+                            rows.push(WorkRow::ExternalTableRow { table_idx, row_idx });
+                        }
+                        if !folded_rows.is_empty() {
+                            let folded_exp = self
+                                .work_table_folded_expanded
+                                .get(&tkey)
+                                .copied()
+                                .unwrap_or(self.show_all || filtering);
+                            rows.push(WorkRow::ExternalTableFoldedRows {
+                                table_idx,
+                                count: folded_rows.len(),
+                                expanded: folded_exp,
+                            });
+                            if folded_exp {
+                                for row_idx in folded_rows {
+                                    rows.push(WorkRow::ExternalTableRow { table_idx, row_idx });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         self.finish_work_rows(rows, prev_id);
     }
 
@@ -1770,6 +1918,8 @@ impl App {
                             | WorkRow::Candidate { .. }
                             | WorkRow::DagQueueEntry { .. }
                             | WorkRow::MergeEntry { .. }
+                            | WorkRow::ExternalTableHeader { .. }
+                            | WorkRow::ExternalTableRow { .. }
                     )
                 })
                 .or_else(|| self.work_rows.iter().position(WorkRow::is_selectable));
@@ -1817,57 +1967,99 @@ impl App {
         let Some(row_idx) = self.selected_work_row else {
             return false;
         };
-        let Some(&WorkRow::FoldToggle {
-            kind, expanded, ..
-        }) = self.work_rows.get(row_idx)
-        else {
-            return false;
-        };
-        let preserve = match kind {
-            WorkFoldKind::Deferred => {
-                self.work_deferred_expanded = !expanded;
-                "__fold_deferred__".to_string()
+        match self.work_rows.get(row_idx).cloned() {
+            Some(WorkRow::FoldToggle { kind, expanded, .. }) => {
+                let preserve = match kind {
+                    WorkFoldKind::Deferred => {
+                        self.work_deferred_expanded = !expanded;
+                        "__fold_deferred__".to_string()
+                    }
+                    WorkFoldKind::Candidates => {
+                        self.work_candidates_expanded = !expanded;
+                        "__fold_candidates__".to_string()
+                    }
+                    WorkFoldKind::Done => {
+                        self.work_done_expanded = !expanded;
+                        "__fold_done__".to_string()
+                    }
+                    WorkFoldKind::Dropped => {
+                        self.work_dropped_expanded = !expanded;
+                        "__fold_dropped__".to_string()
+                    }
+                    WorkFoldKind::Unregistered => {
+                        self.work_unregistered_expanded = Some(!expanded);
+                        "__fold_unregistered__".to_string()
+                    }
+                    WorkFoldKind::UnregisteredHistory => {
+                        self.work_unregistered_history_expanded = !expanded;
+                        "__fold_unregistered_history__".to_string()
+                    }
+                    WorkFoldKind::DagQueue => {
+                        self.work_dag_queue_expanded = Some(!expanded);
+                        "__fold_dag_queue__".to_string()
+                    }
+                    WorkFoldKind::Merges => {
+                        self.work_merges_expanded = !expanded;
+                        "__fold_merges__".to_string()
+                    }
+                    WorkFoldKind::ExternalTables => {
+                        self.work_tables_expanded = Some(!expanded);
+                        "__fold_tables__".to_string()
+                    }
+                };
+                self.rebuild_work_rows(Some(preserve));
+                self.dirty = true;
+                true
             }
-            WorkFoldKind::Candidates => {
-                self.work_candidates_expanded = !expanded;
-                "__fold_candidates__".to_string()
+            Some(WorkRow::ExternalTableHeader {
+                table_idx,
+                expanded,
+                row_count,
+            }) => {
+                if row_count == 0 {
+                    return false;
+                }
+                let Some(tbl) = self.snapshot.tables.get(table_idx) else {
+                    return false;
+                };
+                let tkey = tbl.selection_key();
+                self.work_table_expanded.insert(tkey.clone(), !expanded);
+                self.rebuild_work_rows(Some(format!("__table__{tkey}")));
+                self.dirty = true;
+                true
             }
-            WorkFoldKind::Done => {
-                self.work_done_expanded = !expanded;
-                "__fold_done__".to_string()
+            Some(WorkRow::ExternalTableFoldedRows {
+                table_idx,
+                expanded,
+                ..
+            }) => {
+                let Some(tbl) = self.snapshot.tables.get(table_idx) else {
+                    return false;
+                };
+                let tkey = tbl.selection_key();
+                self.work_table_folded_expanded
+                    .insert(tkey.clone(), !expanded);
+                self.rebuild_work_rows(Some(format!("__table_fold__{tkey}")));
+                self.dirty = true;
+                true
             }
-            WorkFoldKind::Dropped => {
-                self.work_dropped_expanded = !expanded;
-                "__fold_dropped__".to_string()
-            }
-            WorkFoldKind::Unregistered => {
-                self.work_unregistered_expanded = Some(!expanded);
-                "__fold_unregistered__".to_string()
-            }
-            WorkFoldKind::UnregisteredHistory => {
-                self.work_unregistered_history_expanded = !expanded;
-                "__fold_unregistered_history__".to_string()
-            }
-            WorkFoldKind::DagQueue => {
-                self.work_dag_queue_expanded = Some(!expanded);
-                "__fold_dag_queue__".to_string()
-            }
-            WorkFoldKind::Merges => {
-                self.work_merges_expanded = !expanded;
-                "__fold_merges__".to_string()
-            }
-        };
-        self.rebuild_work_rows(Some(preserve));
-        self.dirty = true;
-        true
+            _ => false,
+        }
     }
 
     pub fn set_selected_work_fold(&mut self, want_expanded: bool) -> bool {
         let Some(row_idx) = self.selected_work_row else {
             return false;
         };
-        let Some(&WorkRow::FoldToggle { expanded, .. }) = self.work_rows.get(row_idx) else {
-            return false;
+        let expanded = match self.work_rows.get(row_idx) {
+            Some(&WorkRow::FoldToggle { expanded, .. }) => expanded,
+            Some(&WorkRow::ExternalTableHeader {
+                expanded,
+                row_count,
+                ..
+            }) if row_count > 0 => expanded,
+            Some(&WorkRow::ExternalTableFoldedRows { expanded, .. }) => expanded,
+            _ => return false,
         };
         if expanded == want_expanded {
             return false;
@@ -2025,19 +2217,129 @@ impl App {
         }
         let current_id = self
             .selected_work_item()
-            .map(|w| w.id.as_str())
-            .or_else(|| self.selected_run().map(|r| r.run.as_str()));
+            .map(|w| w.id.clone())
+            .or_else(|| self.selected_run().map(|r| r.run.clone()))
+            .or_else(|| {
+                self.selected_external_table_header()
+                    .map(ExternalTableItem::alert_target_id)
+            });
         let start_idx = current_id
+            .as_deref()
             .and_then(|cur| targets.iter().position(|t| t == cur))
             .map(|pos| (pos + 1) % targets.len())
             .unwrap_or(0);
         for offset in 0..targets.len() {
             let tid = &targets[(start_idx + offset) % targets.len()];
-            if self.jump_to_work_id(tid) || self.jump_to_run_by_id(tid) {
+            if self.jump_to_table_target(tid)
+                || self.jump_to_work_id(tid)
+                || self.jump_to_run_by_id(tid)
+            {
                 return true;
             }
         }
         false
+    }
+
+    pub fn find_table_by_target_id(&self, target_id: &str) -> Option<(usize, &ExternalTableItem)> {
+        if let Some(rest) = target_id.strip_prefix("table::") {
+            if let Some((repo, tid)) = rest.rsplit_once("::") {
+                if let Some(found) = self
+                    .snapshot
+                    .tables
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| t.repo == repo && t.id == tid)
+                {
+                    return Some(found);
+                }
+                return self
+                    .snapshot
+                    .tables
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| t.id == tid);
+            }
+            return self
+                .snapshot
+                .tables
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.id == rest);
+        }
+        None
+    }
+
+    pub fn jump_to_table_target(&mut self, target_id: &str) -> bool {
+        let Some((table_idx, _)) = self.find_table_by_target_id(target_id) else {
+            return false;
+        };
+        self.jump_to_table_by_index(table_idx)
+    }
+
+    pub fn jump_to_table_by_index(&mut self, table_idx: usize) -> bool {
+        let Some(tbl) = self.snapshot.tables.get(table_idx) else {
+            return false;
+        };
+        let tkey = tbl.selection_key();
+        let repo_label = tbl.repo_label.clone();
+        let mut need_side = false;
+        if self.repo_scope.is_some() && !self.matches_work_repo_lane(&repo_label) {
+            self.repo_scope = None;
+            need_side = true;
+        }
+        if self.work_filter_mode != WorkFilterMode::All {
+            self.work_filter_mode = WorkFilterMode::All;
+        }
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            need_side = true;
+        }
+        if need_side {
+            self.rebuild_side_lists();
+        }
+        self.work_tables_expanded = Some(true);
+        self.rebuild_work_rows(Some(format!("__table__{tkey}")));
+        self.tab = ViewTab::Work;
+        self.focus = FocusPane::List;
+        self.detail_scroll = 0;
+        self.dirty = true;
+        true
+    }
+
+    pub fn selected_external_table_header(&self) -> Option<&ExternalTableItem> {
+        let row_idx = self.selected_work_row?;
+        match self.work_rows.get(row_idx)? {
+            WorkRow::ExternalTableHeader { table_idx, .. } => self.snapshot.tables.get(*table_idx),
+            _ => None,
+        }
+    }
+
+    pub fn selected_external_table_row(&self) -> Option<(&ExternalTableItem, &ExternalTableRow)> {
+        let row_idx = self.selected_work_row?;
+        match self.work_rows.get(row_idx)? {
+            WorkRow::ExternalTableRow { table_idx, row_idx } => {
+                let tbl = self.snapshot.tables.get(*table_idx)?;
+                let row = tbl.rows.get(*row_idx)?;
+                Some((tbl, row))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn selected_external_table_folded_rows(&self) -> Option<(&ExternalTableItem, usize, bool)> {
+        let row_idx = self.selected_work_row?;
+        match self.work_rows.get(row_idx)? {
+            WorkRow::ExternalTableFoldedRows {
+                table_idx,
+                count,
+                expanded,
+            } => self
+                .snapshot
+                .tables
+                .get(*table_idx)
+                .map(|t| (t, *count, *expanded)),
+            _ => None,
+        }
     }
 
     pub fn selected_run(&self) -> Option<&RunItem> {
@@ -2101,6 +2403,28 @@ impl App {
             out.push(OverviewAttentionEntry::OwnerWork { work_idx });
         }
 
+        // Active external table alerts (`high` before pending runs, `normal` after)
+        let mut table_high: Vec<(usize, usize)> = Vec::new();
+        let mut table_normal: Vec<(usize, usize)> = Vec::new();
+        for (ti, tbl) in self.snapshot.tables.iter().enumerate() {
+            if !self.matches_repo_scope(&tbl.repo_label) {
+                continue;
+            }
+            for (ai, al) in tbl.active_alerts() {
+                if al.severity == "high" {
+                    table_high.push((ti, ai));
+                } else {
+                    table_normal.push((ti, ai));
+                }
+            }
+        }
+        for (table_idx, alert_idx) in table_high {
+            out.push(OverviewAttentionEntry::TableAlert {
+                table_idx,
+                alert_idx,
+            });
+        }
+
         // Fresh pending runs across repos (stale >24h without open work folded into StaleFold)
         let open_work_ids: HashSet<&str> = self
             .snapshot
@@ -2150,6 +2474,12 @@ impl App {
         });
         for (repo_idx, run_idx) in fresh {
             out.push(OverviewAttentionEntry::PendingRun { repo_idx, run_idx });
+        }
+        for (table_idx, alert_idx) in table_normal {
+            out.push(OverviewAttentionEntry::TableAlert {
+                table_idx,
+                alert_idx,
+            });
         }
         if !stale.is_empty() {
             out.push(OverviewAttentionEntry::StaleFold { count: stale.len() });
@@ -3299,7 +3629,89 @@ impl App {
                     }
                 },
                 KeyCode::Enter => {
-                    if self.toggle_selected_work_fold() {
+                    if let Some((tbl, row)) = self.selected_external_table_row() {
+                        if self.last_terminal_width < 110 {
+                            let mut body = format!(
+                                "表：[{}] {}\n行：{}  [{}]\n标题：{}\n",
+                                tbl.id,
+                                tbl.title,
+                                row.id,
+                                row.state_badge(),
+                                row.title
+                            );
+                            if !row.focus.is_empty() {
+                                body.push_str(&format!("焦点：{}\n", row.focus));
+                            }
+                            if !row.next.is_empty() {
+                                body.push_str(&format!("下一步：{}\n", row.next));
+                            }
+                            if let Some(ref wid) = row.work_id {
+                                body.push_str(&format!("关联工作项：{wid}\n"));
+                            }
+                            if let Some(ref det) = row.detail {
+                                body.push_str(&format!("\n{det}\n"));
+                            }
+                            if let Some(ref dp) = row.detail_path {
+                                body.push_str(&format!("\n原文：{dp}\n"));
+                            }
+                            self.overlay = Overlay::FullResult {
+                                run_id: format!("{}:{}", tbl.id, row.id),
+                                title: format!("外挂表行 · {} {}", tbl.title, row.id),
+                                content: body,
+                                scroll: 0,
+                            };
+                            self.dirty = true;
+                            AppAction::Redraw
+                        } else {
+                            self.focus = match self.focus {
+                                FocusPane::List => FocusPane::Detail,
+                                FocusPane::Detail => FocusPane::List,
+                            };
+                            self.dirty = true;
+                            AppAction::Redraw
+                        }
+                    } else if let Some(tbl) = self.selected_external_table_header().cloned() {
+                        if self.last_terminal_width < 110 {
+                            let mut body = format!("外挂表：[{}] {}\n", tbl.id, tbl.title);
+                            if !tbl.summary.is_empty() {
+                                body.push_str(&format!("摘要：{}\n", tbl.summary));
+                            }
+                            if let Some(ref ts) = tbl.updated_at {
+                                body.push_str(&format!(
+                                    "更新时间：{}{}\n",
+                                    ts,
+                                    if tbl.stale { "（过旧）" } else { "" }
+                                ));
+                            }
+                            if let Some(ref err) = tbl.error {
+                                body.push_str(&format!("错误：{err}\n"));
+                            }
+                            if !tbl.alerts.is_empty() {
+                                body.push_str("\n告警：\n");
+                                for al in &tbl.alerts {
+                                    body.push_str(&format!(
+                                        "- [{}] {} · 下一步：{}\n",
+                                        al.severity, al.message, al.next
+                                    ));
+                                }
+                            }
+                            self.overlay = Overlay::FullResult {
+                                run_id: tbl.id.clone(),
+                                title: format!("外挂表 · {}", tbl.title),
+                                content: body,
+                                scroll: 0,
+                            };
+                            self.dirty = true;
+                            AppAction::Redraw
+                        } else {
+                            self.focus = match self.focus {
+                                FocusPane::List => FocusPane::Detail,
+                                FocusPane::Detail => FocusPane::List,
+                            };
+                            self.dirty = true;
+                            AppAction::Redraw
+                        }
+                    } else if self.toggle_selected_work_fold() {
                         AppAction::Redraw
                     } else if self.selected_run().is_some() {
                         AppAction::OpenFullResult
@@ -3391,6 +3803,27 @@ impl App {
                                     AppAction::Redraw
                                 }
                             }
+                            Some(WorkRow::ExternalTableHeader {
+                                expanded: true,
+                                row_count,
+                                ..
+                            }) if *row_count > 0 => {
+                                if self.move_work_selection(1) {
+                                    self.dirty = true;
+                                    AppAction::Redraw
+                                } else {
+                                    AppAction::None
+                                }
+                            }
+                            Some(WorkRow::ExternalTableRow { .. }) => {
+                                if self.last_terminal_width >= 110 {
+                                    self.focus = FocusPane::Detail;
+                                    self.dirty = true;
+                                    AppAction::Redraw
+                                } else {
+                                    AppAction::None
+                                }
+                            }
                             _ => AppAction::None,
                         }
                     } else {
@@ -3429,6 +3862,20 @@ impl App {
                         })
                     ) {
                         self.rebuild_work_rows(Some("__fold_unregistered__".to_string()));
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else if let Some((tbl, _)) = self.selected_external_table_row() {
+                        let target = format!("__table__{}", tbl.selection_key());
+                        self.rebuild_work_rows(Some(target));
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else if let Some((tbl, _, _)) = self.selected_external_table_folded_rows() {
+                        let target = format!("__table__{}", tbl.selection_key());
+                        self.rebuild_work_rows(Some(target));
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else if self.selected_external_table_header().is_some() {
+                        self.rebuild_work_rows(Some("__fold_tables__".to_string()));
                         self.dirty = true;
                         AppAction::Redraw
                     } else {
@@ -3619,6 +4066,43 @@ impl App {
                                 shell_quote(&m.merge_run)
                             ),
                         );
+                        AppAction::CopyClipboard(cmd)
+                    } else if let Some((tbl, row)) = self.selected_external_table_row() {
+                        let cmd = if !row.next.trim().is_empty() {
+                            row.next.trim().to_string()
+                        } else {
+                            format!(
+                                "{} table {} {}",
+                                shell_quote(&self.delegate_bin.to_string_lossy()),
+                                shell_quote(&tbl.id),
+                                shell_quote(&row.id)
+                            )
+                        };
+                        AppAction::CopyClipboard(cmd)
+                    } else if let Some(tbl) = self.selected_external_table_header() {
+                        let cmd = if let Some((_, al)) = tbl.active_alerts().first() {
+                            if !al.next.trim().is_empty() {
+                                al.next.trim().to_string()
+                            } else {
+                                format!(
+                                    "{} table {}",
+                                    shell_quote(&self.delegate_bin.to_string_lossy()),
+                                    shell_quote(&tbl.id)
+                                )
+                            }
+                        } else if tbl.refresh_cmd.is_some() {
+                            format!(
+                                "{} table refresh {}",
+                                shell_quote(&self.delegate_bin.to_string_lossy()),
+                                shell_quote(&tbl.id)
+                            )
+                        } else {
+                            format!(
+                                "{} table {}",
+                                shell_quote(&self.delegate_bin.to_string_lossy()),
+                                shell_quote(&tbl.id)
+                            )
+                        };
                         AppAction::CopyClipboard(cmd)
                     } else {
                         AppAction::None
@@ -4060,6 +4544,13 @@ impl App {
                             }
                             AppAction::None
                         }
+                        Some(OverviewAttentionEntry::TableAlert { table_idx, .. }) => {
+                            if self.jump_to_table_by_index(*table_idx) {
+                                AppAction::Redraw
+                            } else {
+                                AppAction::None
+                            }
+                        }
                         Some(OverviewAttentionEntry::PendingRun { repo_idx, run_idx }) => {
                             if let Some(r) = self
                                 .snapshot
@@ -4177,6 +4668,25 @@ impl App {
                             if let Some(w) = self.snapshot.work.get(*work_idx) {
                                 let cmd = build_work_next_command(&self.delegate_bin, &self.cwd, w);
                                 AppAction::CopyClipboard(cmd)
+                            } else {
+                                AppAction::None
+                            }
+                        }
+                        Some(OverviewAttentionEntry::TableAlert {
+                            table_idx,
+                            alert_idx,
+                        }) => {
+                            if let Some(al) = self
+                                .snapshot
+                                .tables
+                                .get(*table_idx)
+                                .and_then(|t| t.alerts.get(*alert_idx))
+                            {
+                                if !al.next.trim().is_empty() {
+                                    AppAction::CopyClipboard(al.next.trim().to_string())
+                                } else {
+                                    AppAction::None
+                                }
                             } else {
                                 AppAction::None
                             }

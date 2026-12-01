@@ -5990,3 +5990,653 @@ fn quota_running_agy_procs_enriches_repo_corrects_roles_and_shows_overflow_hint(
         "tight height must show exact overflow hint (+{hidden_120}):\n{q120}"
     );
 }
+
+#[test]
+fn external_tables_overview_work_details_and_three_widths() {
+    use delegate_tui::app::{ViewTab, WorkFoldKind, WorkRow};
+
+    let snap_raw = r###"{
+        "schemaVersion": 1,
+        "generatedAt": "2026-12-01T20:25:00Z",
+        "repos": [],
+        "work": [
+            {
+                "id": "W416",
+                "title": "Norvane GPU 训练队列接入",
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "state": "active",
+                "focus": "监控 8.18 空卡",
+                "next": "delegate table gpu-queue",
+                "createdAt": "2026-12-01T10:00:00Z",
+                "updatedAt": "2026-12-01T20:00:00Z",
+                "stateSince": "2026-12-01T19:00:00Z"
+            }
+        ],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": [],
+        "candidates": [],
+        "tables": [
+            {
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "id": "gpu-queue",
+                "title": "GPU 训练队列",
+                "snapshotPath": ".local/run/training-queue-state.json",
+                "hook": "high",
+                "refreshCmd": "uv run python scripts/train_queue.py sync-snapshot",
+                "status": "ok",
+                "summary": "在训 1 (8.18 5090) · 待训 3 (P0×1)",
+                "stale": false,
+                "error": null,
+                "updatedAt": "2026-12-01T20:20:00Z",
+                "ageSeconds": 300,
+                "staleAfterSeconds": 900,
+                "alerts": [
+                    {
+                        "id": "8.18-idle-p0",
+                        "severity": "high",
+                        "message": "8.18 RTX 5090 已空闲 12m，P0 任务 qwen3-rerank-v2 就绪待派",
+                        "next": "uv run python scripts/train_queue.py dispatch --next --host 8.18",
+                        "workId": "W416",
+                        "detailPath": ".local/run/train-queue/qwen3-rerank-v2.yaml",
+                        "active": true,
+                        "snoozed": false,
+                        "claimed": false
+                    }
+                ],
+                "rows": [
+                    {
+                        "id": "T042",
+                        "title": "qwen3-rerank-v2 hard-neg SFT",
+                        "state": "ready",
+                        "focus": "P0 · 需 ≥24G · 预计 2.5h",
+                        "next": "uv run python scripts/train_queue.py dispatch T042 --host 8.18",
+                        "workId": "W416",
+                        "detail": "## 训练配置\n- **超参**：`lr=2e-5`, bs=64\n- 数据集：128k pairs",
+                        "detailPath": "configs/train/qwen3_rerank_v2.yaml"
+                    },
+                    {
+                        "id": "T041",
+                        "title": "qwen3-rerank-v1 eval",
+                        "state": "active",
+                        "focus": "8.18 step 1200/5000",
+                        "next": "uv run python scripts/train_queue.py logs T041"
+                    },
+                    {
+                        "id": "T030",
+                        "title": "等待前置清洗",
+                        "state": "blocked",
+                        "focus": "等待数据清洗",
+                        "next": ""
+                    },
+                    {
+                        "id": "T020",
+                        "title": "周末消融实验",
+                        "state": "deferred",
+                        "focus": "延后至周末",
+                        "next": ""
+                    },
+                    {
+                        "id": "T010",
+                        "title": "基线模型 SFT",
+                        "state": "done",
+                        "focus": "NDCG@10=0.892",
+                        "next": ""
+                    }
+                ]
+            },
+            {
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "id": "qa-stale",
+                "title": "过旧 QA 表",
+                "snapshotPath": ".local/run/qa.json",
+                "hook": "normal",
+                "refreshCmd": "scripts/sync_qa.sh",
+                "status": "stale",
+                "summary": "待回归 2 项",
+                "stale": true,
+                "error": null,
+                "updatedAt": "2026-12-01T14:00:00Z",
+                "ageSeconds": 22800,
+                "staleAfterSeconds": 3600,
+                "alerts": [
+                    {
+                        "id": "stale-alert",
+                        "severity": "high",
+                        "message": "过期假告警不应上总览",
+                        "next": "noop",
+                        "active": false,
+                        "snoozed": false,
+                        "claimed": false
+                    }
+                ],
+                "rows": []
+            },
+            {
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "id": "broken-tbl",
+                "title": "损坏快照表",
+                "snapshotPath": ".local/run/broken.json",
+                "hook": "normal",
+                "status": "invalid",
+                "summary": "",
+                "stale": false,
+                "error": "JSON 解析失败：expected value at line 1 column 2",
+                "updatedAt": null,
+                "alerts": [],
+                "rows": []
+            }
+        ],
+        "pulse": {
+            "ownerOpen": 0,
+            "controllerPending": 0,
+            "stalePending": 0,
+            "runningRuns": 0,
+            "queuedRuns": 0,
+            "workActivePool": 1,
+            "workDeferred": 0,
+            "workTimed": 0,
+            "mergedToday": 0,
+            "pendingHasUrgent": false,
+            "quotaAlert": false,
+            "p0Alert": true
+        },
+        "alerts": [
+            {
+                "level": "P0",
+                "kind": "table_alert",
+                "label": "外挂表·GPU 训练队列",
+                "message": "8.18 RTX 5090 已空闲 12m，P0 任务 qwen3-rerank-v2 就绪待派 → 按 2 查看",
+                "targetTab": 2,
+                "targetId": "table::/home/dev/norvane::gpu-queue"
+            }
+        ]
+    }"###;
+
+    let snap = delegate_tui::data::parse_snapshot_json(
+        snap_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/norvane")),
+    )
+    .expect("snapshot with external tables parses");
+    assert_eq!(snap.tables.len(), 3);
+
+    let mut app = App::new(
+        snap,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/norvane"),
+        5,
+    );
+    app.tab = ViewTab::Overview;
+
+    // 1. Overview across 80x24, 120x38, 160x45: strict 4-tab bar + global alert bar + 需要关注 table alert
+    for (cols, rows) in [(80u16, 24u16), (120, 38), (160, 45)] {
+        let ov = render_to_string(&mut app, cols, rows);
+        assert_lines_fit_width(&ov, cols as usize);
+        assert!(
+            !ov.contains("5 外挂表") && !ov.contains("5表"),
+            "must NOT add a 5th top tab at {cols}x{rows}:\n{ov}"
+        );
+        assert!(
+            ov.contains("[外挂表] GPU 训练队列"),
+            "overview 需要关注 must render [外挂表] <title> at {cols}x{rows}:\n{ov}"
+        );
+        assert!(
+            ov.contains("8.18 RTX 5090"),
+            "overview 需要关注 must include alert message at {cols}x{rows}:\n{ov}"
+        );
+        assert!(
+            !ov.contains("过期假告警不应上总览"),
+            "stale table alert must NOT appear in overview at {cols}x{rows}:\n{ov}"
+        );
+        if cols >= 120 {
+            assert!(
+                ov.contains("下一步：") && ov.contains("外挂表·GPU 训练队列"),
+                "wide overview must show next hint and top global alert bar at {cols}x{rows}:\n{ov}"
+            );
+        }
+    }
+
+    // 2. Press Enter on the overview TableAlert -> jumps to `2 工作` and selects `gpu-queue` header
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.tab, ViewTab::Work);
+    assert_eq!(
+        app.selected_external_table_header().map(|t| t.id.as_str()),
+        Some("gpu-queue")
+    );
+
+    // 3. Work tab with `gpu-queue` header selected: verify tree + table header detail pane + default folded rows
+    for (cols, rows) in [(80u16, 24u16), (120, 38), (160, 45)] {
+        let wk = render_to_string(&mut app, cols, rows);
+        assert_lines_fit_width(&wk, cols as usize);
+        assert!(
+            wk.contains("▾ 外挂表 3 张"),
+            "external tables group must default-expand when active/alerting at {cols}x{rows}:\n{wk}"
+        );
+        assert!(
+            wk.contains("[gpu-queue] GPU 训练队列")
+                && wk.contains("T042")
+                && wk.contains("T041")
+                && wk.contains("已折叠 3 条"),
+            "tree must show table header, active rows, and folded 3 blocked/deferred/done rows at {cols}x{rows}:\n{wk}"
+        );
+        assert!(
+            !wk.contains("T030") && !wk.contains("T020") && !wk.contains("T010"),
+            "blocked/deferred/done rows must stay folded by default at {cols}x{rows}:\n{wk}"
+        );
+        if cols >= 120 {
+            assert!(
+                wk.contains("在训 1 (8.18 5090)")
+                    && wk.contains("2026-12-01T20:20:00Z")
+                    && wk.contains("告警 (1)"),
+                "header detail pane must show summary, updatedAt, and alerts[] at {cols}x{rows}:\n{wk}"
+            );
+        }
+    }
+
+    // 4. Select row `T042` -> right detail pane renders Markdown detail (no raw `**`), focus, next, and 原文：<detailPath>
+    let row_t042_idx = app
+        .work_rows
+        .iter()
+        .position(|r| matches!(r, WorkRow::ExternalTableRow { table_idx: 0, row_idx: 0 }))
+        .expect("T042 row present");
+    app.selected_work_row = Some(row_t042_idx);
+    let row_screen = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&row_screen, 120);
+    assert!(
+        row_screen.contains("外挂表行 · GPU 训练队列 · T042")
+            && row_screen.contains("P0 · 需 ≥24G")
+            && row_screen.contains("dispatch T042")
+            && row_screen.contains("训练配置")
+            && row_screen.contains("超参")
+            && !row_screen.contains("**超参**")
+            && row_screen.contains("原文：configs/train/qwen3_rerank_v2.yaml"),
+        "row detail pane must render markdown detail, focus, next, and 原文：<detailPath>:\n{row_screen}"
+    );
+
+    // 5. Expand folded blocked/deferred/done rows via Space
+    let fold_rows_idx = app
+        .work_rows
+        .iter()
+        .position(|r| matches!(r, WorkRow::ExternalTableFoldedRows { table_idx: 0, count: 3, expanded: false }))
+        .expect("folded rows toggle present");
+    app.selected_work_row = Some(fold_rows_idx);
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    let expanded_screen = render_to_string(&mut app, 120, 38);
+    assert!(
+        expanded_screen.contains("T030")
+            && expanded_screen.contains("T020")
+            && expanded_screen.contains("T010"),
+        "expanding folded rows must reveal blocked/deferred/done rows:\n{expanded_screen}"
+    );
+
+    // 6. Select stale table header -> shows 过旧提示 & 过旧静默 alert
+    let stale_hdr_idx = app
+        .work_rows
+        .iter()
+        .position(|r| matches!(r, WorkRow::ExternalTableHeader { table_idx: 1, .. }))
+        .expect("qa-stale header");
+    app.selected_work_row = Some(stale_hdr_idx);
+    let stale_screen = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&stale_screen, 120);
+    assert!(
+        stale_screen.contains("快照过旧") && stale_screen.contains("过旧静默"),
+        "stale table detail must indicate stale timestamp and suppressed alerts:\n{stale_screen}"
+    );
+
+    // 7. Select broken snapshot header -> shows 快照异常 and parse error without crashing
+    let broken_hdr_idx = app
+        .work_rows
+        .iter()
+        .position(|r| matches!(r, WorkRow::ExternalTableHeader { table_idx: 2, .. }))
+        .expect("broken-tbl header");
+    app.selected_work_row = Some(broken_hdr_idx);
+    let broken_screen = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&broken_screen, 120);
+    assert!(
+        broken_screen.contains("快照异常") && broken_screen.contains("JSON 解析失败"),
+        "broken table detail must display parse error:\n{broken_screen}"
+    );
+
+    // Verify fold toggle variant exists
+    assert!(app.work_rows.iter().any(|r| matches!(
+        r,
+        WorkRow::FoldToggle {
+            kind: WorkFoldKind::ExternalTables,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn external_tables_normal_only_and_empty_quiet_zero_noise() {
+    use delegate_tui::app::ViewTab;
+
+    // Case A: Empty quiet table -> zero noise in Overview AND Work
+    let empty_raw = r#"{
+        "schemaVersion": 1,
+        "generatedAt": "2026-12-01T20:25:00Z",
+        "repos": [],
+        "work": [],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": [],
+        "candidates": [],
+        "tables": [
+            {
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "id": "empty-tbl",
+                "title": "空表",
+                "status": "ok",
+                "summary": "",
+                "stale": false,
+                "error": null,
+                "updatedAt": "2026-12-01T20:20:00Z",
+                "alerts": [],
+                "rows": []
+            }
+        ],
+        "pulse": {
+            "ownerOpen": 0,
+            "controllerPending": 0,
+            "stalePending": 0,
+            "runningRuns": 0,
+            "queuedRuns": 0,
+            "workActivePool": 0,
+            "workDeferred": 0,
+            "workTimed": 0,
+            "mergedToday": 0,
+            "pendingHasUrgent": false,
+            "quotaAlert": false,
+            "p0Alert": false
+        },
+        "alerts": []
+    }"#;
+    let snap_empty = delegate_tui::data::parse_snapshot_json(
+        empty_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/norvane")),
+    )
+    .expect("empty table snapshot parses");
+    let mut app_empty = App::new(
+        snap_empty,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/norvane"),
+        5,
+    );
+    app_empty.tab = ViewTab::Overview;
+    let ov_empty = render_to_string(&mut app_empty, 120, 38);
+    assert_lines_fit_width(&ov_empty, 120);
+    assert!(
+        ov_empty.contains("当前无阻塞") && !ov_empty.contains("外挂表"),
+        "empty quiet table must produce zero noise in Overview:\n{ov_empty}"
+    );
+    app_empty.tab = ViewTab::Work;
+    let wk_empty = render_to_string(&mut app_empty, 120, 38);
+    assert_lines_fit_width(&wk_empty, 120);
+    assert!(
+        !wk_empty.contains("外挂表"),
+        "empty quiet table must produce zero noise in Work:\n{wk_empty}"
+    );
+
+    // Case B: Normal table with active row and zero alerts -> Overview has zero alert placeholder, Work shows table & row
+    let normal_raw = r#"{
+        "schemaVersion": 1,
+        "generatedAt": "2026-12-01T20:25:00Z",
+        "repos": [],
+        "work": [],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": [],
+        "candidates": [],
+        "tables": [
+            {
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "id": "release-board",
+                "title": "发版检查表",
+                "status": "ok",
+                "summary": "进行中 1 · 完成 1",
+                "stale": false,
+                "error": null,
+                "updatedAt": "2026-12-01T20:24:00Z",
+                "alerts": [],
+                "rows": [
+                    {
+                        "id": "R01",
+                        "title": "canary 灰度验证",
+                        "state": "verify",
+                        "focus": "错误率 0.00%",
+                        "next": "scripts/release.sh promote"
+                    },
+                    {
+                        "id": "R00",
+                        "title": "构建镜像",
+                        "state": "done",
+                        "focus": "sha256:abc",
+                        "next": ""
+                    }
+                ]
+            }
+        ],
+        "pulse": {
+            "ownerOpen": 0,
+            "controllerPending": 0,
+            "stalePending": 0,
+            "runningRuns": 0,
+            "queuedRuns": 0,
+            "workActivePool": 0,
+            "workDeferred": 0,
+            "workTimed": 0,
+            "mergedToday": 0,
+            "pendingHasUrgent": false,
+            "quotaAlert": false,
+            "p0Alert": false
+        },
+        "alerts": []
+    }"#;
+    let snap_norm = delegate_tui::data::parse_snapshot_json(
+        normal_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/norvane")),
+    )
+    .expect("normal table snapshot parses");
+    let mut app_norm = App::new(
+        snap_norm,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/norvane"),
+        5,
+    );
+    app_norm.tab = ViewTab::Overview;
+    let ov_norm = render_to_string(&mut app_norm, 120, 38);
+    assert_lines_fit_width(&ov_norm, 120);
+    assert!(
+        ov_norm.contains("当前无阻塞") && !ov_norm.contains("[外挂表]"),
+        "normal table without alerts must leave Overview 需要关注 zero-placeholder:\n{ov_norm}"
+    );
+    app_norm.tab = ViewTab::Work;
+    let wk_norm = render_to_string(&mut app_norm, 120, 38);
+    assert_lines_fit_width(&wk_norm, 120);
+    assert!(
+        wk_norm.contains("▾ 外挂表 1 张")
+            && wk_norm.contains("[release-board] 发版检查表")
+            && wk_norm.contains("R01")
+            && wk_norm.contains("待闭环")
+            && wk_norm.contains("已折叠 1 条")
+            && !wk_norm.contains("R00"),
+        "normal table with active row must expand in Work and fold done rows:\n{wk_norm}"
+    );
+}
+
+#[test]
+fn overview_attention_card_scrolls_2line_table_alerts_and_reveals_trailing_pending_run() {
+    use delegate_tui::app::{OverviewFocus, ViewTab};
+
+    // Populate enough active work items & running runs so `120x38` constrains the attention card
+    // height (`inner_h = 4`), then place 2 two-line TableAlerts (4 visual lines) + 1 PendingRun
+    // (total 3 entries, 5 visual lines) to verify visual-line scrolling & pagination indicator.
+    let snap_raw = r#"{
+        "schemaVersion": 1,
+        "generatedAt": "2026-12-01T20:25:00Z",
+        "repos": [
+            {
+                "path": "/home/dev/norvane",
+                "runsDir": "/home/dev/norvane/.local/run/delegate",
+                "runs": [
+                    {
+                        "run": "20261201-200000-trailing-pending",
+                        "name": "trailing-pending-fix",
+                        "mode": "write",
+                        "state": "delivered",
+                        "applied": false,
+                        "finishedAt": "2026-12-01T20:15:00Z",
+                        "ageSeconds": 600,
+                        "finishedAgoSeconds": 600,
+                        "changes": { "files": 2, "added": 18, "deleted": 4 }
+                    },
+                    { "run": "20261201-201000-live-1", "name": "live-job-1", "mode": "write", "state": "running", "ageSeconds": 120 },
+                    { "run": "20261201-201100-live-2", "name": "live-job-2", "mode": "write", "state": "running", "ageSeconds": 110 },
+                    { "run": "20261201-201200-live-3", "name": "live-job-3", "mode": "write", "state": "running", "ageSeconds": 100 },
+                    { "run": "20261201-201300-live-4", "name": "live-job-4", "mode": "write", "state": "running", "ageSeconds": 90 },
+                    { "run": "20261201-201400-live-5", "name": "live-job-5", "mode": "write", "state": "running", "ageSeconds": 80 },
+                    { "run": "20261201-201500-live-6", "name": "live-job-6", "mode": "write", "state": "running", "ageSeconds": 70 }
+                ]
+            }
+        ],
+        "work": [
+            { "id": "W101", "title": "推进项 1", "repo": "/home/dev/norvane", "repoLabel": "norvane", "state": "active", "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T20:00:00Z", "stateSince": "2026-12-01T19:00:00Z" },
+            { "id": "W102", "title": "推进项 2", "repo": "/home/dev/norvane", "repoLabel": "norvane", "state": "active", "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T20:00:00Z", "stateSince": "2026-12-01T19:00:00Z" },
+            { "id": "W103", "title": "推进项 3", "repo": "/home/dev/norvane", "repoLabel": "norvane", "state": "active", "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T20:00:00Z", "stateSince": "2026-12-01T19:00:00Z" },
+            { "id": "W104", "title": "推进项 4", "repo": "/home/dev/norvane", "repoLabel": "norvane", "state": "ready",  "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T20:00:00Z", "stateSince": "2026-12-01T19:00:00Z" },
+            { "id": "W105", "title": "推进项 5", "repo": "/home/dev/norvane", "repoLabel": "norvane", "state": "ready",  "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T20:00:00Z", "stateSince": "2026-12-01T19:00:00Z" },
+            { "id": "W106", "title": "推进项 6", "repo": "/home/dev/norvane", "repoLabel": "norvane", "state": "ready",  "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T20:00:00Z", "stateSince": "2026-12-01T19:00:00Z" },
+            { "id": "W107", "title": "推进项 7", "repo": "/home/dev/norvane", "repoLabel": "norvane", "state": "ready",  "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T20:00:00Z", "stateSince": "2026-12-01T19:00:00Z" },
+            { "id": "W108", "title": "推进项 8", "repo": "/home/dev/norvane", "repoLabel": "norvane", "state": "ready",  "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T20:00:00Z", "stateSince": "2026-12-01T19:00:00Z" }
+        ],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": [],
+        "candidates": [],
+        "tables": [
+            {
+                "repo": "/home/dev/norvane",
+                "repoLabel": "norvane",
+                "id": "gpu-queue",
+                "title": "GPU 训练队列",
+                "status": "ok",
+                "summary": "待训 2",
+                "stale": false,
+                "error": null,
+                "updatedAt": "2026-12-01T20:20:00Z",
+                "alerts": [
+                    {
+                        "id": "a1",
+                        "severity": "high",
+                        "message": "8.18 空闲告警一",
+                        "next": "uv run python scripts/train_queue.py dispatch T1",
+                        "active": true
+                    },
+                    {
+                        "id": "a2",
+                        "severity": "high",
+                        "message": "8.19 空闲告警二",
+                        "next": "uv run python scripts/train_queue.py dispatch T2",
+                        "active": true
+                    }
+                ],
+                "rows": []
+            }
+        ],
+        "pulse": {
+            "ownerOpen": 0,
+            "controllerPending": 1,
+            "stalePending": 0,
+            "runningRuns": 6,
+            "queuedRuns": 0,
+            "workActivePool": 8,
+            "workDeferred": 0,
+            "workTimed": 0,
+            "mergedToday": 0,
+            "pendingHasUrgent": false,
+            "quotaAlert": false,
+            "p0Alert": true
+        },
+        "alerts": [
+            {
+                "level": "P0",
+                "kind": "table_alert",
+                "label": "外挂表·GPU 训练队列",
+                "message": "8.18 空闲告警一 → 按 2 查看",
+                "targetTab": 2,
+                "targetId": "table::/home/dev/norvane::gpu-queue"
+            }
+        ]
+    }"#;
+
+    let snap = delegate_tui::data::parse_snapshot_json(
+        snap_raw,
+        Some(Path::new("/home/dev")),
+        Some(Path::new("/home/dev/norvane")),
+    )
+    .expect("snapshot parses");
+    let mut app = App::new(
+        snap,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/norvane"),
+        5,
+    );
+    app.tab = ViewTab::Overview;
+    app.overview_focus = OverviewFocus::Attention;
+    assert_eq!(app.overview_attention_entries().len(), 3);
+
+    // 1. Initially at sel=0: the 2 two-line TableAlerts fill the 4-line card, showing `1-2/3`.
+    let top_screen = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&top_screen, 120);
+    assert!(
+        top_screen.contains("8.18 空闲告警一")
+            && top_screen.contains("8.19 空闲告警二")
+            && top_screen.contains("1-2/3"),
+        "top window must render both 2-line TableAlerts and 1-2/3 scroll hint:\n{top_screen}"
+    );
+    assert!(
+        !top_screen.contains("trailing-pending-fix"),
+        "3rd entry should be scrolled below the 4-line window initially:\n{top_screen}"
+    );
+
+    // 2. Press `j` twice to select entry 2 (trailing PendingRun): must scroll to 1 and reveal it.
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app.overview_attention_sel, 2);
+    let scrolled_screen = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&scrolled_screen, 120);
+    assert_eq!(
+        app.overview_attention_scroll, 1,
+        "scroll must advance by visual lines to reveal the 3rd entry"
+    );
+    assert!(
+        scrolled_screen.contains("trailing-pending-fix")
+            && scrolled_screen.contains("8.19 空闲告警二")
+            && scrolled_screen.contains("2-3/3"),
+        "scrolled window must reveal trailing PendingRun and show 2-3/3 hint:\n{scrolled_screen}"
+    );
+
+    // 3. Press `k` twice back to sel=0: scroll returns to 0 and shows 1-2/3 again.
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert_eq!(app.overview_attention_sel, 0);
+    let back_screen = render_to_string(&mut app, 120, 38);
+    assert_eq!(app.overview_attention_scroll, 0);
+    assert!(
+        back_screen.contains("8.18 空闲告警一") && back_screen.contains("1-2/3"),
+        "scrolling back up must restore 1-2/3 window:\n{back_screen}"
+    );
+}

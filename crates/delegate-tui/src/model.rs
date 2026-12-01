@@ -456,6 +456,177 @@ impl RadarCandidateItem {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ExternalTableAlert {
+    pub id: String,
+    pub severity: String, // "high" | "normal"
+    pub message: String,
+    pub next: String,
+    pub work_id: Option<String>,
+    pub detail_path: Option<String>,
+    pub cooldown_seconds: Option<i64>,
+    pub snoozed: bool,
+    pub claimed: bool,
+    pub active: bool,
+}
+
+impl ExternalTableAlert {
+    pub fn is_active(&self) -> bool {
+        self.active && !self.snoozed && !self.claimed
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ExternalTableRow {
+    pub id: String,
+    pub title: String,
+    pub state: String, // attention | ready | active | verify | blocked | deferred | done
+    pub focus: String,
+    pub next: String,
+    pub work_id: Option<String>,
+    pub detail: Option<String>,
+    pub detail_path: Option<String>,
+}
+
+impl ExternalTableRow {
+    pub fn is_folded_by_default(&self) -> bool {
+        matches!(self.state.as_str(), "blocked" | "deferred" | "done")
+    }
+
+    pub fn state_badge(&self) -> &'static str {
+        match self.state.as_str() {
+            "attention" => "需处理",
+            "verify" => "待闭环",
+            "active" => "推进中",
+            "ready" => "就绪",
+            "blocked" => "等待",
+            "deferred" => "暂缓",
+            "done" => "完成",
+            _ => "其他",
+        }
+    }
+
+    pub fn state_priority(&self) -> u8 {
+        match self.state.as_str() {
+            "attention" => 0,
+            "ready" => 1,
+            "verify" => 2,
+            "active" => 3,
+            "blocked" => 4,
+            "deferred" => 5,
+            "done" => 6,
+            _ => 7,
+        }
+    }
+
+    pub fn matches_filter(&self, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        [
+            self.id.as_str(),
+            self.title.as_str(),
+            self.state.as_str(),
+            self.state_badge(),
+            self.focus.as_str(),
+            self.next.as_str(),
+            self.work_id.as_deref().unwrap_or(""),
+            self.detail.as_deref().unwrap_or(""),
+            self.detail_path.as_deref().unwrap_or(""),
+        ]
+        .iter()
+        .any(|h| h.to_lowercase().contains(query_lower))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ExternalTableItem {
+    pub repo: String,
+    pub repo_label: String,
+    pub id: String,
+    pub title: String,
+    pub snapshot_path: String,
+    pub status: String, // "ok" | "stale" | "invalid" | "missing"
+    pub summary: String,
+    pub stale: bool,
+    pub error: Option<String>,
+    pub updated_at: Option<String>,
+    pub age_seconds: Option<i64>,
+    pub stale_after_seconds: Option<i64>,
+    pub refresh_cmd: Option<String>,
+    pub alerts: Vec<ExternalTableAlert>,
+    pub rows: Vec<ExternalTableRow>,
+}
+
+impl ExternalTableItem {
+    pub fn selection_key(&self) -> String {
+        format!("{}::{}", self.repo, self.id)
+    }
+
+    pub fn alert_target_id(&self) -> String {
+        format!("table::{}::{}", self.repo, self.id)
+    }
+
+    pub fn active_alerts(&self) -> Vec<(usize, &ExternalTableAlert)> {
+        if self.stale || self.error.is_some() {
+            return Vec::new();
+        }
+        self.alerts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.is_active())
+            .collect()
+    }
+
+    pub fn active_high_alerts(&self) -> Vec<(usize, &ExternalTableAlert)> {
+        self.active_alerts()
+            .into_iter()
+            .filter(|(_, a)| a.severity == "high")
+            .collect()
+    }
+
+    pub fn has_active_or_alert(&self) -> bool {
+        !self.active_alerts().is_empty()
+            || self.error.is_some()
+            || self.rows.iter().any(|r| !r.is_folded_by_default())
+    }
+
+    pub fn is_empty_quiet(&self) -> bool {
+        self.status == "missing"
+            || (!self.stale
+                && self.error.is_none()
+                && self.alerts.is_empty()
+                && self.rows.is_empty()
+                && self.summary.trim().is_empty())
+    }
+
+    pub fn matches_filter(&self, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        if [
+            self.id.as_str(),
+            self.title.as_str(),
+            self.repo_label.as_str(),
+            self.summary.as_str(),
+            self.error.as_deref().unwrap_or(""),
+        ]
+        .iter()
+        .any(|h| h.to_lowercase().contains(query_lower))
+        {
+            return true;
+        }
+        if self.alerts.iter().any(|a| {
+            [a.id.as_str(), a.message.as_str(), a.next.as_str()]
+                .iter()
+                .any(|h| h.to_lowercase().contains(query_lower))
+        }) {
+            return true;
+        }
+        self.rows.iter().any(|r| r.matches_filter(query_lower))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DagQueueItem {
     pub name: String,
@@ -2194,6 +2365,7 @@ pub struct AppSnapshot {
     pub dag_queue: Vec<DagQueueItem>,
     pub merges: Vec<MergeRunItem>,
     pub candidates: Vec<RadarCandidateItem>,
+    pub tables: Vec<ExternalTableItem>,
     pub agy_accounts: AgyAccountsState,
     pub analytics: AnalyticsSnapshot,
     pub line_stats: Option<LineStatsSnapshot>,
@@ -2226,6 +2398,7 @@ impl AppSnapshot {
         self.dag_queue.hash(&mut h);
         self.merges.hash(&mut h);
         self.candidates.hash(&mut h);
+        self.tables.hash(&mut h);
         self.agy_accounts.hash(&mut h);
         self.analytics.hash(&mut h);
         self.line_stats.hash(&mut h);
@@ -2546,6 +2719,23 @@ impl AppSnapshot {
                         stalled.push((r, age));
                     }
                 }
+            }
+        }
+
+        // P0: active `high`-severity external table alerts (skipping stale/broken/snoozed/claimed).
+        for tbl in &self.tables {
+            for (_, al) in tbl.active_high_alerts() {
+                if al.message.trim().is_empty() {
+                    continue;
+                }
+                p0.push(ActiveAlertItem {
+                    level: AlertLevel::P0,
+                    kind: "table_alert".to_string(),
+                    label: format!("外挂表·{}", tbl.title),
+                    message: format!("{} → 按 2 查看", al.message.trim()),
+                    target_tab: 2,
+                    target_id: Some(tbl.alert_target_id()),
+                });
             }
         }
 

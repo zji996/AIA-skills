@@ -1052,6 +1052,73 @@ pub fn append_disk_alerts(
     }
 }
 
+/// Append active `high`-severity external table alerts onto an already-computed pulse & alert list.
+/// Strictly read-only: skips missing/invalid/stale snapshots, snoozed tables/alerts, `normal`
+/// alerts, and alerts whose `workId` has an active controller claim.
+pub fn append_table_alerts(
+    pulse: &mut SnapshotPulse,
+    alerts: &mut Vec<ActiveAlert>,
+    loaded_tables: &[crate::tables::LoadedTable],
+    remind: &crate::tables::TableRemindState,
+    work_items: &[crate::work::WorkItem],
+    now_ep: i64,
+) {
+    if loaded_tables.is_empty() {
+        return;
+    }
+    let work_by_id: HashMap<&str, &crate::work::WorkItem> = work_items
+        .iter()
+        .filter(|w| !w.id.is_empty())
+        .map(|w| (w.id.as_str(), w))
+        .collect();
+
+    let mut table_p0: Vec<ActiveAlert> = Vec::new();
+    for lt in loaded_tables {
+        let crate::tables::TableLoadState::Ok(ref snap) = lt.state else {
+            continue;
+        };
+        if snap.is_stale {
+            continue;
+        }
+        for alert in &snap.alerts {
+            if alert.severity != "high" {
+                continue;
+            }
+            if remind.is_snoozed(&lt.repo_key, &lt.config.id, &alert.id, now_ep) {
+                continue;
+            }
+            if crate::tables::is_alert_work_claimed(alert, &work_by_id, now_ep) {
+                continue;
+            }
+            let msg_inline = alert
+                .message
+                .replace(['\n', '\r'], " ")
+                .trim()
+                .to_string();
+            if msg_inline.is_empty() {
+                continue;
+            }
+            table_p0.push(ActiveAlert {
+                level: AlertLevel::P0,
+                kind: "table_alert".to_string(),
+                label: format!("外挂表·{}", lt.config.title),
+                message: format!("{msg_inline} → 按 2 查看"),
+                target_tab: 2,
+                target_id: Some(format!("table::{}::{}", lt.repo_key, lt.config.id)),
+            });
+        }
+    }
+
+    if !table_p0.is_empty() {
+        let insert_at = alerts
+            .iter()
+            .position(|a| a.level != AlertLevel::P0)
+            .unwrap_or(alerts.len());
+        alerts.splice(insert_at..insert_at, table_p0);
+        pulse.p0_alert = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1677,5 +1744,207 @@ mod tests {
             split_closed.active_pending.contains(&"20261201-100000-write-read".to_string()),
             "closing Q01 must restore run to controllerPending: {split_closed:?}"
         );
+    }
+
+    #[test]
+    fn append_table_alerts_merges_only_active_high_unsnoozed_unclaimed_alerts() {
+        use crate::tables::{
+            HookLevel, LoadedTable, SnoozeEntry, TableAlert, TableConfig, TableLoadState,
+            TableRemindState, TableSnapshot,
+        };
+        use std::path::PathBuf;
+
+        let now_ep = 1_764_000_000i64;
+        let fresh_ts = format_epoch(now_ep - 60, false, "%Y-%m-%dT%H:%M:%SZ");
+        let stale_ts = format_epoch(now_ep - 7200, false, "%Y-%m-%dT%H:%M:%SZ");
+        let until_ts = format_epoch(now_ep + 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        let make_table = |id: &str, title: &str, state: TableLoadState| LoadedTable {
+            repo_root: PathBuf::from("/tmp/repo-a"),
+            repo_key: "/tmp/repo-a".to_string(),
+            repo_label: "repo-a".to_string(),
+            config: TableConfig {
+                id: id.to_string(),
+                title: title.to_string(),
+                snapshot_path: format!(".local/{id}.json"),
+                refresh_cmd: None,
+                hook: HookLevel::High,
+            },
+            resolved_path: PathBuf::from(format!("/tmp/repo-a/.local/{id}.json")),
+            state,
+        };
+
+        let active_table = make_table(
+            "gpu-queue",
+            "GPU 训练队列",
+            TableLoadState::Ok(TableSnapshot {
+                version: 1,
+                updated_at: fresh_ts.clone(),
+                updated_epoch: now_ep - 60,
+                stale_after_seconds: 900,
+                age_seconds: 60,
+                is_stale: false,
+                summary: "在训 0 · 待训 2".into(),
+                alerts: vec![
+                    TableAlert {
+                        id: "idle-p0".into(),
+                        severity: "high".into(),
+                        message: "8.18 空闲 12m，P0 待派".into(),
+                        next: "uv run train dispatch --next".into(),
+                        work_id: Some("W416".into()),
+                        detail_path: Some("configs/job.yaml".into()),
+                        cooldown_seconds: Some(1800),
+                    },
+                    TableAlert {
+                        id: "idle-p1".into(),
+                        severity: "normal".into(),
+                        message: "普通 P1 待派".into(),
+                        next: "uv run train dispatch p1".into(),
+                        work_id: None,
+                        detail_path: None,
+                        cooldown_seconds: None,
+                    },
+                    TableAlert {
+                        id: "snoozed-p0".into(),
+                        severity: "high".into(),
+                        message: "已暂缓告警".into(),
+                        next: "noop".into(),
+                        work_id: None,
+                        detail_path: None,
+                        cooldown_seconds: None,
+                    },
+                    TableAlert {
+                        id: "claimed-p0".into(),
+                        severity: "high".into(),
+                        message: "主控已认领 W999".into(),
+                        next: "noop".into(),
+                        work_id: Some("W999".into()),
+                        detail_path: None,
+                        cooldown_seconds: None,
+                    },
+                ],
+                rows: Vec::new(),
+            }),
+        );
+
+        let stale_table = make_table(
+            "stale-tbl",
+            "过旧表",
+            TableLoadState::Ok(TableSnapshot {
+                version: 1,
+                updated_at: stale_ts,
+                updated_epoch: now_ep - 7200,
+                stale_after_seconds: 900,
+                age_seconds: 7200,
+                is_stale: true,
+                summary: "旧摘要".into(),
+                alerts: vec![TableAlert {
+                    id: "stale-high".into(),
+                    severity: "high".into(),
+                    message: "过期假告警".into(),
+                    next: "noop".into(),
+                    work_id: None,
+                    detail_path: None,
+                    cooldown_seconds: None,
+                }],
+                rows: Vec::new(),
+            }),
+        );
+
+        let empty_table = make_table(
+            "empty-tbl",
+            "空表",
+            TableLoadState::Ok(TableSnapshot {
+                version: 1,
+                updated_at: fresh_ts.clone(),
+                updated_epoch: now_ep - 60,
+                stale_after_seconds: 3600,
+                age_seconds: 60,
+                is_stale: false,
+                summary: String::new(),
+                alerts: Vec::new(),
+                rows: Vec::new(),
+            }),
+        );
+
+        let broken_table = make_table(
+            "broken-tbl",
+            "坏快照",
+            TableLoadState::Invalid {
+                reason: "JSON 解析失败".into(),
+            },
+        );
+
+        let mut remind = TableRemindState::default();
+        remind.snoozes.insert(
+            crate::tables::alert_key("/tmp/repo-a", "gpu-queue", "snoozed-p0"),
+            SnoozeEntry {
+                until: until_ts.clone(),
+                until_epoch: now_ep + 3600,
+                reason: "维护窗口".into(),
+                at: fresh_ts.clone(),
+            },
+        );
+
+        let mut claimed_work = crate::work::WorkItem::default();
+        claimed_work.id = "W999".to_string();
+        claimed_work.state = "active".to_string();
+        claimed_work.claim_note = "手动排障中".to_string();
+        claimed_work.claim_at = fresh_ts.clone();
+        claimed_work.claim_until = until_ts;
+
+        let mut open_work = crate::work::WorkItem::default();
+        open_work.id = "W416".to_string();
+        open_work.state = "ready".to_string();
+
+        let loaded = vec![active_table, stale_table, empty_table, broken_table];
+        let mut pulse = SnapshotPulse::default();
+        let mut alerts = vec![ActiveAlert {
+            level: AlertLevel::P1,
+            kind: "owner_blocked".into(),
+            label: "等你拍板".into(),
+            message: "[Q01] 选型".into(),
+            target_tab: 1,
+            target_id: Some("Q01".into()),
+        }];
+
+        append_table_alerts(
+            &mut pulse,
+            &mut alerts,
+            &loaded,
+            &remind,
+            &[claimed_work, open_work],
+            now_ep,
+        );
+
+        assert!(pulse.p0_alert, "active high table alert must set p0_alert");
+        let table_alerts: Vec<&ActiveAlert> =
+            alerts.iter().filter(|a| a.kind == "table_alert").collect();
+        assert_eq!(table_alerts.len(), 1, "only the single active high alert should enter pulse: {alerts:?}");
+        assert_eq!(table_alerts[0].level, AlertLevel::P0);
+        assert_eq!(table_alerts[0].label, "外挂表·GPU 训练队列");
+        assert!(table_alerts[0].message.contains("8.18 空闲 12m"));
+        assert_eq!(table_alerts[0].target_tab, 2);
+        assert_eq!(
+            table_alerts[0].target_id.as_deref(),
+            Some("table::/tmp/repo-a::gpu-queue")
+        );
+        // P0 table alert must be spliced before existing P1 alerts.
+        assert_eq!(alerts[0].kind, "table_alert");
+        assert_eq!(alerts[1].kind, "owner_blocked");
+
+        // Stale-only / empty-only tables must NOT set p0_alert or add any alert.
+        let mut pulse_quiet = SnapshotPulse::default();
+        let mut alerts_quiet = Vec::new();
+        append_table_alerts(
+            &mut pulse_quiet,
+            &mut alerts_quiet,
+            &loaded[1..],
+            &remind,
+            &[],
+            now_ep,
+        );
+        assert!(!pulse_quiet.p0_alert);
+        assert!(alerts_quiet.is_empty());
     }
 }

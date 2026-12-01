@@ -469,6 +469,7 @@ impl DelegateClient {
             dag_queue: dag_queue_list,
             merges: merges_list,
             candidates: candidates_list,
+            tables: Vec::new(),
             agy_accounts: agy_accounts_state,
             analytics: AnalyticsSnapshot::default(),
             line_stats: None,
@@ -632,6 +633,12 @@ pub fn parse_snapshot_json(
             .map(Vec::as_slice)
             .unwrap_or(&[]),
     );
+    let tables = parse_tables_values(
+        doc["tables"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    );
     let mut agy_accounts = parse_agy_accounts_value(&doc["agyAccounts"]);
     enrich_run_names_from_groups(&groups, &mut events, &mut agy_accounts);
     let analytics = parse_analytics_value(&doc["analytics"]);
@@ -657,6 +664,7 @@ pub fn parse_snapshot_json(
         dag_queue,
         merges,
         candidates,
+        tables,
         agy_accounts,
         analytics,
         line_stats: None,
@@ -3903,6 +3911,187 @@ fn parse_candidates_values(items: &[Value]) -> Vec<RadarCandidateItem> {
     out
 }
 
+pub fn parse_tables_values(items: &[Value]) -> Vec<ExternalTableItem> {
+    let mut out = Vec::with_capacity(items.len());
+    for v in items {
+        let Some(obj) = v.as_object() else {
+            continue;
+        };
+        let id = single_line(obj.get("id").and_then(Value::as_str).unwrap_or(""));
+        if id.is_empty() {
+            continue;
+        }
+        let repo = obj
+            .get("repo")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let repo_label = obj
+            .get("repoLabel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                Path::new(&repo)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&repo)
+                    .to_string()
+            });
+        let title_raw = single_line(obj.get("title").and_then(Value::as_str).unwrap_or(""));
+        let title = if title_raw.is_empty() {
+            id.clone()
+        } else {
+            title_raw
+        };
+        let snapshot_path = obj
+            .get("snapshotPath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let stale = obj.get("stale").and_then(Value::as_bool).unwrap_or(false);
+        let error = opt_nonempty_str(obj.get("error"));
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if error.is_some() {
+                    "invalid".to_string()
+                } else if stale {
+                    "stale".to_string()
+                } else {
+                    "ok".to_string()
+                }
+            });
+        let summary = single_line(obj.get("summary").and_then(Value::as_str).unwrap_or(""));
+        let updated_at = opt_nonempty_str(obj.get("updatedAt"));
+        let age_seconds = obj.get("ageSeconds").and_then(Value::as_i64);
+        let stale_after_seconds = obj.get("staleAfterSeconds").and_then(Value::as_i64);
+        let refresh_cmd = opt_nonempty_str(obj.get("refreshCmd"));
+
+        let alerts = obj
+            .get("alerts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|av| {
+                        let ao = av.as_object()?;
+                        let aid = single_line(ao.get("id").and_then(Value::as_str).unwrap_or(""));
+                        let message =
+                            single_line(ao.get("message").and_then(Value::as_str).unwrap_or(""));
+                        if aid.is_empty() || message.is_empty() {
+                            return None;
+                        }
+                        let severity = match ao
+                            .get("severity")
+                            .and_then(Value::as_str)
+                            .unwrap_or("normal")
+                            .trim()
+                        {
+                            "high" => "high".to_string(),
+                            _ => "normal".to_string(),
+                        };
+                        let next =
+                            single_line(ao.get("next").and_then(Value::as_str).unwrap_or(""));
+                        let work_id = opt_nonempty_str(ao.get("workId"));
+                        let detail_path = opt_nonempty_str(ao.get("detailPath"));
+                        let cooldown_seconds = ao.get("cooldownSeconds").and_then(Value::as_i64);
+                        let snoozed = ao.get("snoozed").and_then(Value::as_bool).unwrap_or(false);
+                        let claimed = ao.get("claimed").and_then(Value::as_bool).unwrap_or(false);
+                        let active = ao
+                            .get("active")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(!stale && error.is_none() && !snoozed && !claimed);
+                        Some(ExternalTableAlert {
+                            id: aid,
+                            severity,
+                            message,
+                            next,
+                            work_id,
+                            detail_path,
+                            cooldown_seconds,
+                            snoozed,
+                            claimed,
+                            active,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let rows = obj
+            .get("rows")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|rv| {
+                        let ro = rv.as_object()?;
+                        let rid = single_line(ro.get("id").and_then(Value::as_str).unwrap_or(""));
+                        if rid.is_empty() {
+                            return None;
+                        }
+                        let rtitle =
+                            single_line(ro.get("title").and_then(Value::as_str).unwrap_or(""));
+                        let state = ro
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ready")
+                            .trim()
+                            .to_string();
+                        let focus =
+                            single_line(ro.get("focus").and_then(Value::as_str).unwrap_or(""));
+                        let next =
+                            single_line(ro.get("next").and_then(Value::as_str).unwrap_or(""));
+                        let work_id = opt_nonempty_str(ro.get("workId"));
+                        let detail = ro
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let detail_path = opt_nonempty_str(ro.get("detailPath"));
+                        Some(ExternalTableRow {
+                            id: rid,
+                            title: rtitle,
+                            state,
+                            focus,
+                            next,
+                            work_id,
+                            detail,
+                            detail_path,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        out.push(ExternalTableItem {
+            repo,
+            repo_label,
+            id,
+            title,
+            snapshot_path,
+            status,
+            summary,
+            stale,
+            error,
+            updated_at,
+            age_seconds,
+            stale_after_seconds,
+            refresh_cmd,
+            alerts,
+            rows,
+        });
+    }
+    out
+}
+
 pub fn parse_agy_accounts_json(raw: &str) -> AgyAccountsState {
     let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
         return AgyAccountsState::default();
@@ -4366,6 +4555,7 @@ fn normalize_alert_for_4_tabs(kind: &str, raw_target_tab: u8, raw_message: Strin
             (3, msg)
         }
         "disk_critical" | "disk_high" => (1, raw_message),
+        "table_alert" => (2, raw_message),
         _ => (raw_target_tab, raw_message),
     }
 }

@@ -39,3 +39,4 @@
 - **过旧抑制**：`now - updatedAt > staleAfterSeconds` 时自动静默 Stop Hook `alerts[]`，仅在 `board --resume`/`table` 标 `(过旧)`。
 - **排位与隔离**：`high` 排 Tier 3（卡链后、未读交付与 `waiter` 前，冷却 30m），`normal` 排 Tier 8（6h）。未用过 `delegate` 的会话静默放行；`hook check` 默认隔离他仓表（绑定本会话 `workId` 除外）；`alert.workId` 有 `work claim` 自动豁免。
 - **命令**：`delegate table [--json]`（L0）、`table <id> [--all] [--state <态>] [--refresh] [--json]`（L1，折 `blocked/deferred/done`）、`table <id> <row_id> [--json]`（L2）、`table refresh [<id>] [--timeout SECS]`、`table snooze <id>[:<alert_id>] --until <4h|24h|ISO> --reason "…"`（无永久 `ack`，接入 `hook stats` 归因）。
+- **看板与 `snapshot`**：`delegate snapshot` 零锁导出 `tables[]` 并将活跃 `high` 告警汇入 `pulse`/`alerts`；`delegate-tui` 维持现有 4 页签，在 `1 总览`「需要关注」展示活跃告警（无告警零占位），在 `2 工作` 底部提供「外挂表」折叠分组与右侧 Markdown/摘要详情（空表隐藏、严禁执行 `refreshCmd`）。

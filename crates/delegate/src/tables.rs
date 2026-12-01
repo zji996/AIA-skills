@@ -299,6 +299,108 @@ impl LoadedTable {
         }
         obj
     }
+
+    /// Export full read-only snapshot JSON for `delegate snapshot` / `delegate-tui`.
+    /// Always emits the canonical keys: `repo`, `repoLabel`, `id`, `title`, `summary`,
+    /// `stale`, `error`, `updatedAt`, `alerts`, `rows`.
+    pub fn to_snapshot_json(
+        &self,
+        remind: &TableRemindState,
+        work_by_id: &HashMap<&str, &WorkItem>,
+        now: i64,
+    ) -> Value {
+        let mut obj = json!({
+            "repo": self.repo_key,
+            "repoLabel": self.repo_label,
+            "id": self.config.id,
+            "title": self.config.title,
+            "snapshotPath": self.config.snapshot_path,
+            "hook": self.config.hook.as_str(),
+            "summary": "",
+            "stale": false,
+            "error": Value::Null,
+            "updatedAt": Value::Null,
+            "alerts": [],
+            "rows": [],
+        });
+        if let Some(ref cmd) = self.config.refresh_cmd {
+            obj["refreshCmd"] = json!(cmd);
+        }
+        if let Some(sn) = remind.active_table_snooze(&self.repo_key, &self.config.id, now) {
+            obj["snooze"] = sn.to_json();
+        }
+        match &self.state {
+            TableLoadState::Ok(snap) => {
+                obj["status"] = json!(if snap.is_stale { "stale" } else { "ok" });
+                obj["summary"] = json!(snap.summary);
+                obj["stale"] = json!(snap.is_stale);
+                obj["updatedAt"] = json!(snap.updated_at);
+                obj["staleAfterSeconds"] = json!(snap.stale_after_seconds);
+                obj["ageSeconds"] = json!(snap.age_seconds);
+                let alerts_json: Vec<Value> = snap
+                    .alerts
+                    .iter()
+                    .map(|a| {
+                        let mut av = a.to_json();
+                        let snoozed = remind.is_snoozed(&self.repo_key, &self.config.id, &a.id, now);
+                        let claimed = is_alert_work_claimed(a, work_by_id, now);
+                        let active = !snap.is_stale && !snoozed && !claimed;
+                        av["snoozed"] = json!(snoozed);
+                        av["claimed"] = json!(claimed);
+                        av["active"] = json!(active);
+                        av
+                    })
+                    .collect();
+                obj["alerts"] = json!(alerts_json);
+                obj["rows"] = json!(snap
+                    .rows
+                    .iter()
+                    .map(TableRow::to_json)
+                    .collect::<Vec<_>>());
+            }
+            TableLoadState::Missing => {
+                obj["status"] = json!("missing");
+            }
+            TableLoadState::Invalid { reason } => {
+                obj["status"] = json!("invalid");
+                obj["error"] = json!(reason);
+            }
+        }
+        obj
+    }
+}
+
+/// True when `alert.work_id` points to a work item currently claimed by the controller.
+pub fn is_alert_work_claimed(
+    alert: &TableAlert,
+    work_by_id: &HashMap<&str, &WorkItem>,
+    now: i64,
+) -> bool {
+    alert.work_id.as_deref().is_some_and(|wid| {
+        work_by_id
+            .get(wid)
+            .is_some_and(|w| w.active_claim_for_latest_or_item(now).is_some())
+    })
+}
+
+/// Build the `snapshot["tables"]` JSON array from already-loaded tables (zero locks, zero subprocesses).
+/// Missing snapshot files are omitted silently (P7 fail-safe / zero noise on freshly cloned repos).
+pub fn export_snapshot_tables_json(
+    loaded: &[LoadedTable],
+    remind: &TableRemindState,
+    work_items: &[WorkItem],
+    now: i64,
+) -> Vec<Value> {
+    let work_by_id: HashMap<&str, &WorkItem> = work_items
+        .iter()
+        .filter(|w| !w.id.is_empty())
+        .map(|w| (w.id.as_str(), w))
+        .collect();
+    loaded
+        .iter()
+        .filter(|lt| !matches!(lt.state, TableLoadState::Missing))
+        .map(|lt| lt.to_snapshot_json(remind, &work_by_id, now))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -882,6 +984,29 @@ pub fn collect_target_repos(
                 if !k.is_empty() {
                     set.insert(k);
                 }
+            }
+        }
+    } else if let Some(inner) = repos_doc.get("repos").and_then(Value::as_object) {
+        for (k_raw, entry) in inner {
+            let repo_str = s(entry, "repo");
+            let candidate = if !repo_str.is_empty() {
+                repo_str.to_string()
+            } else {
+                let runs_str = s(entry, "runs");
+                if !runs_str.is_empty() {
+                    let rdir = Path::new(runs_str);
+                    rdir.parent()
+                        .and_then(Path::parent)
+                        .and_then(Path::parent)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| runs_str.to_string())
+                } else {
+                    k_raw.clone()
+                }
+            };
+            let k = owner_drop::canonical_repo_key(&candidate);
+            if !k.is_empty() {
+                set.insert(k);
             }
         }
     } else if let Some(map) = repos_doc.as_object() {
