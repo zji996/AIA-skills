@@ -435,6 +435,90 @@ pub fn complete_words_with_colab(
                 _ => Vec::new(),
             }
         }
+        "table" => {
+            if prev.len() == 1 {
+                if cur.starts_with('-') {
+                    return filter_prefix(vec!["--json".to_string()], cur);
+                }
+                let mut cands: Vec<String> = crate::tables::TABLE_SUBCOMMANDS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                cands.extend(crate::tables::list_current_repo_table_ids_for_completion());
+                return filter_prefix(cands, cur);
+            }
+            match prev[1].as_str() {
+                "refresh" => {
+                    let last = prev.last().map(String::as_str).unwrap_or("");
+                    if last == "--timeout" {
+                        return Vec::new();
+                    }
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--timeout", "--json"].iter().map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    let has_pos = prev[2..].iter().any(|t| !t.starts_with('-'));
+                    if has_pos {
+                        return Vec::new();
+                    }
+                    filter_prefix(crate::tables::list_current_repo_table_ids_for_completion(), cur)
+                }
+                "snooze" => {
+                    let last = prev.last().map(String::as_str).unwrap_or("");
+                    if matches!(last, "--until" | "--reason") {
+                        return Vec::new();
+                    }
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--until", "--reason", "--json"]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    let has_pos = prev[2..].iter().any(|t| !t.starts_with('-'));
+                    if has_pos {
+                        return Vec::new();
+                    }
+                    filter_prefix(crate::tables::list_current_repo_table_ids_for_completion(), cur)
+                }
+                table_id => {
+                    let last = prev.last().map(String::as_str).unwrap_or("");
+                    if last == "--state" {
+                        return filter_prefix(
+                            crate::tables::VALID_ROW_STATES
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--all", "--state", "--refresh", "--json"]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    let has_row = prev[2..]
+                        .iter()
+                        .enumerate()
+                        .any(|(idx, t)| {
+                            !t.starts_with('-')
+                                && (idx == 0 || prev[2 + idx - 1] != "--state")
+                        });
+                    if has_row {
+                        return Vec::new();
+                    }
+                    filter_prefix(
+                        crate::tables::list_current_repo_row_ids_for_completion(table_id),
+                        cur,
+                    )
+                }
+            }
+        }
         "agy" => {
             if prev.len() == 1 {
                 return filter_prefix(
@@ -963,5 +1047,25 @@ mod tests {
         assert!(wait_title.contains(&"--title".to_string()));
         let (_, _, work_opts) = help::command_spec("work").expect("work help entry");
         assert!(work_opts.iter().any(|(flag, _)| flag.starts_with("ask ")));
+
+        // Table subcommand completion + help consistency.
+        let top_cmds = complete_words(&svec(&["tab"]), missing);
+        assert!(top_cmds.contains(&"table".to_string()));
+        let table_subs = complete_words(&svec(&["table", ""]), missing);
+        assert!(table_subs.contains(&"refresh".to_string()));
+        assert!(table_subs.contains(&"snooze".to_string()));
+        let snooze_flags = complete_words(&svec(&["table", "snooze", "--"]), missing);
+        assert!(snooze_flags.contains(&"--until".to_string()));
+        assert!(snooze_flags.contains(&"--reason".to_string()));
+        let state_vals = complete_words(&svec(&["table", "gpu-queue", "--state", ""]), missing);
+        assert_eq!(
+            state_vals,
+            crate::tables::VALID_ROW_STATES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
+        );
+        let (_, _, table_opts) = help::command_spec("table").expect("table help entry");
+        assert!(table_opts.iter().any(|(flag, _)| flag.starts_with("snooze ")));
     }
 }

@@ -11,7 +11,7 @@
 use crate::common::*;
 use crate::work::{self, WorkItem};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -2906,6 +2906,18 @@ enum TemplateKind {
         session: Option<String>,
         reason: String,
     },
+    TableAlert {
+        table_id: String,
+        table_title: String,
+        alert_id: String,
+        severity: String,
+        message: String,
+        next: String,
+        work_id: Option<String>,
+        detail_path: Option<String>,
+        repo_prefix: String,
+        cooldown_key: String,
+    },
 }
 
 fn quote_path_if_needed(p: &str) -> String {
@@ -3043,6 +3055,10 @@ impl PendingItem {
             }
             TemplateKind::ColabIdle { session, .. } => {
                 crate::colab::colab_stop_command(session.as_deref())
+            }
+            TemplateKind::TableAlert { next, .. } => {
+                let cmd = repo_prefix_cmd(self.repo_root.as_deref(), self.is_current, next);
+                format!("`{cmd}`")
             }
         }
     }
@@ -3193,6 +3209,24 @@ impl PendingItem {
                     "[Colab 空转] {gpu} 空转 {idle_mins}m ({rate} CU/h){detail} · 下一步：{next}{more}"
                 )
             }
+            TemplateKind::TableAlert {
+                table_id,
+                table_title,
+                alert_id,
+                message,
+                detail_path,
+                repo_prefix,
+                ..
+            } => {
+                let dp = detail_path
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| format!("（原文：{p}）"))
+                    .unwrap_or_default();
+                format!(
+                    "{repo_prefix}[{table_title}] {message}{dp}。下一步：{next}；暂缓：`delegate table snooze {table_id}:{alert_id} --until 4h --reason \"…\"`{more}"
+                )
+            }
         }
     }
 
@@ -3264,6 +3298,27 @@ impl PendingItem {
                 obj["session"] = json!(sess);
             }
         }
+        if let TemplateKind::TableAlert {
+            table_id,
+            table_title,
+            alert_id,
+            severity,
+            work_id,
+            detail_path,
+            ..
+        } = &self.template
+        {
+            obj["tableId"] = json!(table_id);
+            obj["tableTitle"] = json!(table_title);
+            obj["alertId"] = json!(alert_id);
+            obj["severity"] = json!(severity);
+            if let Some(wid) = work_id {
+                obj["workId"] = json!(wid);
+            }
+            if let Some(dp) = detail_path {
+                obj["detailPath"] = json!(dp);
+            }
+        }
         obj
     }
 
@@ -3285,6 +3340,26 @@ impl PendingItem {
                 "workIds": [wid],
                 "format": fmt_str,
             }),
+            TemplateKind::TableAlert {
+                table_id,
+                alert_id,
+                work_id,
+                ..
+            } => {
+                let token = crate::tables::hook_token(table_id, alert_id);
+                let mut rec = json!({
+                    "hook": self.hook_kind,
+                    "runs": token,
+                    "runIds": [token],
+                    "tableId": table_id,
+                    "alertId": alert_id,
+                    "format": fmt_str,
+                });
+                if let Some(wid) = work_id.as_deref().filter(|s| !s.is_empty()) {
+                    rec["workIds"] = json!([wid]);
+                }
+                rec
+            }
             _ => json!({
                 "hook": self.hook_kind,
                 "runs": self.display_name,
@@ -3373,6 +3448,9 @@ struct EvalOutput {
     stale_pending_runs: Vec<String>,
     caller_id: String,
     allow_cross_session: bool,
+    table_warnings: Vec<Value>,
+    fresh_table_keys: BTreeSet<String>,
+    active_table_alert_keys: BTreeSet<String>,
 }
 
 /// Whether `caller_id` has actually used delegate in the current repo (recorded in
@@ -3955,9 +4033,9 @@ fn evaluate_core(
                         },
                     });
                 } else {
-                    // Candidate for Tier 5 (added after unread events so we don't duplicate Tier 3)
+                    // Candidate for Tier 6 (added after unread events so we don't duplicate Tier 4)
                     pending_unmerged_candidates.push(PendingItem {
-                        priority_tier: 5,
+                        priority_tier: 6,
                         stall_score: 0,
                         blocked_downstream: Vec::new(),
                         wait_secs,
@@ -4025,7 +4103,7 @@ fn evaluate_core(
                 }
                 .to_string();
                 pending_unread_fallback_runs.push(PendingItem {
-                    priority_tier: 3,
+                    priority_tier: 4,
                     stall_score: 0,
                     blocked_downstream: Vec::new(),
                     wait_secs,
@@ -4160,7 +4238,7 @@ fn evaluate_core(
             let target_id = uncovered[0].1.clone();
             let fastest_eta = fastest_waiter_eta(state, now, &uncovered);
             out_items.push(PendingItem {
-                priority_tier: 4,
+                priority_tier: 5,
                 stall_score: 0,
                 blocked_downstream: Vec::new(),
                 wait_secs: 0,
@@ -4193,7 +4271,7 @@ fn evaluate_core(
             continue;
         }
         out_items.push(PendingItem {
-            priority_tier: 6,
+            priority_tier: 7,
             stall_score: 0,
             blocked_downstream: Vec::new(),
             wait_secs: 0,
@@ -4319,7 +4397,7 @@ fn evaluate_core(
                     continue;
                 }
             }
-            let priority_tier = if is_blocking { 2 } else { 3 };
+            let priority_tier = if is_blocking { 2 } else { 4 };
             let stall_score = (blocked_downstream.len() as u64).saturating_mul(wait_mins);
             let files_preview = item.apply_conflicts.join("、");
             out_items.push(PendingItem {
@@ -4407,7 +4485,7 @@ fn evaluate_core(
                 } else {
                     format!("{verify_label} {hours} 小时")
                 };
-                (7, "work_verify", verify_label, st_text)
+                (8, "work_verify", verify_label, st_text)
             };
             out_items.push(PendingItem {
                 priority_tier,
@@ -4464,7 +4542,7 @@ fn evaluate_core(
                 continue;
             }
             out_items.push(PendingItem {
-                priority_tier: 7,
+                priority_tier: 8,
                 stall_score: 0,
                 blocked_downstream: Vec::new(),
                 wait_secs: created_age_secs,
@@ -4486,7 +4564,7 @@ fn evaluate_core(
         } else if age_secs >= ready_stale_secs {
             let hours = (age_secs / 3600) as u64;
             out_items.push(PendingItem {
-                priority_tier: 7,
+                priority_tier: 8,
                 stall_score: 0,
                 blocked_downstream: Vec::new(),
                 wait_secs: age_secs,
@@ -4640,7 +4718,7 @@ fn evaluate_core(
                     (blocked_downstream.len() as u64).saturating_mul(wait_mins.max(1)),
                 )
             } else {
-                (3, "owner_drop", "交接投递", 0)
+                (4, "owner_drop", "交接投递", 0)
             };
             let display_name = if count > 1 {
                 format!("{repo_prefix}{} 等 {count} 个文件", primary.rel_path)
@@ -4727,15 +4805,196 @@ fn evaluate_core(
     }
 
     // ------------------------------------------------------------------
+    // 5c. Repository external tables (`.delegate.json` `"tables"`)
+    //     Strictly zero-subprocess, zero-lock, read-only JSON snapshots.
+    //     - Stale snapshots suppress all `alerts[]`.
+    //     - Unused delegate sessions (`!allow_cross_session`) silently pass.
+    //     - `EvalMode::Check` isolates to current repo or alerts whose `workId`
+    //       belongs to current caller (or high alerts blocking downstream >= 30m).
+    //     - Active `work claim` on `alert.workId` exempts the alert.
+    //     - `high` (with config `hook == "high"`) -> Tier 3 (after stall, before unread/waiter).
+    //     - `normal` -> Tier 8 (shared with low-priority work reminders, default 6h cooldown).
+    // ------------------------------------------------------------------
+    let mut table_warnings: Vec<Value> = Vec::new();
+    let mut fresh_table_keys: BTreeSet<String> = BTreeSet::new();
+    let mut active_table_alert_keys: BTreeSet<String> = BTreeSet::new();
+    {
+        let discovered_roots: Vec<PathBuf> = repo_items
+            .iter()
+            .filter_map(|(r, _)| r.repo_root.clone())
+            .collect();
+        let table_repos = crate::tables::collect_target_repos(
+            state,
+            &work_items,
+            current_repo.as_deref(),
+            &discovered_roots,
+        );
+        let loaded_tables = crate::tables::inspect_repos_readonly(&table_repos, now);
+        if !loaded_tables.is_empty() {
+            let table_remind = crate::tables::TableRemindState::load(state);
+            for lt in loaded_tables {
+                match lt.state {
+                    crate::tables::TableLoadState::Missing => {}
+                    crate::tables::TableLoadState::Invalid { ref reason } => {
+                        table_warnings.push(json!({
+                            "id": lt.config.id,
+                            "title": lt.config.title,
+                            "repo": lt.repo_key,
+                            "repoLabel": lt.repo_label,
+                            "snapshotPath": lt.config.snapshot_path,
+                            "error": reason,
+                        }));
+                    }
+                    crate::tables::TableLoadState::Ok(ref snap) => {
+                        if snap.is_stale {
+                            continue;
+                        }
+                        fresh_table_keys.insert(lt.table_key());
+                        for alert in &snap.alerts {
+                            let full_alert_key = crate::tables::alert_key(
+                                &lt.repo_key,
+                                &lt.config.id,
+                                &alert.id,
+                            );
+                            active_table_alert_keys.insert(full_alert_key.clone());
+
+                            if !allow_cross_session {
+                                continue;
+                            }
+                            let Some(eff_sev) = lt.config.hook.effective_severity(&alert.severity)
+                            else {
+                                continue;
+                            };
+                            if table_remind.is_snoozed(&lt.repo_key, &lt.config.id, &alert.id, now)
+                            {
+                                continue;
+                            }
+                            let bound_work = alert
+                                .work_id
+                                .as_deref()
+                                .and_then(|wid| work_by_id.get(wid).copied());
+                            if bound_work
+                                .is_some_and(|w| w.active_claim_for_latest_or_item(now).is_some())
+                            {
+                                continue;
+                            }
+
+                            let table_is_current = current_repo_str.is_empty()
+                                || lt.repo_key == current_repo_str;
+                            let bound_to_caller = !caller_id.is_empty()
+                                && bound_work.is_some_and(|w| w.caller.trim() == caller_id);
+                            let blocking_penetrate = eff_sev == "high"
+                                && bound_work.is_some_and(|w| {
+                                    let bd = work::blocked_downstream_in(
+                                        &work_items,
+                                        &[],
+                                        std::slice::from_ref(&w.id),
+                                    );
+                                    if bd.is_empty() {
+                                        return false;
+                                    }
+                                    let wc = w.caller.trim();
+                                    let dead = !wc.is_empty() && !liveness.is_alive(wc);
+                                    let since = if !w.state_since.trim().is_empty() {
+                                        w.state_since.trim()
+                                    } else {
+                                        w.created_at.trim()
+                                    };
+                                    let age = iso_epoch(since).map_or(0, |ts| (now - ts).max(0));
+                                    dead || age >= stall_penetrate_secs
+                                });
+
+                            if !current_repo_str.is_empty() && !table_is_current {
+                                if current_only {
+                                    continue;
+                                }
+                                if mode == EvalMode::Check
+                                    && !bound_to_caller
+                                    && !blocking_penetrate
+                                {
+                                    continue;
+                                }
+                            }
+
+                            if mode == EvalMode::Check {
+                                let eff_cd = alert.cooldown_seconds.unwrap_or_else(|| {
+                                    if eff_sev == "high" {
+                                        crate::tables::DEFAULT_HIGH_COOLDOWN_SECONDS
+                                    } else {
+                                        crate::tables::DEFAULT_NORMAL_COOLDOWN_SECONDS
+                                    }
+                                });
+                                if table_remind.is_in_cooldown(
+                                    &lt.repo_key,
+                                    &lt.config.id,
+                                    &alert.id,
+                                    caller_key,
+                                    eff_cd,
+                                    now,
+                                ) {
+                                    continue;
+                                }
+                            }
+
+                            let priority_tier = if eff_sev == "high" { 3 } else { 8 };
+                            let (category, category_label) = if eff_sev == "high" {
+                                ("table_high", "外挂表告警")
+                            } else {
+                                ("table_normal", "外挂表")
+                            };
+                            let repo_prefix = if table_is_current || lt.repo_label.is_empty() {
+                                String::new()
+                            } else {
+                                format!("【{}】", lt.repo_label)
+                            };
+                            let display_name = format!("{repo_prefix}[{}]", lt.config.title);
+                            let token = crate::tables::hook_token(&lt.config.id, &alert.id);
+                            out_items.push(PendingItem {
+                                priority_tier,
+                                stall_score: 0,
+                                blocked_downstream: Vec::new(),
+                                wait_secs: snap.age_seconds,
+                                is_orphan: false,
+                                hook_kind: "table",
+                                category,
+                                category_label,
+                                target_id: token,
+                                display_name,
+                                repo_root: Some(lt.repo_root.clone()),
+                                is_current: table_is_current,
+                                status_text: alert.message.clone(),
+                                work_id_for_cooldown: None,
+                                template: TemplateKind::TableAlert {
+                                    table_id: lt.config.id.clone(),
+                                    table_title: lt.config.title.clone(),
+                                    alert_id: alert.id.clone(),
+                                    severity: eff_sev.to_string(),
+                                    message: alert.message.clone(),
+                                    next: alert.next.clone(),
+                                    work_id: alert.work_id.clone(),
+                                    detail_path: alert.detail_path.clone(),
+                                    repo_prefix,
+                                    cooldown_key: full_alert_key,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 6. Deterministic priority ordering
     //    Tier 0: Colab idle GPU guard (real credit burn)
     //    Tier 1: question
     //    Tier 2: stall-chain blocking items (highest stall_score first)
-    //    Tier 3: unread deliveries & unread alert events
-    //    Tier 4: uncovered live runs (waiter)
-    //    Tier 5: non-blocking unmerged write runs
-    //    Tier 6: adoptable dead-caller runs
-    //    Tier 7: work items (oldest first)
+    //    Tier 3: external table high-severity alerts (`table_high`)
+    //    Tier 4: unread deliveries, unread alert events & non-blocking owner drops
+    //    Tier 5: uncovered live runs (waiter)
+    //    Tier 6: non-blocking unmerged write runs
+    //    Tier 7: adoptable dead-caller runs
+    //    Tier 8: work items & external table normal alerts (`table_normal`)
     // ------------------------------------------------------------------
     out_items.sort_by(|a, b| {
         a.priority_tier
@@ -4755,6 +5014,9 @@ fn evaluate_core(
         stale_pending_runs: pending_split.stale_pending,
         caller_id,
         allow_cross_session,
+        table_warnings,
+        fresh_table_keys,
+        active_table_alert_keys,
     }
 }
 
@@ -5123,7 +5385,7 @@ fn collect_unread_events(
         if matches!(kind, "delivered" | "failed" | "rejected") && !rid.is_empty() {
             covered_run_ids.insert(rid.clone());
             out_items.push(PendingItem {
-                priority_tier: 3,
+                priority_tier: 4,
                 stall_score: 0,
                 blocked_downstream: Vec::new(),
                 wait_secs,
@@ -5197,7 +5459,7 @@ fn collect_unread_events(
                         format!("已合入待结项 {hours} 小时")
                     };
                     out_items.push(PendingItem {
-                        priority_tier: 3,
+                        priority_tier: 4,
                         stall_score: 0,
                         blocked_downstream: Vec::new(),
                         wait_secs: age_secs,
@@ -5242,7 +5504,7 @@ fn collect_unread_events(
             label.clone()
         };
         out_items.push(PendingItem {
-            priority_tier: 3,
+            priority_tier: 4,
             stall_score: 0,
             blocked_downstream: Vec::new(),
             wait_secs,
@@ -5499,6 +5761,15 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
         }
     }
     let out = evaluate_core(&state, &cache, &payload, &cwd, now, EvalMode::Check);
+    if !out.fresh_table_keys.is_empty() {
+        let mut table_remind = crate::tables::TableRemindState::load(&state);
+        table_remind.reconcile_disappeared_alerts(
+            &state,
+            &out.fresh_table_keys,
+            &out.active_table_alert_keys,
+            now,
+        );
+    }
     let auto_prune = if out.allow_cross_session {
         crate::disk::try_auto_prune_for_stop(&state, &cache, now)
     } else {
@@ -5534,6 +5805,9 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
                 .map(ClaimedDisplay::to_json)
                 .collect::<Vec<_>>());
         }
+        if !out.table_warnings.is_empty() {
+            extra["tableWarnings"] = json!(out.table_warnings);
+        }
         if let Some(line) = crate::hosts::render_stop_decision(format, &decision, Some(&extra)) {
             println!("{line}");
         }
@@ -5562,6 +5836,19 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
             .insert(caller_key, now);
         save_work_remind(&state, &remind_map, now);
     }
+    if let TemplateKind::TableAlert {
+        ref cooldown_key, ..
+    } = top.template
+    {
+        let mut table_remind = crate::tables::TableRemindState::load(&state);
+        let caller_key = if out.caller_id.is_empty() {
+            "default"
+        } else {
+            out.caller_id.as_str()
+        };
+        table_remind.record_reminded(cooldown_key, caller_key, now);
+        let _ = table_remind.save(&state, now);
+    }
 
     if format == HookFormat::Agy {
         agy_stop_guard_record_block(&state, &out.caller_id, &payload, now);
@@ -5581,6 +5868,9 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
         "stalePendingCount": out.stale_pending_runs.len(),
         "diskHealth": disk_health.to_json(),
     });
+    if !out.table_warnings.is_empty() {
+        extra["tableWarnings"] = json!(out.table_warnings);
+    }
     if let Some(ref note) = disk_note {
         extra["diskReminder"] = json!(note);
     }
@@ -5649,22 +5939,23 @@ pub fn pending_cmd(args: &[String]) -> Res<i32> {
             .iter()
             .map(ClaimedDisplay::to_json)
             .collect();
-        println!(
-            "{}",
-            json!({
-                "total": out.items.len(),
-                "pendingRunCount": out.pending_runs.len(),
-                "pendingRuns": out.pending_runs,
-                "controllerPendingCount": out.controller_pending_runs.len(),
-                "controllerPendingRuns": out.controller_pending_runs,
-                "stalePendingCount": out.stale_pending_runs.len(),
-                "stalePendingRuns": out.stale_pending_runs,
-                "claimedCount": claimed_json.len(),
-                "claimed": claimed_json,
-                "items": items_json,
-                "diskHealth": disk_health.to_json(),
-            })
-        );
+        let mut doc = json!({
+            "total": out.items.len(),
+            "pendingRunCount": out.pending_runs.len(),
+            "pendingRuns": out.pending_runs,
+            "controllerPendingCount": out.controller_pending_runs.len(),
+            "controllerPendingRuns": out.controller_pending_runs,
+            "stalePendingCount": out.stale_pending_runs.len(),
+            "stalePendingRuns": out.stale_pending_runs,
+            "claimedCount": claimed_json.len(),
+            "claimed": claimed_json,
+            "items": items_json,
+            "diskHealth": disk_health.to_json(),
+        });
+        if !out.table_warnings.is_empty() {
+            doc["tableWarnings"] = json!(out.table_warnings);
+        }
+        println!("{doc}");
     } else if out.items.is_empty() {
         println!("当前没有待处理项。");
         for c in &out.claimed_items {
@@ -7592,6 +7883,378 @@ mod tests {
                 .any(|i| i.category == "stall_verify" && i.priority_tier == 2 && i.target_id == "W353"),
             "cross-repo Tier 2 blocking stall_verify W353 must still penetrate in Check"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_hook_table_alerts_priority_isolation_stale_claim_snooze_and_cooldown() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-hook-tables-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo_cur = dir.join("norvane");
+        let repo_other = dir.join("other-repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(repo_cur.join(".git")).unwrap();
+        fs::create_dir_all(repo_cur.join(".local/run")).unwrap();
+        fs::create_dir_all(repo_other.join(".git")).unwrap();
+        fs::create_dir_all(repo_other.join(".local/run")).unwrap();
+
+        let cur_str = fs::canonicalize(&repo_cur)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let other_str = fs::canonicalize(&repo_other)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let now = iso_epoch("2026-12-01T20:20:00Z").unwrap();
+        let fresh_ts = format_epoch(now - 120, false, "%Y-%m-%dT%H:%M:%SZ");
+        let stale_ts = format_epoch(now - 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        let ctrl_cur = "agy:sess-norvane";
+        let ctrl_unused = "agy:sess-never-used-delegate";
+        let ctrl_other = "agy:sess-other";
+
+        write_json(
+            state.join("sessions.json"),
+            &json!({
+                ctrl_cur: {"lastSeenAt": fresh_ts, "repos": [cur_str]},
+            }),
+        )
+        .unwrap();
+        write_json(state.join("repos.json"), &json!([cur_str, other_str])).unwrap();
+
+        // Configure repo_cur with 3 tables: high, normal (caps high->normal), off, and broken
+        write_json(
+            repo_cur.join(".delegate.json"),
+            &json!({
+                "tables": [
+                    {
+                        "id": "gpu-queue",
+                        "title": "GPU 训练队列",
+                        "snapshotPath": ".local/run/gpu.json",
+                        "hook": "high"
+                    },
+                    {
+                        "id": "capped-table",
+                        "title": "普通表",
+                        "snapshotPath": ".local/run/capped.json"
+                    },
+                    {
+                        "id": "muted-table",
+                        "title": "静默表",
+                        "snapshotPath": ".local/run/muted.json",
+                        "hook": "off"
+                    },
+                    {
+                        "id": "broken-table",
+                        "title": "坏表",
+                        "snapshotPath": ".local/run/broken.json",
+                        "hook": "high"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        // Configure repo_other with a high table
+        write_json(
+            repo_other.join(".delegate.json"),
+            &json!({
+                "tables": [
+                    {
+                        "id": "other-queue",
+                        "title": "他仓队列",
+                        "snapshotPath": ".local/run/other.json",
+                        "hook": "high"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        // Snapshots
+        write_json(
+            repo_cur.join(".local/run/gpu.json"),
+            &json!({
+                "version": 1,
+                "updatedAt": fresh_ts,
+                "staleAfterSeconds": 900,
+                "summary": "8.18 空卡",
+                "alerts": [{
+                    "id": "8.18-idle-p0",
+                    "severity": "high",
+                    "message": "8.18 RTX 5090 空闲，P0 就绪",
+                    "next": "uv run python scripts/train_queue.py dispatch --next",
+                    "workId": "W416",
+                    "detailPath": ".local/run/qwen3.yaml",
+                    "cooldownSeconds": 1800
+                }]
+            }),
+        )
+        .unwrap();
+        write_json(
+            repo_cur.join(".local/run/capped.json"),
+            &json!({
+                "version": 1,
+                "updatedAt": fresh_ts,
+                "summary": "低优",
+                "alerts": [{
+                    "id": "norm-1",
+                    "severity": "high",
+                    "message": "默认 hook=normal 应降为 normal",
+                    "next": "echo ok"
+                }]
+            }),
+        )
+        .unwrap();
+        write_json(
+            repo_cur.join(".local/run/muted.json"),
+            &json!({
+                "version": 1,
+                "updatedAt": fresh_ts,
+                "summary": "关",
+                "alerts": [{
+                    "id": "off-1",
+                    "severity": "high",
+                    "message": "hook=off 永不拦截",
+                    "next": "echo ok"
+                }]
+            }),
+        )
+        .unwrap();
+        fs::write(repo_cur.join(".local/run/broken.json"), "not-json").unwrap();
+
+        write_json(
+            repo_other.join(".local/run/other.json"),
+            &json!({
+                "version": 1,
+                "updatedAt": fresh_ts,
+                "summary": "他仓",
+                "alerts": [
+                    {
+                        "id": "other-unowned",
+                        "severity": "high",
+                        "message": "他仓无主高优",
+                        "next": "echo other"
+                    },
+                    {
+                        "id": "other-owned",
+                        "severity": "high",
+                        "message": "绑定本会话 workId 的跨仓高优",
+                        "next": "echo owned",
+                        "workId": "W500"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        // Work items: W416 (unclaimed initially), W500 (owned by ctrl_cur in other_repo),
+        // plus an unread event in repo_cur (Tier 4) so we can verify Tier 3 beats Tier 4!
+        let w416 = json!({
+            "id": "W416",
+            "title": "训练队列母卡",
+            "repo": cur_str,
+            "state": "active",
+            "caller": ctrl_cur,
+            "createdAt": fresh_ts,
+            "updatedAt": fresh_ts,
+            "stateSince": fresh_ts
+        });
+        let w500 = json!({
+            "id": "W500",
+            "title": "本会话他仓卡",
+            "repo": other_str,
+            "state": "active",
+            "caller": ctrl_cur,
+            "createdAt": fresh_ts,
+            "updatedAt": fresh_ts,
+            "stateSince": fresh_ts
+        });
+        let w501 = json!({
+            "id": "W501",
+            "title": "他会话卡",
+            "repo": other_str,
+            "state": "active",
+            "caller": ctrl_other,
+            "createdAt": fresh_ts,
+            "updatedAt": fresh_ts,
+            "stateSince": fresh_ts
+        });
+        fs::write(state.join("work.jsonl"), format!("{w416}\n{w500}\n{w501}\n")).unwrap();
+
+        // Add an unread alert event (Tier 4) in cur_repo
+        let ev = json!({
+            "seq": 2,
+            "at": fresh_ts,
+            "run": "",
+            "repo": cur_str,
+            "kind": "work_ready",
+            "payload": {"workId": "W416", "name": "unread-tier4"}
+        });
+        fs::write(state.join("events.jsonl"), format!("{ev}\n")).unwrap();
+        fs::write(state.join("events.seq"), "2\n").unwrap();
+        write_json(
+            state.join("cursors.json"),
+            &json!({"callers": {ctrl_cur: {"seq": 1, "updatedAt": fresh_ts, "readRuns": {}}}}),
+        )
+        .unwrap();
+
+        // 1. Unused delegate session -> silently allowed (zero table items!)
+        let unused_payload = json!({"cwd": cur_str, "session_id": ctrl_unused});
+        let out_unused = evaluate_core(
+            &state,
+            &cache,
+            &unused_payload,
+            &cur_str,
+            now,
+            EvalMode::Check,
+        );
+        assert!(
+            !out_unused.items.iter().any(|i| i.hook_kind == "table"),
+            "unused session must not be blocked by table alerts"
+        );
+
+        // 2. Active delegate session in cur_repo:
+        //    - broken-table recorded in table_warnings (no crash)
+        //    - muted-table (hook=off) absent
+        //    - other-unowned isolated out in EvalMode::Check, while other-owned (bound to ctrl_cur) surfaces
+        //    - Tier 3 table_high beats Tier 4 unread_event, which beats Tier 8 table_normal (capped-table)
+        let cur_payload = json!({"cwd": cur_str, "session_id": ctrl_cur});
+        let out_cur = evaluate_core(&state, &cache, &cur_payload, &cur_str, now, EvalMode::Check);
+        assert_eq!(out_cur.table_warnings.len(), 1);
+        assert_eq!(out_cur.table_warnings[0]["id"], "broken-table");
+        assert!(!out_cur.items.iter().any(|i| i.target_id.contains("muted-table")));
+        assert!(!out_cur.items.iter().any(|i| i.target_id.contains("other-unowned")));
+        assert!(out_cur.items.iter().any(|i| i.target_id == "table:other-queue:other-owned"));
+
+        let top = &out_cur.items[0];
+        assert_eq!(top.priority_tier, 3);
+        assert_eq!(top.category, "table_high");
+        assert_eq!(top.hook_kind, "table");
+        assert_eq!(top.target_id, "table:gpu-queue:8.18-idle-p0");
+        let reason = top.format_block_reason(1, HookFormat::Claude);
+        assert!(reason.contains("GPU 训练队列"), "{reason}");
+        assert!(reason.contains("原文：.local/run/qwen3.yaml"), "{reason}");
+        assert!(reason.contains("delegate table snooze gpu-queue:8.18-idle-p0"), "{reason}");
+
+        let rec = top.stop_log_record(HookFormat::Claude);
+        assert_eq!(rec["hook"], "table");
+        assert_eq!(rec["tableId"], "gpu-queue");
+        assert_eq!(rec["alertId"], "8.18-idle-p0");
+        assert_eq!(rec["workIds"], json!(["W416"]));
+
+        // Verify unread_event is Tier 4 and capped-table is Tier 8 (capped from high -> normal)
+        let unread = out_cur
+            .items
+            .iter()
+            .find(|i| i.category == "unread_event")
+            .expect("unread event present");
+        assert_eq!(unread.priority_tier, 4);
+        let capped = out_cur
+            .items
+            .iter()
+            .find(|i| i.target_id == "table:capped-table:norm-1")
+            .expect("capped table present");
+        assert_eq!(capped.priority_tier, 8);
+        assert_eq!(capped.category, "table_normal");
+
+        // 3. In EvalMode::Pending, cross-repo unowned alert IS visible
+        let out_pending = evaluate_core(&state, &cache, &cur_payload, &cur_str, now, EvalMode::Pending);
+        assert!(out_pending
+            .items
+            .iter()
+            .any(|i| i.target_id == "table:other-queue:other-unowned"));
+
+        // 4. Stale snapshot suppresses alerts in BOTH Check and Pending
+        write_json(
+            repo_cur.join(".local/run/gpu.json"),
+            &json!({
+                "version": 1,
+                "updatedAt": stale_ts,
+                "staleAfterSeconds": 900,
+                "summary": "旧数据",
+                "alerts": [{
+                    "id": "8.18-idle-p0",
+                    "severity": "high",
+                    "message": "过期告警",
+                    "next": "echo stale"
+                }]
+            }),
+        )
+        .unwrap();
+        let out_stale = evaluate_core(&state, &cache, &cur_payload, &cur_str, now, EvalMode::Check);
+        assert!(!out_stale
+            .items
+            .iter()
+            .any(|i| i.target_id == "table:gpu-queue:8.18-idle-p0"));
+
+        // 5. Restore fresh snapshot, then claim W416 -> alert automatically exempted!
+        write_json(
+            repo_cur.join(".local/run/gpu.json"),
+            &json!({
+                "version": 1,
+                "updatedAt": fresh_ts,
+                "staleAfterSeconds": 900,
+                "summary": "空卡",
+                "alerts": [{
+                    "id": "8.18-idle-p0",
+                    "severity": "high",
+                    "message": "8.18 空卡",
+                    "next": "echo dispatch",
+                    "workId": "W416"
+                }]
+            }),
+        )
+        .unwrap();
+        let w416_claimed = json!({
+            "id": "W416",
+            "title": "训练队列母卡",
+            "repo": cur_str,
+            "state": "active",
+            "caller": ctrl_cur,
+            "claimNote": "手动排障中",
+            "claimAt": fresh_ts,
+            "claimUntil": format_epoch(now + 3600, false, "%Y-%m-%dT%H:%M:%SZ"),
+            "createdAt": fresh_ts,
+            "updatedAt": fresh_ts,
+            "stateSince": fresh_ts
+        });
+        fs::write(state.join("work.jsonl"), format!("{w416_claimed}\n{w500}\n")).unwrap();
+        let out_claimed = evaluate_core(&state, &cache, &cur_payload, &cur_str, now, EvalMode::Check);
+        assert!(!out_claimed
+            .items
+            .iter()
+            .any(|i| i.target_id == "table:gpu-queue:8.18-idle-p0"));
+
+        // 6. Cooldown skips in EvalMode::Check but remains visible in EvalMode::Pending
+        fs::write(state.join("work.jsonl"), format!("{w416}\n{w500}\n")).unwrap();
+        let mut tr = crate::tables::TableRemindState::default();
+        tr.record_reminded(
+            &crate::tables::alert_key(&cur_str, "gpu-queue", "8.18-idle-p0"),
+            ctrl_cur,
+            now - 60,
+        );
+        tr.save(&state, now).unwrap();
+        let out_cd = evaluate_core(&state, &cache, &cur_payload, &cur_str, now, EvalMode::Check);
+        assert!(!out_cd
+            .items
+            .iter()
+            .any(|i| i.target_id == "table:gpu-queue:8.18-idle-p0"));
+        let out_cd_pending =
+            evaluate_core(&state, &cache, &cur_payload, &cur_str, now, EvalMode::Pending);
+        assert!(out_cd_pending
+            .items
+            .iter()
+            .any(|i| i.target_id == "table:gpu-queue:8.18-idle-p0"));
 
         let _ = fs::remove_dir_all(&dir);
     }

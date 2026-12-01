@@ -519,6 +519,8 @@ pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
             .map_err(|e| format!("{}: {e}", path.display()))?;
         crate::lines::validate_line_stats_config(value.get("lineStats"))
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::tables::validate_tables_config(value.get("tables"))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     } else if value.get("ownerDrop").is_some() {
         return Err(format!(
             "{}: ownerDrop is only allowed in repository .delegate.json",
@@ -927,6 +929,7 @@ pub fn load(top: Option<&Path>) -> Res<Config> {
             "designPaths",
             "ownerDrop",
             "lineStats",
+            "tables",
         ] {
             if user.get(key).is_some() {
                 ignored.push(key);
@@ -1568,5 +1571,25 @@ mod tests {
                 "expected error for invalid autoCard/work config: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn validate_tables_repo_only_and_user_level_ignored() {
+        let p = Path::new(".delegate.json");
+        let valid_repo = json!({
+            "tables": [
+                {
+                    "id": "gpu-queue",
+                    "title": "GPU 训练队列",
+                    "snapshotPath": ".local/run/training-queue-state.json",
+                    "hook": "high"
+                }
+            ]
+        });
+        assert!(validate(&valid_repo, p, true).is_ok());
+        // User config does not fail validation; load() ignores repo-only `tables` with notice.
+        assert!(validate(&valid_repo, Path::new("config.json"), false).is_ok());
+        let bad_repo = json!({"tables": [{"id": "BAD ID", "title": "x", "snapshotPath": "a.json"}]});
+        assert!(validate(&bad_repo, p, true).is_err());
     }
 }

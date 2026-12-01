@@ -8377,7 +8377,7 @@ fn clip_display_width(s: &str, max_w: usize) -> String {
 
 /// Detect terminal columns: explicit `COLUMNS` env -> TTY `TIOCGWINSZ` -> 200 when piped
 /// (so commands and run IDs in non-TTY output are never truncated with ellipses).
-fn detect_terminal_width() -> usize {
+pub(crate) fn detect_terminal_width() -> usize {
     if let Ok(raw) = std::env::var("COLUMNS") {
         if let Ok(n) = raw.trim().parse::<usize>() {
             if n >= 40 {
@@ -8460,6 +8460,31 @@ fn format_table_row_with_width(row: &TableRow, term_w: usize) -> String {
     format!(
         "{fixed_prefix}{title_s}{fixed_mid}{focus_s}{fixed_next}{next_s}{suffix}"
     )
+}
+
+pub(crate) fn format_compact_table_row(
+    id: &str,
+    repo: &str,
+    title: &str,
+    state: &str,
+    focus: &str,
+    next: &str,
+    term_w: usize,
+) -> String {
+    let row = TableRow {
+        id: id.to_string(),
+        repo: repo.to_string(),
+        title: title.to_string(),
+        state: state.to_string(),
+        focus: focus.to_string(),
+        next: next.to_string(),
+        is_ephemeral: false,
+        run_id: String::new(),
+        missing_class: false,
+        is_claimed: false,
+        is_owner_pending: false,
+    };
+    format_table_row_with_width(&row, term_w)
 }
 
 #[allow(dead_code)]

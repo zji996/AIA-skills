@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `delegate`：新增仓库级只读外挂表标准协议（`.delegate.json` `"tables"`，v1 快照 ≤256 KiB、仅读普通文件防 FIFO/OOM、过旧快照自动静默告警、绝不回写 `snapshotPath`），提供 `delegate table [<id> [<row_id>]] [--all] [--state <态>] [--refresh] [--json]`、`table refresh` 与时间有界 `table snooze --until --reason`（无永久 `ack`，状态落 `<state>/table-remind.json`）；接入 Stop Hook（`high` 排 Tier 3 卡链后/未读与 `waiter` 前、`normal` 排 Tier 8、遵守跨会话/跨仓隔离与 `workId` claim 豁免，并打通 `hook stats` 归因）、`status`（无告警零输出，活跃告警或坏快照顶行 `⚠`，`--json` 挂 `statusSummary.tables`）与 `board --resume`（非空/告警/过旧时追加 `## 外挂表`）。
 - `agent-handoff`：升级 `scripts/handoff-snapshot.sh` 与 `SKILL.md`——检测到 `delegate` 可用时优先采集 `delegate board --resume` 一屏推进链摘要（无 `delegate` 或不支持时优雅降级扫描本地 `.local/run/delegate/` 与 `.local/run/pi/`），存在本地 `colab-status.json` 且有活跃实例时显著标出防交接漏关机，并将旧 `delegate apply` 提示更新为 `delegate land`。
 - `iteration-speed`：在 `references/python.md` 补充通用「多端 GPU 算力分工与防空烧」参考（本地 GPU 排雷、云端按量 GPU 并发消融与 4 层防空烧护栏）。
 - `repo-governance`：`audit-context.py` 新增 `--fail-on none` 仅打印 `WARN` 不返回非零退出码；`scripts/check.sh` 与 `scripts/verify.sh` 默认将 token 预算检查改为提醒不阻断，保留 `--strict` 与 `AIA_SKILLS_STRICT_BUDGET=1` 供手动严格校验。

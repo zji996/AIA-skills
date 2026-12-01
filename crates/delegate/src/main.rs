@@ -64,6 +64,7 @@ mod source_build;
 mod source_watch;
 mod speed;
 mod supervise;
+mod tables;
 mod transient;
 mod tui;
 mod waiting;
@@ -4445,6 +4446,19 @@ fn main_inner(args: &[String]) -> Res<i32> {
             let colab_snap = colab::inspect_readonly_in(&cache_dir(), now_ts);
             let owner_drop_diags =
                 owner_drop::diagnostics_readonly(&state_root, Some(&cur_repo_canon));
+            let table_repos = tables::collect_target_repos(
+                &state_root,
+                &work_items_all,
+                (!cur_repo_canon.as_os_str().is_empty()).then_some(cur_repo_canon.as_path()),
+                &[],
+            );
+            let tables_report = tables::inspect_for_status(
+                &state_root,
+                &table_repos,
+                (!cur_repo_canon.as_os_str().is_empty()).then_some(cur_repo_canon.as_path()),
+                &work_items_all,
+                now_ts,
+            );
             let concurrency_plan = lane::local_plan(None).ok();
             let concurrency_pool = concurrency_plan
                 .as_ref()
@@ -4510,6 +4524,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 if let Some(ref snap) = colab_snap {
                     summary["colab"] = snap.to_summary_json();
                 }
+                if !tables_report.summary_json.is_empty() {
+                    summary["tables"] = json!(tables_report.summary_json);
+                }
                 println!("{}", json!({"statusSummary": summary}));
             } else {
                 let warn_line = pulse::format_status_quota_alert_line_in(&state_root, now_ts);
@@ -4523,6 +4540,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     for line in snap.format_status_alert_lines() {
                         println!("{line}");
                     }
+                }
+                for line in &tables_report.warning_lines {
+                    println!("{line}");
                 }
                 let mut counts = format!(
                     "运行中 {running} · 待合入 {pending_apply} · 待回答 {pending_question} · 排队 {queued}"
@@ -4691,6 +4711,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
         "clean" => clean(rest),
         "disk" => disk::command(rest),
         "colab" => colab::command(rest),
+        "table" => tables::command(rest),
         "tiers" => tiers(rest),
         "fit" => fit::command(rest),
         "handoff" => handoff::command(rest),

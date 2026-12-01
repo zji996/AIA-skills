@@ -689,6 +689,12 @@ pub struct ResumeColabSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResumeTableSummary {
+    pub line: String,
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone)]
 pub struct ResumeBoard {
     pub generated_at: String,
     pub active_cards: Vec<ResumeActiveCard>,
@@ -697,6 +703,7 @@ pub struct ResumeBoard {
     pub owner_items: Vec<ResumeOwnerItem>,
     pub deferred_owner_count: usize,
     pub colab: ResumeColabSummary,
+    pub tables: Vec<ResumeTableSummary>,
 }
 
 impl ResumeBoard {
@@ -710,6 +717,7 @@ impl ResumeBoard {
                 "pendingDeliveries": self.pending_deliveries.len(),
                 "ownerItems": self.owner_items.len(),
                 "colabIdleAlerts": self.colab.alert_lines.len(),
+                "tables": self.tables.len(),
             },
             "activeCards": self.active_cards.iter().map(|c| {
                 let mut obj = json!({
@@ -773,6 +781,7 @@ impl ResumeBoard {
                 obj
             }).collect::<Vec<_>>(),
             "colab": self.colab.raw,
+            "tables": self.tables.iter().map(|t| t.raw.clone()).collect::<Vec<_>>(),
         })
     }
 
@@ -927,6 +936,13 @@ impl ResumeBoard {
             }
         } else {
             out.push_str(&format!("- {}\n", self.colab.compact_line));
+        }
+
+        if !self.tables.is_empty() {
+            out.push_str("\n## 外挂表\n");
+            for t in &self.tables {
+                out.push_str(&format!("- {}\n", t.line));
+            }
         }
 
         out
@@ -1341,6 +1357,31 @@ pub fn build_resume_summary_in(
         },
     };
 
+    let cur_repo = crate::owner_drop::current_repo_fast();
+    let cur_repo_key = cur_repo
+        .as_deref()
+        .map(|p| crate::owner_drop::canonical_repo_key(&p.to_string_lossy()))
+        .unwrap_or_default();
+    let table_repos =
+        crate::tables::collect_target_repos(state, &work_items, cur_repo.as_deref(), &[]);
+    let loaded_tables = crate::tables::inspect_repos_readonly(&table_repos, now_epoch);
+    let table_remind = if loaded_tables.is_empty() {
+        crate::tables::TableRemindState::default()
+    } else {
+        crate::tables::TableRemindState::load(state)
+    };
+    let tables: Vec<ResumeTableSummary> = loaded_tables
+        .into_iter()
+        .filter(|lt| lt.is_visible_in_resume())
+        .map(|lt| {
+            let is_cur = cur_repo_key.is_empty() || lt.repo_key == cur_repo_key;
+            let sn = table_remind.active_table_snooze(&lt.repo_key, &lt.config.id, now_epoch);
+            let line = lt.format_l0_line(is_cur, sn);
+            let raw = lt.to_summary_json();
+            ResumeTableSummary { line, raw }
+        })
+        .collect();
+
     ResumeBoard {
         generated_at,
         active_cards: active_cards.into_iter().map(|(_, _, c)| c).collect(),
@@ -1349,6 +1390,7 @@ pub fn build_resume_summary_in(
         owner_items,
         deferred_owner_count,
         colab,
+        tables,
     }
 }
 
@@ -1814,6 +1856,94 @@ mod tests {
         assert_eq!(js["ownerItems"][0]["waitingSecs"], 7200);
         assert_eq!(js["ownerItems"][0]["waitingAge"], "2h");
         assert_eq!(js["ownerItems"][0]["blocking"], json!(["W318"]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_summary_shows_external_tables_only_when_non_empty_alerting_or_stale() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-board-resume-tables-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo = dir.join("norvane");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(repo.join(".local/run")).unwrap();
+        let now = iso_epoch("2026-12-01T20:20:00Z").unwrap();
+
+        write_json(state.join("repos.json"), &json!([repo.to_string_lossy()])).unwrap();
+        write_json(
+            repo.join(".delegate.json"),
+            &json!({
+                "tables": [
+                    {
+                        "id": "gpu-queue",
+                        "title": "GPU 训练队列",
+                        "snapshotPath": ".local/run/gpu.json",
+                        "refreshCmd": "echo sync",
+                        "hook": "high"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        // 1. Missing snapshot -> entire ## 外挂表 section hidden
+        let s1 = build_resume_summary_in(&state, &cache, &[], now);
+        assert!(s1.tables.is_empty());
+        assert!(!s1.render_markdown().contains("## 外挂表"));
+
+        // 2. Fresh snapshot with empty rows & empty alerts -> still hidden
+        let snap_path = repo.join(".local/run/gpu.json");
+        write_json(
+            &snap_path,
+            &json!({
+                "version": 1,
+                "updatedAt": "2026-12-01T20:18:00Z",
+                "staleAfterSeconds": 900,
+                "summary": "",
+                "alerts": [],
+                "rows": []
+            }),
+        )
+        .unwrap();
+        let s2 = build_resume_summary_in(&state, &cache, &[], now);
+        assert!(s2.tables.is_empty());
+        assert!(!s2.render_markdown().contains("## 外挂表"));
+
+        // 3. Stale empty snapshot -> visible and marked (过旧 ...)
+        let s3 = build_resume_summary_in(&state, &cache, &[], now + 3600);
+        assert_eq!(s3.tables.len(), 1);
+        let md3 = s3.render_markdown();
+        assert!(md3.contains("## 外挂表"), "{md3}");
+        assert!(md3.contains("过旧"), "{md3}");
+        assert!(md3.contains("delegate table refresh gpu-queue"), "{md3}");
+
+        // 4. Fresh snapshot with rows & alerts -> visible with 1-line L0 summary
+        write_json(
+            &snap_path,
+            &json!({
+                "version": 1,
+                "updatedAt": "2026-12-01T20:18:00Z",
+                "staleAfterSeconds": 900,
+                "summary": "在训 1 · 待训 3",
+                "alerts": [{"id": "a1", "severity": "high", "message": "空卡", "next": "dispatch"}],
+                "rows": [{"id": "T1", "title": "job1", "state": "ready", "focus": "P0", "next": "dispatch"}]
+            }),
+        )
+        .unwrap();
+        let s4 = build_resume_summary_in(&state, &cache, &[], now);
+        assert_eq!(s4.tables.len(), 1);
+        let md4 = s4.render_markdown();
+        assert!(md4.contains("## 外挂表"), "{md4}");
+        assert!(md4.contains("[gpu-queue] GPU 训练队列"), "{md4}");
+        assert!(md4.contains("在训 1 · 待训 3"), "{md4}");
+        assert!(md4.contains("告警 1"), "{md4}");
+        assert_eq!(s4.to_json()["counts"]["tables"], 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

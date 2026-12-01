@@ -207,6 +207,11 @@ fn extract_block_tokens(v: &Value) -> Vec<String> {
             }
         }
     }
+    let table_id = s(v, "tableId").trim();
+    let alert_id = s(v, "alertId").trim();
+    if !table_id.is_empty() && !alert_id.is_empty() {
+        push_unique(crate::tables::hook_token(table_id, alert_id));
+    }
     if let Some(arr) = v["runs"].as_array() {
         for item in arr {
             if let Some(st) = item.as_str() {
@@ -648,7 +653,7 @@ pub fn render_stats_human(doc: &Value) -> String {
     let mut lines = Vec::new();
     lines.push(format!("Stop hook 统计（{log_path}，共 {total} 次触发）"));
     lines.push(
-        "周次       触发  waiter  unmerged  question  events  work | 挂了 wait  apply 了  defer 了  close 了  wait_on 了  被忽略了"
+        "周次       触发  waiter  unmerged  question  events  work  table | 挂了 wait  apply 了  defer 了  close 了  wait_on 了  被忽略了"
             .to_string(),
     );
     for w in doc["weeks"].as_array().into_iter().flatten() {
@@ -657,13 +662,14 @@ pub fn render_stats_human(doc: &Value) -> String {
         let bh = &w["byHook"];
         let oc = &w["outcomes"];
         lines.push(format!(
-            "{week:<9} {:>5} {:>7} {:>9} {:>9} {:>7} {:>5} | {:>9} {:>9} {:>9} {:>9} {:>11} {:>8}",
+            "{week:<9} {:>5} {:>7} {:>9} {:>9} {:>7} {:>5} {:>6} | {:>9} {:>9} {:>9} {:>9} {:>11} {:>8}",
             trig,
             bh["waiter"].as_u64().unwrap_or(0),
             bh["unmerged"].as_u64().unwrap_or(0),
             bh["question"].as_u64().unwrap_or(0),
             bh["events"].as_u64().unwrap_or(0),
             bh["work"].as_u64().unwrap_or(0),
+            bh["table"].as_u64().unwrap_or(0),
             oc["waited"].as_u64().unwrap_or(0),
             oc["applied"].as_u64().unwrap_or(0),
             oc["deferred"].as_u64().unwrap_or(0),
@@ -675,13 +681,14 @@ pub fn render_stats_human(doc: &Value) -> String {
     let bh = &doc["byHook"];
     let oc = &doc["outcomes"];
     lines.push(format!(
-        "合计      {:>5} {:>7} {:>9} {:>9} {:>7} {:>5} | {:>9} {:>9} {:>9} {:>9} {:>11} {:>8}",
+        "合计      {:>5} {:>7} {:>9} {:>9} {:>7} {:>5} {:>6} | {:>9} {:>9} {:>9} {:>9} {:>11} {:>8}",
         total,
         bh["waiter"].as_u64().unwrap_or(0),
         bh["unmerged"].as_u64().unwrap_or(0),
         bh["question"].as_u64().unwrap_or(0),
         bh["events"].as_u64().unwrap_or(0),
         bh["work"].as_u64().unwrap_or(0),
+        bh["table"].as_u64().unwrap_or(0),
         oc["waited"].as_u64().unwrap_or(0),
         oc["applied"].as_u64().unwrap_or(0),
         oc["deferred"].as_u64().unwrap_or(0),
@@ -883,6 +890,39 @@ mod tests {
         assert!(rendered.contains("work"), "{rendered}");
         assert!(rendered.contains("close 了"), "{rendered}");
         assert!(rendered.contains("wait_on 了"), "{rendered}");
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn hook_stats_attributes_table_hook_defer_and_close() {
+        let state = temp_state("table-stats");
+        fs::write(
+            stop_log_path(&state),
+            concat!(
+                "{\"ts\":\"2026-12-01T10:00:00Z\",\"hook\":\"table\",\"runs\":\"table:gpu-queue:idle-1\",\"runIds\":[\"table:gpu-queue:idle-1\"],\"tableId\":\"gpu-queue\",\"alertId\":\"idle-1\",\"workIds\":[\"W416\"]}\n",
+                "{\"ts\":\"2026-12-01T10:20:00Z\",\"hook\":\"table\",\"runs\":\"table:gpu-queue:idle-2\",\"runIds\":[\"table:gpu-queue:idle-2\"],\"tableId\":\"gpu-queue\",\"alertId\":\"idle-2\"}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            actions_log_path(&state),
+            concat!(
+                "{\"ts\":\"2026-12-01T10:02:00Z\",\"action\":\"defer\",\"runs\":[\"table:gpu-queue:idle-1\"],\"workId\":\"W416\"}\n",
+                "{\"ts\":\"2026-12-01T10:25:00Z\",\"action\":\"close\",\"runs\":[\"table:gpu-queue:idle-2\"]}\n",
+            ),
+        )
+        .unwrap();
+
+        let doc = compute_stats(&state, None);
+        assert_eq!(doc["total"], 2);
+        assert_eq!(doc["byHook"]["table"], 2);
+        assert_eq!(doc["outcomes"]["deferred"], 1);
+        assert_eq!(doc["outcomes"]["closed"], 1);
+        assert_eq!(doc["outcomes"]["ignored"], 0);
+
+        let rendered = render_stats_human(&doc);
+        assert!(rendered.contains("table"), "{rendered}");
 
         let _ = fs::remove_dir_all(&state);
     }

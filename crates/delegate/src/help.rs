@@ -212,6 +212,10 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
         "colab",
         "Monitor Colab GPU balance/rate/sessions with idle detection (`colab status`), stop runtimes (`colab stop`), and switch saved Colab accounts manually (`colab login|list|use`).",
     ),
+    (
+        "table",
+        "Inspect, refresh, or snooze repository-level read-only external tables declared in .delegate.json (`tables`).",
+    ),
     ("fit", "Show or update the four-class model suitability & cost card (fit set; fit bench review; fit --json)."),
     (
         "tiers",
@@ -630,6 +634,16 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("list [--json]", "List saved Colab accounts, active marker, cached balances, and multi-account total balance; atomically syncs `accounts` to colab-status.json (exits 0 with a hint when unconfigured)."),
             ("use <alias> [--force] [--json]", "Manually switch active Colab account: requires `Active assignments == 0` unless `--force` is given, atomically replaces keyring_pass.cfg (0600), updates active account, and immediately refreshes `colab usage`."),
             ("--force", "With `use`: override the pre-switch active-assignment safety check."),
+            ("--json", "Print structured JSON output."),
+        ]),
+        "table" => ("[<id> [<row_id>]] [--all] [--state <state>] [--refresh] [--json] | refresh [<id>] [--timeout SECS] [--json] | snooze <id>[:<alert_id>] --until <dur|ISO> --reason \"…\" [--json]", "Inspect repository-level read-only external tables declared under `tables` in `.delegate.json` (version 1 JSON snapshots, <=256 KiB, zero subprocess on read paths, stale snapshots auto-muted in Stop hook). Cooldown and time-bounded snooze live in `<state>/table-remind.json`; `delegate` never writes back to `snapshotPath`.", &[
+            ("<id>", "Show L1 6-column compact table for `<id>` (folds blocked/deferred/done by default)."),
+            ("<id> <row_id>", "Show L2 row details including `detail` (<=1000 chars) and deterministic `原文：<detailPath>` pointer."),
+            ("--all", "Include folded `blocked`, `deferred`, and `done` rows."),
+            ("--state STATE", "Filter rows to one state (`attention|ready|active|verify|blocked|deferred|done`)."),
+            ("--refresh", "Explicitly run configured `refreshCmd` in repository root (default 15s timeout) before reading."),
+            ("refresh [<id>] [--timeout SECS]", "Run configured `refreshCmd` for one or all tables in current repo (default 15s timeout)."),
+            ("snooze <id>[:<alert_id>] --until <4h|24h|ISO> --reason \"…\"", "Temporarily snooze a table or alert in `<state>/table-remind.json` (time-bounded only; no permanent ack)."),
             ("--json", "Print structured JSON output."),
         ]),
         "protocol" => ("", "Print one JSON line for harness adapters: protocol version, delegate version, the caller session and its source variable, and each agent's tier, resolved binary, version and PATH entries it shadows.", &[]),
