@@ -96,6 +96,8 @@ pub const BACKUP_KEEPALIVE_INTERVAL_SECS: i64 = 6 * 3600;
 pub const TOKEN_EXPIRY_KEEPALIVE_LEAD_SECS: i64 = 30 * 60;
 pub const YELLOW_FIVE_HOUR_MIN_PCT: f64 = 5.0;
 pub const YELLOW_WEEKLY_MIN_PCT: f64 = 2.0;
+/// Same-tier, same-concurrency Green-slot 5h quota gap threshold (%) to trigger quota load balancing.
+pub const LOAD_BALANCE_FIVE_HOUR_GAP_PCT: f64 = 15.0;
 static TEMP_HOME_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy)]
@@ -4074,7 +4076,9 @@ fn snapshot_json_opts(
     let auto_cfg = load_agy_auto_switch_config();
     let auto_mode = is_auto_mode_state(&state);
     let pool_cur = load_pool_current_in(&state_root);
-    let running_tasks = count_running_pool_tasks(&state_root, None);
+    let active_runs = crate::launch::machine_runs(&state_root);
+    let running_tasks = count_running_pool_tasks_in(&active_runs, None);
+    let running_totals = count_running_totals_in(&active_runs, None);
     let running_writers: BTreeMap<(String, QuotaPool), usize> = running_tasks
         .iter()
         .filter_map(|(k, c)| (c.writers > 0).then_some((k.clone(), c.writers)))
@@ -4098,13 +4102,16 @@ fn snapshot_json_opts(
             QuotaPool::Gemini => "agy/gemini",
             QuotaPool::ClaudeGpt => "agy/claude",
         };
-        let dec = select_account_for_new_session(
+        let dec = select_account_for_new_session_with_totals_in(
             &root,
             &auto_eval_state,
             &quota_cache,
             &pool_cur,
             &running_writers,
+            &running_totals,
             probe_model,
+            "",
+            false,
             &auto_cfg,
             now_ep,
         );
@@ -7914,6 +7921,57 @@ pub fn count_running_writers(
     count_running_writers_in(&runs, exclude_run)
 }
 
+/// Count all currently running `agy` sessions on this machine grouped by `account_id`,
+/// across ALL roles (`write`, `scout`, `review`, etc.) and ALL model pools (including unknown pools).
+///
+/// Pure helper over an explicit run directory list (read-only; never mutates `.slot` files).
+pub fn count_running_totals_in(
+    runs: &[PathBuf],
+    exclude_run: Option<&Path>,
+) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for run in runs {
+        if exclude_run.is_some_and(|ex| ex == run.as_path()) {
+            continue;
+        }
+        if run.join(".waiting").exists() || run.join(".scouting").exists() {
+            continue;
+        }
+        let meta = json(run.join("meta.json"));
+        let review_path = run.join("review.json");
+        let is_reviewing = review_path.is_file() && s(&json(&review_path), "status") == "reviewing";
+        if is_reviewing {
+            // During review phase the author session is idle; count the active reviewer account if agy.
+            let rev_acct = s(&meta, "reviewAgyAccount").trim();
+            if !rev_acct.is_empty() {
+                *counts.entry(rev_acct.to_string()).or_default() += 1;
+            }
+            continue;
+        }
+        let model = s(&meta, "model");
+        if !crate::agy::is_agy(model) && s(&meta, "agent") != crate::agy::BIN {
+            continue;
+        }
+        let acct = s(&meta, "agyAccount").trim();
+        if !acct.is_empty() {
+            *counts.entry(acct.to_string()).or_default() += 1;
+        }
+    }
+    counts
+}
+
+fn aggregate_running_totals(
+    running_writers: &BTreeMap<(String, QuotaPool), usize>,
+) -> BTreeMap<String, usize> {
+    let mut totals: BTreeMap<String, usize> = BTreeMap::new();
+    for ((acct, _pool), count) in running_writers {
+        if *count > 0 {
+            *totals.entry(acct.clone()).or_default() += *count;
+        }
+    }
+    totals
+}
+
 /// Recorded account switch (`auto`, `handoff`, `model_missing`, or `fallback`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyAccountSwitch {
@@ -8003,21 +8061,29 @@ fn slot_has_any_zero_entry(acct_quota: &Value, now_ep: i64) -> bool {
     false
 }
 
-/// Pure three-tier hysteresis selector for a new `agy` session.
+/// Pure three-level concurrency + quota load-balancing selector for a new `agy` session.
 ///
 /// Rules:
-/// - If `!cfg.enabled` or `<= 1` configured account: returns `active_id` with zero switches.
-/// - Filters out unhealthy slots (deleted, missing creds, `identityMismatch`, `authFailed`).
+/// - If not in `auto` mode or `<= 1` configured account: returns `active_id` with zero switches.
+/// - Filters out unhealthy slots (deleted, missing creds, `identityMismatch`, `authFailed`) and
+///   catalog-excluded slots (when `check_catalog` is true).
 /// - Known model pool (`Gemini` / `ClaudeGpt`):
 ///   - Starts from `poolCurrent[pool]` (defaulting to `active_id`).
 ///   - Evaluates tiers: Green (`eff_5h >= fiveHourMinPct && 7d >= weeklyMinPct`, or unknown) >
 ///     Yellow (`5h >= 5% && 7d >= 2%`, no passive_error) > Red (rest).
-///   - Only upgrades pointer when another healthy slot has a STRICTLY higher tier (`tier(other) > tier(cur)`).
-///   - Same tier (Green/Green or Yellow/Yellow) NEVER switches (full hysteresis, no ping-pong).
+///   - Level 1 (tier upgrade): if any healthy candidate has STRICTLY higher tier (`tier(other) > tier(cur)`),
+///     picks best by `(tier DESC, running_total ASC, !unknown DESC, eff_5h DESC, 7d DESC, id ASC)`.
+///   - Level 2 (same-tier concurrency spread, zero hysteresis): when `cur.tier >= Yellow` and any
+///     same-tier healthy candidate has `other_running < cur_running`, switches to lowest concurrency
+///     by `(running_total ASC, !unknown DESC, eff_5h DESC, 7d DESC, id ASC)`.
+///   - Level 3 (same-tier same-concurrency quota balance, 15% hysteresis): when `cur.tier == Green`
+///     (non-unknown) and any same-tier same-concurrency non-unknown candidate satisfies
+///     `other.eff_5h >= cur.eff_5h + LOAD_BALANCE_FIVE_HOUR_GAP_PCT`, switches to highest
+///     `(eff_5h DESC, 7d DESC, id ASC)`.
 ///   - Double-Red: switches only to a slot with strictly better `(5h > 0, min(5h, 7d))`.
-/// - Unknown model: reads `active_id` (avoids 0% slot if another healthy non-0% exists) and
-///   NEVER mutates `poolCurrent`.
-#[allow(clippy::too_many_arguments)]
+/// - Unknown model: stays on `active_id` unless it is at 0% (or excluded by catalog), or another
+///   healthy non-0% candidate has strictly lower `running_total`; NEVER mutates `poolCurrent`.
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn select_account_for_new_session(
     root: &Path,
     state: &Value,
@@ -8028,12 +8094,14 @@ pub fn select_account_for_new_session(
     cfg: &AgyAutoSwitchConfig,
     now_ep: i64,
 ) -> AutoSwitchDecision {
-    select_account_for_new_session_in(
+    let running_totals = aggregate_running_totals(running_writers);
+    select_account_for_new_session_with_totals_in(
         root,
         state,
         quota_cache,
         pool_current,
         running_writers,
+        &running_totals,
         model,
         "",
         false,
@@ -8042,13 +8110,43 @@ pub fn select_account_for_new_session(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn select_account_for_new_session_in(
     root: &Path,
     state: &Value,
     quota_cache: &Value,
     pool_current: &BTreeMap<QuotaPool, String>,
     running_writers: &BTreeMap<(String, QuotaPool), usize>,
+    model: &str,
+    thinking: &str,
+    check_catalog: bool,
+    cfg: &AgyAutoSwitchConfig,
+    now_ep: i64,
+) -> AutoSwitchDecision {
+    let running_totals = aggregate_running_totals(running_writers);
+    select_account_for_new_session_with_totals_in(
+        root,
+        state,
+        quota_cache,
+        pool_current,
+        running_writers,
+        &running_totals,
+        model,
+        thinking,
+        check_catalog,
+        cfg,
+        now_ep,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_account_for_new_session_with_totals_in(
+    root: &Path,
+    state: &Value,
+    quota_cache: &Value,
+    pool_current: &BTreeMap<QuotaPool, String>,
+    running_writers: &BTreeMap<(String, QuotaPool), usize>,
+    running_totals: &BTreeMap<String, usize>,
     model: &str,
     thinking: &str,
     check_catalog: bool,
@@ -8065,6 +8163,7 @@ pub fn select_account_for_new_session_in(
     } else {
         String::new()
     };
+    let running_of = |id: &str| -> usize { running_totals.get(id).copied().unwrap_or(0) };
 
     let mut all_ids: Vec<String> = state["accounts"]
         .as_object()
@@ -8210,7 +8309,8 @@ pub fn select_account_for_new_session_in(
         };
     }
 
-    // Unknown model: stay on `active_id` unless it is at 0% (or excluded by catalog), and NEVER overwrite `poolCurrent`.
+    // Unknown model: stay on `active_id` unless it is at 0% (or excluded by catalog) or another
+    // healthy non-0% candidate has strictly lower `running_total`; NEVER overwrite `poolCurrent`.
     let Some(pool) = pool else {
         let base = active_id
             .as_ref()
@@ -8218,7 +8318,49 @@ pub fn select_account_for_new_session_in(
             .cloned()
             .unwrap_or_else(|| healthy[0].clone());
         let base_zero = slot_has_any_zero_entry(&quota_cache["accounts"][&base], now_ep);
+        let base_running = running_of(&base);
+        let mut non_zero_alts: Vec<&String> = healthy
+            .iter()
+            .filter(|id| *id != &base && !slot_has_any_zero_entry(&quota_cache["accounts"][id.as_str()], now_ep))
+            .collect();
+        non_zero_alts.sort_by(|a, b| running_of(a).cmp(&running_of(b)).then_with(|| a.cmp(b)));
+
         if !base_zero {
+            if let Some(alt) = non_zero_alts.first().copied().filter(|id| running_of(id) < base_running) {
+                let alt_running = running_of(alt);
+                let from = if prior_missing_model {
+                    prior_ptr.unwrap_or_else(|| base.clone())
+                } else {
+                    base.clone()
+                };
+                let reason = if prior_missing_model {
+                    format!(
+                        "未知模型池：{from} 不含 {eff_model}，并发均衡改用非 0% 槽位 {alt}（在跑 {alt_running}，不改池指针）"
+                    )
+                } else {
+                    format!(
+                        "未知模型池并发负载均衡：{from}（在跑 {base_running}），改用非 0% 槽位 {alt}（在跑 {alt_running}，不改池指针）"
+                    )
+                };
+                return AutoSwitchDecision {
+                    selected_id: Some(alt.clone()),
+                    current_before: Some(from.clone()),
+                    pool: None,
+                    pointer_changed: false,
+                    switched: Some(AgyAccountSwitch {
+                        kind: "auto".to_string(),
+                        from,
+                        to: alt.clone(),
+                        model: prior_missing_model.then_some(eff_model),
+                        reason: reason.clone(),
+                        pool: None,
+                        from_quota: None,
+                        to_quota: None,
+                        cache_age_secs: None,
+                    }),
+                    reason,
+                };
+            }
             if prior_missing_model {
                 let from = prior_ptr.unwrap_or_else(|| base.clone());
                 let reason = format!("未知模型池：{from} 不含 {eff_model}，改用 {base}（不改池指针）");
@@ -8250,16 +8392,16 @@ pub fn select_account_for_new_session_in(
                 reason: "未知模型池，沿用活跃号（不改池指针）".to_string(),
             };
         }
-        if let Some(alt) = healthy
-            .iter()
-            .find(|id| *id != &base && !slot_has_any_zero_entry(&quota_cache["accounts"][id.as_str()], now_ep))
-        {
+        if let Some(alt) = non_zero_alts.first().copied() {
             let from = if prior_missing_model {
                 prior_ptr.unwrap_or_else(|| base.clone())
             } else {
                 base.clone()
             };
-            let reason = format!("未知模型池：{from} 不可用/存在 0% 池，改用 {alt}（不改池指针）");
+            let alt_running = running_of(alt);
+            let reason = format!(
+                "未知模型池：{from} 不可用/存在 0% 池，改用 {alt}（在跑 {alt_running}，不改池指针）"
+            );
             return AutoSwitchDecision {
                 selected_id: Some(alt.clone()),
                 current_before: Some(from.clone()),
@@ -8308,33 +8450,39 @@ pub fn select_account_for_new_session_in(
         evaluate_slot_pool(&quota_cache["accounts"][id], pool, cfg, k, now_ep)
     };
     let cur_eval = eval_of(&current_id);
-
-    // 1. Look for candidates with STRICTLY higher tier (`tier(other) > tier(current)`).
-    let mut higher: Vec<(String, PoolQuotaState)> = healthy
+    let cur_running = running_of(&current_id);
+    let other_evals: Vec<(String, PoolQuotaState, usize)> = healthy
         .iter()
         .filter(|id| *id != &current_id)
-        .map(|id| (id.clone(), eval_of(id)))
-        .filter(|(_, ev)| ev.tier > cur_eval.tier)
+        .map(|id| (id.clone(), eval_of(id), running_of(id)))
+        .collect();
+
+    // Level 1: STRICTLY higher tier (`tier(other) > tier(current)`).
+    let mut higher: Vec<(String, PoolQuotaState, usize)> = other_evals
+        .iter()
+        .filter(|(_, ev, _)| ev.tier > cur_eval.tier)
+        .cloned()
         .collect();
 
     if !higher.is_empty() {
-        higher.sort_by(|(id_a, a), (id_b, b)| {
+        higher.sort_by(|(id_a, a, ra), (id_b, b, rb)| {
             b.tier
                 .cmp(&a.tier)
+                .then_with(|| ra.cmp(rb))
                 .then_with(|| (!b.unknown).cmp(&(!a.unknown)))
-                .then_with(|| {
-                    b.weekly_pct
-                        .unwrap_or(-1.0)
-                        .total_cmp(&a.weekly_pct.unwrap_or(-1.0))
-                })
                 .then_with(|| {
                     b.eff_five_hour_pct
                         .unwrap_or(-1.0)
                         .total_cmp(&a.eff_five_hour_pct.unwrap_or(-1.0))
                 })
+                .then_with(|| {
+                    b.weekly_pct
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.weekly_pct.unwrap_or(-1.0))
+                })
                 .then_with(|| id_a.cmp(id_b))
         });
-        let (best_id, best_eval) = higher.remove(0);
+        let (best_id, best_eval, best_running) = higher.remove(0);
         let from_id = if prior_missing_model {
             prior_ptr.clone().unwrap_or_else(|| current_id.clone())
         } else {
@@ -8342,19 +8490,21 @@ pub fn select_account_for_new_session_in(
         };
         let reason = if prior_missing_model {
             format!(
-                "{from_id} 不含 {eff_model}，改用 {}档 {best_id}（{}）",
+                "{from_id} 不含 {eff_model}，跨档改用 {}档 {best_id}（{}，在跑 {best_running}）",
                 best_eval.tier.label_zh(),
                 best_eval.format_short(),
             )
         } else {
             format!(
-                "{} {}档（{}），改用 {}档 {}（{}）",
+                "跨档切换：{} {}档（{}，在跑 {}），改用 {}档 {}（{}，在跑 {}）",
                 current_id,
                 cur_eval.tier.label_zh(),
                 cur_eval.format_short(),
+                cur_running,
                 best_eval.tier.label_zh(),
                 best_id,
                 best_eval.format_short(),
+                best_running,
             )
         };
         let switched = AgyAccountSwitch {
@@ -8378,16 +8528,160 @@ pub fn select_account_for_new_session_in(
         };
     }
 
-    // 2. Both/all are Red: pick strictly better `(5h > 0, min(5h, 7d))`.
+    // Level 2: Same-tier concurrency spread (zero hysteresis) for Green / Yellow slots.
+    if cur_eval.tier >= QuotaTier::Yellow {
+        let mut lower_load: Vec<(String, PoolQuotaState, usize)> = other_evals
+            .iter()
+            .filter(|(_, ev, r)| ev.tier == cur_eval.tier && *r < cur_running)
+            .cloned()
+            .collect();
+        if !lower_load.is_empty() {
+            lower_load.sort_by(|(id_a, a, ra), (id_b, b, rb)| {
+                ra.cmp(rb)
+                    .then_with(|| (!b.unknown).cmp(&(!a.unknown)))
+                    .then_with(|| {
+                        b.eff_five_hour_pct
+                            .unwrap_or(-1.0)
+                            .total_cmp(&a.eff_five_hour_pct.unwrap_or(-1.0))
+                    })
+                    .then_with(|| {
+                        b.weekly_pct
+                            .unwrap_or(-1.0)
+                            .total_cmp(&a.weekly_pct.unwrap_or(-1.0))
+                    })
+                    .then_with(|| id_a.cmp(id_b))
+            });
+            let (best_id, best_eval, best_running) = lower_load.remove(0);
+            let from_id = if prior_missing_model {
+                prior_ptr.clone().unwrap_or_else(|| current_id.clone())
+            } else {
+                current_id.clone()
+            };
+            let reason = if prior_missing_model {
+                format!(
+                    "{from_id} 不含 {eff_model}，并发均衡改用 {}档 {best_id}（在跑 {best_running}，{}）",
+                    best_eval.tier.label_zh(),
+                    best_eval.format_short(),
+                )
+            } else {
+                format!(
+                    "并发负载均衡：{} {}档（在跑 {}，{}），改用同档 {}（在跑 {}，{}）",
+                    current_id,
+                    cur_eval.tier.label_zh(),
+                    cur_running,
+                    cur_eval.format_short(),
+                    best_id,
+                    best_running,
+                    best_eval.format_short(),
+                )
+            };
+            let switched = AgyAccountSwitch {
+                kind: "auto".to_string(),
+                from: from_id.clone(),
+                to: best_id.clone(),
+                model: prior_missing_model.then(|| eff_model.clone()),
+                reason: reason.clone(),
+                pool: Some(pool.key().to_string()),
+                from_quota: (!prior_missing_model).then(|| cur_eval.to_quota_json()),
+                to_quota: Some(best_eval.to_quota_json()),
+                cache_age_secs: cur_eval.cache_age_secs.or(best_eval.cache_age_secs),
+            };
+            return AutoSwitchDecision {
+                selected_id: Some(best_id),
+                current_before: Some(from_id),
+                pool: Some(pool),
+                pointer_changed: true,
+                switched: Some(switched),
+                reason,
+            };
+        }
+    }
+
+    // Level 3: Same-tier, same-concurrency Green quota balancing (with 15% 5h hysteresis).
+    if cur_eval.tier == QuotaTier::Green && !cur_eval.unknown {
+        if let Some(cur_eff5) = cur_eval.eff_five_hour_pct {
+            let mut quota_better: Vec<(String, PoolQuotaState, usize, f64)> = other_evals
+                .iter()
+                .filter_map(|(id, ev, r)| {
+                    if ev.tier != QuotaTier::Green || *r != cur_running || ev.unknown {
+                        return None;
+                    }
+                    let other_eff5 = ev.eff_five_hour_pct?;
+                    if other_eff5 >= cur_eff5 + LOAD_BALANCE_FIVE_HOUR_GAP_PCT {
+                        Some((id.clone(), ev.clone(), *r, other_eff5 - cur_eff5))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !quota_better.is_empty() {
+                quota_better.sort_by(|(id_a, a, _, _), (id_b, b, _, _)| {
+                    b.eff_five_hour_pct
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.eff_five_hour_pct.unwrap_or(-1.0))
+                        .then_with(|| {
+                            b.weekly_pct
+                                .unwrap_or(-1.0)
+                                .total_cmp(&a.weekly_pct.unwrap_or(-1.0))
+                        })
+                        .then_with(|| id_a.cmp(id_b))
+                });
+                let (best_id, best_eval, best_running, gap) = quota_better.remove(0);
+                let from_id = if prior_missing_model {
+                    prior_ptr.clone().unwrap_or_else(|| current_id.clone())
+                } else {
+                    current_id.clone()
+                };
+                let reason = if prior_missing_model {
+                    format!(
+                        "{from_id} 不含 {eff_model}，额度均衡改用 绿档 {best_id}（{}，5h 领先 +{gap:.0}%）",
+                        best_eval.format_short(),
+                    )
+                } else {
+                    format!(
+                        "额度均衡：{} 绿档（{}，在跑 {}）落后 {}（{}，在跑 {}）5h 差值 {:.0}% ≥ {:.0}%，改用 {}",
+                        current_id,
+                        cur_eval.format_short(),
+                        cur_running,
+                        best_id,
+                        best_eval.format_short(),
+                        best_running,
+                        gap,
+                        LOAD_BALANCE_FIVE_HOUR_GAP_PCT,
+                        best_id,
+                    )
+                };
+                let switched = AgyAccountSwitch {
+                    kind: "auto".to_string(),
+                    from: from_id.clone(),
+                    to: best_id.clone(),
+                    model: prior_missing_model.then(|| eff_model.clone()),
+                    reason: reason.clone(),
+                    pool: Some(pool.key().to_string()),
+                    from_quota: (!prior_missing_model).then(|| cur_eval.to_quota_json()),
+                    to_quota: Some(best_eval.to_quota_json()),
+                    cache_age_secs: cur_eval.cache_age_secs.or(best_eval.cache_age_secs),
+                };
+                return AutoSwitchDecision {
+                    selected_id: Some(best_id),
+                    current_before: Some(from_id),
+                    pool: Some(pool),
+                    pointer_changed: true,
+                    switched: Some(switched),
+                    reason,
+                };
+            }
+        }
+    }
+
+    // Double-Red fallback: pick strictly better `(5h > 0, min(5h, 7d))`.
     if cur_eval.tier == QuotaTier::Red {
         let cur_key = red_tiebreak_key(&cur_eval);
-        let mut better_red: Vec<(String, PoolQuotaState, (bool, i64))> = healthy
+        let mut better_red: Vec<(String, PoolQuotaState, (bool, i64))> = other_evals
             .iter()
-            .filter(|id| *id != &current_id)
-            .map(|id| {
-                let ev = eval_of(id);
-                let key = red_tiebreak_key(&ev);
-                (id.clone(), ev, key)
+            .map(|(id, ev, _)| {
+                let key = red_tiebreak_key(ev);
+                (id.clone(), ev.clone(), key)
             })
             .filter(|(_, _, key)| *key > cur_key)
             .collect();
@@ -8433,7 +8727,7 @@ pub fn select_account_for_new_session_in(
         }
     }
 
-    // 3. Same tier (Green/Green or Yellow/Yellow) or tied Red: stay on current pointer
+    // Balanced same tier or tied Red: stay on current pointer
     // (or record switch if prior pointer lacked the model).
     if prior_missing_model {
         let from_id = prior_ptr.unwrap_or_else(|| current_id.clone());
@@ -8464,7 +8758,7 @@ pub fn select_account_for_new_session_in(
     }
 
     let reason = format!(
-        "维持当前号 {current_id}：{}档（{}），无严格更高档备选",
+        "维持当前号 {current_id}：{}档（{}，在跑 {cur_running}），已达均衡/无更优备选",
         cur_eval.tier.label_zh(),
         cur_eval.format_short(),
     );
@@ -8926,6 +9220,26 @@ impl AgyCredOverlay {
         preferred_account: Option<&str>,
         current_run_dir: Option<&Path>,
     ) -> Res<PreparedAgyAccount> {
+        Self::prepare_for_session_with_pin_target(
+            pinned_id,
+            model,
+            thinking,
+            allow_auto_switch,
+            preferred_account,
+            current_run_dir,
+            None,
+        )
+    }
+
+    pub fn prepare_for_session_with_pin_target(
+        pinned_id: Option<&str>,
+        model: &str,
+        thinking: &str,
+        allow_auto_switch: bool,
+        preferred_account: Option<&str>,
+        current_run_dir: Option<&Path>,
+        pin_target: Option<(&Path, &str)>,
+    ) -> Res<PreparedAgyAccount> {
         let root = accounts_root();
         if !accounts_meta_path(&root).is_file() {
             return Err(format!(
@@ -9035,10 +9349,16 @@ impl AgyCredOverlay {
             }
         }
 
+        // Hold `accounts/.lock` across reading active runs + pool pointers, selecting the slot,
+        // updating `poolCurrent`, and pre-writing `meta.json[pin_key]` so simultaneous dispatches
+        // serialize cleanly and immediately observe each other's assigned `agyAccount`.
+        let _lock = acquire_accounts_lock(&root)?;
         let quota_cache = load_quota_cache_in(&state_root);
         let pool_cur = load_pool_current_in(&state_root);
-        let running = count_running_writers(&state_root, current_run_dir);
-        let (prep, pointer_update) = Self::prepare_for_session_full(
+        let active_runs = crate::launch::machine_runs(&state_root);
+        let running_writers = count_running_writers_in(&active_runs, current_run_dir);
+        let running_totals = count_running_totals_in(&active_runs, current_run_dir);
+        let (prep, pointer_update) = Self::prepare_for_session_locked(
             &root,
             &real_home,
             &real_xdg_config,
@@ -9050,11 +9370,21 @@ impl AgyCredOverlay {
             &cfg,
             &quota_cache,
             &pool_cur,
-            &running,
+            &running_writers,
+            &running_totals,
             epoch() as i64,
         )?;
         if let Some((pool, new_id)) = pointer_update {
             let _ = set_pool_current_in(&state_root, pool, &new_id);
+        }
+        if let (Some((meta_path, pin_key)), Some(ref acct)) = (pin_target, &prep.account_id) {
+            if meta_path.is_file() {
+                let mut disk = json(meta_path);
+                if disk.is_object() && s(&disk, pin_key) != acct.as_str() {
+                    disk[pin_key] = json!(acct);
+                    let _ = write_json(meta_path, &disk);
+                }
+            }
         }
         Ok(prep)
     }
@@ -9112,6 +9442,7 @@ impl AgyCredOverlay {
         Ok(prep)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn prepare_for_session_full(
         root: &Path,
@@ -9129,6 +9460,43 @@ impl AgyCredOverlay {
         now_ep: i64,
     ) -> Res<(PreparedAgyAccount, Option<(QuotaPool, String)>)> {
         let _lock = acquire_accounts_lock(root)?;
+        let running_totals = aggregate_running_totals(running_writers);
+        Self::prepare_for_session_locked(
+            root,
+            real_home,
+            real_xdg_config,
+            pinned_id,
+            preferred_account,
+            model,
+            thinking,
+            allow_auto_switch,
+            auto_cfg,
+            quota_cache,
+            pool_current,
+            running_writers,
+            &running_totals,
+            now_ep,
+        )
+    }
+
+    /// Caller MUST hold `accounts/.lock`.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_for_session_locked(
+        root: &Path,
+        real_home: &Path,
+        real_xdg_config: &Path,
+        pinned_id: Option<&str>,
+        preferred_account: Option<&str>,
+        model: &str,
+        thinking: &str,
+        allow_auto_switch: bool,
+        auto_cfg: &AgyAutoSwitchConfig,
+        quota_cache: &Value,
+        pool_current: &BTreeMap<QuotaPool, String>,
+        running_writers: &BTreeMap<(String, QuotaPool), usize>,
+        running_totals: &BTreeMap<String, usize>,
+        now_ep: i64,
+    ) -> Res<(PreparedAgyAccount, Option<(QuotaPool, String)>)> {
         let state = load_state(root);
         let active_id = state["active"]
             .as_str()
@@ -9182,12 +9550,13 @@ impl AgyCredOverlay {
                 (active_id.clone(), None)
             }
         } else if allow_auto_switch && is_auto_mode_state(&state) {
-            let decision = select_account_for_new_session_in(
+            let decision = select_account_for_new_session_with_totals_in(
                 root,
                 &state,
                 quota_cache,
                 pool_current,
                 running_writers,
+                running_totals,
                 model,
                 thinking,
                 true,
@@ -9844,7 +10213,7 @@ fn cmd_list(args: &[String]) -> Res<i32> {
         }
     }
     let pools_desc = if pool_bits.is_empty() {
-        "按池自动选号".to_string()
+        "按池并发均衡自动选号".to_string()
     } else {
         pool_bits.join(" ")
     };
@@ -9853,7 +10222,7 @@ fn cmd_list(args: &[String]) -> Res<i32> {
     } else {
         "  (执行 `use auto` 开启)".to_string()
     };
-    println!("  {auto_mark} {:<16} [自动选号] {pools_desc}{auto_tail}", AUTO_ACCOUNT_ID);
+    println!("  {auto_mark} {:<16} [自动选号·并发均衡] {pools_desc}{auto_tail}", AUTO_ACCOUNT_ID);
     print_duplicate_quota_warnings(&snap);
     println!("Next: delegate agy account use <id|auto> | delegate agy login <id> | delegate agy account status --quota");
     Ok(0)
@@ -9892,6 +10261,12 @@ fn cmd_status(args: &[String]) -> Res<i32> {
     let running = snap["runningAgy"].as_array().cloned().unwrap_or_default();
     println!("{}", format_delegation_selection_line(&snap));
     println!("{}", format_live_login_line(&snap));
+    if s(&snap, "mode") == AUTO_ACCOUNT_ID {
+        println!(
+            "auto 策略：默认启用多号并发负载均衡（同档低并发优先，同并发绿档 5h 差≥{:.0}% 切充裕号；续作粘原号）",
+            LOAD_BALANCE_FIVE_HOUR_GAP_PCT
+        );
+    }
     print_duplicate_quota_warnings(&snap);
     if let Some(cur) = accounts.iter().find(|a| b(a, "active")) {
         let cur_id = s(cur, "id");
@@ -10704,7 +11079,7 @@ fn cmd_use(args: &[String]) -> Res<i32> {
                 })
             );
         } else {
-            println!("委派选号已切换为 auto（新会话按额度池自动选号）。");
+            println!("委派选号已切换为 auto（新会话按额度池自动选号，默认启用多号并发负载均衡）。");
             println!("本机登录未改动：{live_label}；要改用 `delegate agy login <id>`");
             if !running.is_empty() {
                 println!(
@@ -11656,6 +12031,36 @@ pub fn build_pick_report_with_thinking_in(
     cfg: &AgyAutoSwitchConfig,
     now_ep: i64,
 ) -> Value {
+    let running_totals = aggregate_running_totals(running_writers);
+    build_pick_report_with_totals_in(
+        root,
+        state,
+        quota_cache,
+        pool_current,
+        running_writers,
+        &running_totals,
+        model_input,
+        resolved_model,
+        resolved_thinking,
+        cfg,
+        now_ep,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_pick_report_with_totals_in(
+    root: &Path,
+    state: &Value,
+    quota_cache: &Value,
+    pool_current: &BTreeMap<QuotaPool, String>,
+    running_writers: &BTreeMap<(String, QuotaPool), usize>,
+    running_totals: &BTreeMap<String, usize>,
+    model_input: Option<&str>,
+    resolved_model: Option<&str>,
+    resolved_thinking: Option<&str>,
+    cfg: &AgyAutoSwitchConfig,
+    now_ep: i64,
+) -> Value {
     let active_id = state["active"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -11685,6 +12090,7 @@ pub fn build_pick_report_with_thinking_in(
         let fetched_at = s(acct_quota, "fetchedAt").to_string();
         let fetched_ep = acct_quota["fetchedEpoch"].as_i64().unwrap_or(0);
         let age_secs = (fetched_ep > 0).then(|| (now_ep - fetched_ep).max(0));
+        let running_total = running_totals.get(id).copied().unwrap_or(0);
 
         let mut pools_map = Map::new();
         for pool in QuotaPool::ALL {
@@ -11712,6 +12118,7 @@ pub fn build_pick_report_with_thinking_in(
             "fetchedAt": fetched_at,
             "fetchedEpoch": fetched_ep,
             "ageSeconds": age_secs,
+            "runningTotal": running_total,
             "pools": Value::Object(pools_map),
         }));
     }
@@ -11722,13 +12129,16 @@ pub fn build_pick_report_with_thinking_in(
             QuotaPool::Gemini => "agy/gemini",
             QuotaPool::ClaudeGpt => "agy/claude",
         };
-        let dec = select_account_for_new_session(
+        let dec = select_account_for_new_session_with_totals_in(
             root,
             state,
             quota_cache,
             pool_current,
             running_writers,
+            running_totals,
             probe_model,
+            "",
+            false,
             cfg,
             now_ep,
         );
@@ -11769,12 +12179,13 @@ pub fn build_pick_report_with_thinking_in(
     if let Some(raw_m) = model_input.filter(|m| !m.trim().is_empty()) {
         let res_m = resolved_model.unwrap_or(raw_m);
         let res_t = resolved_thinking.map(str::trim).unwrap_or("");
-        let dec = select_account_for_new_session_in(
+        let dec = select_account_for_new_session_with_totals_in(
             root,
             state,
             quota_cache,
             pool_current,
             running_writers,
+            running_totals,
             res_m,
             res_t,
             true,
@@ -11866,16 +12277,19 @@ fn cmd_pick(args: &[String]) -> Res<i32> {
     let state = load_state(&root);
     let quota_cache = load_quota_cache_in(&state_root);
     let pool_cur = load_pool_current_in(&state_root);
-    let running = count_running_writers(&state_root, None);
+    let active_runs = crate::launch::machine_runs(&state_root);
+    let running = count_running_writers_in(&active_runs, None);
+    let running_totals = count_running_totals_in(&active_runs, None);
     let cfg = load_agy_auto_switch_config();
     let now_ep = epoch() as i64;
 
-    let report = build_pick_report_with_thinking_in(
+    let report = build_pick_report_with_totals_in(
         &root,
         &state,
         &quota_cache,
         &pool_cur,
         &running,
+        &running_totals,
         model_input,
         resolved_model.as_deref(),
         resolved_thinking.as_deref(),
@@ -11892,11 +12306,12 @@ fn cmd_pick(args: &[String]) -> Res<i32> {
     let active = report["active"].as_str().unwrap_or("none");
     let status_lbl = if is_auto {
         format!(
-            "auto（5h≥{:.0}% 7d≥{:.0}% · {}m · 预扣{:.0}%/写手）",
+            "auto（多号并发负载均衡 · 5h≥{:.0}% 7d≥{:.0}% · {}m · 预扣{:.0}%/写手 · 5h差≥{:.0}%均衡）",
             cfg.five_hour_min_pct,
             cfg.weekly_min_pct,
             cfg.refresh_minutes,
             cfg.per_run_reserve_pct,
+            LOAD_BALANCE_FIVE_HOUR_GAP_PCT,
         )
     } else {
         format!("固定号（{active}；执行 `delegate agy account use auto` 开启自动选号）")
@@ -11952,13 +12367,19 @@ fn cmd_pick(args: &[String]) -> Res<i32> {
                     .unwrap_or_else(|| "无缓存".to_string());
                 let g_cell = format_pick_pool_eval_cell(&acct["pools"]["gemini"]);
                 let c_cell = format_pick_pool_eval_cell(&acct["pools"]["claude_gpt"]);
+                let rt = acct["runningTotal"].as_u64().unwrap_or(0);
+                let rt_part = if rt > 0 {
+                    format!("  在跑:{rt}")
+                } else {
+                    String::new()
+                };
                 let ts_part = if fetched.is_empty() {
                     "缓存:无".to_string()
                 } else {
                     format!("缓存:{fetched}({age})")
                 };
                 println!(
-                    "  {mark} {id:<14} Gemini={g_cell}  Claude/GPT={c_cell}  {ts_part}{health_tag}"
+                    "  {mark} {id:<14} Gemini={g_cell}  Claude/GPT={c_cell}{rt_part}  {ts_part}{health_tag}"
                 );
             }
         }
@@ -13319,25 +13740,503 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
         let cfg = enabled_cfg(); // perRunReservePct = 5.0
         let mut pc = BTreeMap::new();
         pc.insert(QuotaPool::Gemini, "acct-a".to_string());
-        let q = mk_pool_quota(now_ep, (34.0, 80.0), (85.0, 80.0), "2026-11-27T15:00:00Z");
+        // Gap is 6% (< 15% hysteresis), so at equal concurrency (0 vs 0) acct-a stays put.
+        let q = mk_pool_quota(now_ep, (34.0, 80.0), (40.0, 80.0), "2026-11-27T15:00:00Z");
 
         // k = 0 running writers -> eff_5h = 34 >= 30 (Green) -> stays on acct-a.
         let d0 = select_account_for_new_session(&root, &state, &q, &pc, &BTreeMap::new(), "agy/gemini-4-neon", &cfg, now_ep);
         assert_eq!(d0.selected_id.as_deref(), Some("acct-a"));
+        assert!(!d0.pointer_changed);
 
-        // k = 2 running Claude writers on acct-a -> does NOT deduct from Gemini pool!
+        // k = 2 running Claude writers on acct-a -> does NOT deduct from Gemini's virtual reserve
+        // (Gemini eff_5h stays 34.0 Green), while cross-pool running_total = 2 triggers Level 2
+        // concurrency load balancing onto idle acct-b.
+        let ev_gem_no_deduct = evaluate_slot_pool(&q["accounts"]["acct-a"], QuotaPool::Gemini, &cfg, 0, now_ep);
+        assert_eq!(ev_gem_no_deduct.tier, QuotaTier::Green);
+        assert_eq!(ev_gem_no_deduct.eff_five_hour_pct, Some(34.0));
         let mut rw_other_pool = BTreeMap::new();
         rw_other_pool.insert(("acct-a".to_string(), QuotaPool::ClaudeGpt), 2);
         let d_other = select_account_for_new_session(&root, &state, &q, &pc, &rw_other_pool, "agy/gemini-4-neon", &cfg, now_ep);
-        assert_eq!(d_other.selected_id.as_deref(), Some("acct-a"));
+        assert_eq!(d_other.selected_id.as_deref(), Some("acct-b"));
+        assert!(d_other.pointer_changed);
+        assert!(d_other.reason.contains("并发负载均衡"), "reason={}", d_other.reason);
 
-        // k = 2 running Gemini writers on acct-a -> eff_5h = 34 - 10 = 24 < 30 (Yellow) < B(Green) -> switches to acct-b!
+        // k = 2 running Gemini writers on acct-a -> eff_5h = 34 - 10 = 24 < 30 (Yellow) < B(Green)
+        // -> triggers Level 1 tier upgrade to acct-b!
         let mut rw = BTreeMap::new();
         rw.insert(("acct-a".to_string(), QuotaPool::Gemini), 2);
         let d2 = select_account_for_new_session(&root, &state, &q, &pc, &rw, "agy/gemini-4-neon", &cfg, now_ep);
         assert_eq!(d2.selected_id.as_deref(), Some("acct-b"));
         assert!(d2.pointer_changed);
+        assert!(d2.reason.contains("跨档切换"), "reason={}", d2.reason);
         assert_eq!(d2.switched.as_ref().unwrap().kind, "auto");
+    }
+
+    fn setup_three_test_slots() -> (TempHome, PathBuf, PathBuf, PathBuf, Value) {
+        let base = TempHome::create().unwrap();
+        let real_home = base.path.join("home");
+        let real_cfg = real_home.join(".config");
+        let root = real_cfg.join("delegate/agy-accounts");
+        fs::create_dir_all(real_home.join(".gemini/antigravity-cli")).unwrap();
+        for (id, email, tok) in [
+            ("acct-a", "a@example.test", "TOK-A"),
+            ("acct-b", "b@example.test", "TOK-B"),
+            ("acct-c", "c@example.test", "TOK-C"),
+        ] {
+            let sdir = slot_dir(&root, id);
+            ensure_dir_mode(&sdir, 0o700).unwrap();
+            let bytes = make_test_token_json(email, tok, "2026-11-27T20:00:00Z");
+            write_secret_0600(&sdir.join("antigravity-cli-oauth-token"), &bytes, true).unwrap();
+        }
+        install_slot_to_home(&slot_dir(&root, "acct-a"), &real_home).unwrap();
+        let state = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "active": "acct-a",
+            "mode": "auto",
+            "accounts": {
+                "acct-a": {"id": "acct-a", "email": "a@example.test"},
+                "acct-b": {"id": "acct-b", "email": "b@example.test"},
+                "acct-c": {"id": "acct-c", "email": "c@example.test"}
+            }
+        });
+        save_state(&root, &state).unwrap();
+        (base, root, real_home, real_cfg, state)
+    }
+
+    fn mk_three_pool_quota(
+        now_ep: i64,
+        a_gem: (f64, f64),
+        b_gem: (f64, f64),
+        c_gem: (f64, f64),
+        reset_at: &str,
+    ) -> Value {
+        let mut q = mk_pool_quota(now_ep, a_gem, b_gem, reset_at);
+        q["accounts"]["acct-c"] = json!({
+            "ok": true,
+            "fetchedEpoch": now_ep,
+            "fetchedAt": format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ"),
+            "entries": [
+                {"pool": "Gemini Models", "window": "fiveHour", "remainingPct": c_gem.0, "resetAt": reset_at},
+                {"pool": "Gemini Models", "window": "weekly", "remainingPct": c_gem.1, "resetAt": "2026-12-04T00:00:00Z"}
+            ]
+        });
+        q
+    }
+
+    #[test]
+    fn load_balance_three_green_accounts_spreads_six_concurrent_sessions_evenly() {
+        let (_base, root, _, _, state) = setup_three_test_slots();
+        let now_ep = iso_epoch("2026-11-27T10:00:00Z").unwrap();
+        let cfg = enabled_cfg();
+        let q = mk_three_pool_quota(
+            now_ep,
+            (100.0, 100.0),
+            (100.0, 100.0),
+            (100.0, 100.0),
+            "2026-11-27T15:00:00Z",
+        );
+
+        let mut pc = BTreeMap::new();
+        pc.insert(QuotaPool::Gemini, "acct-a".to_string());
+        let mut running_writers: BTreeMap<(String, QuotaPool), usize> = BTreeMap::new();
+        let mut running_totals: BTreeMap<String, usize> = BTreeMap::new();
+
+        let expected_sorted_distributions = [
+            vec![0, 0, 1],
+            vec![0, 1, 1],
+            vec![1, 1, 1],
+            vec![1, 1, 2],
+            vec![1, 2, 2],
+            vec![2, 2, 2],
+        ];
+
+        for (step, want_dist) in expected_sorted_distributions.iter().enumerate() {
+            let dec = select_account_for_new_session_with_totals_in(
+                &root,
+                &state,
+                &q,
+                &pc,
+                &running_writers,
+                &running_totals,
+                "agy/gemini-4-neon",
+                "",
+                false,
+                &cfg,
+                now_ep,
+            );
+            let chosen = dec.selected_id.clone().expect("must pick an account");
+            if dec.pointer_changed {
+                pc.insert(QuotaPool::Gemini, chosen.clone());
+                assert!(
+                    dec.reason.contains("并发负载均衡"),
+                    "step {step} switch reason should report concurrency load balancing: {}",
+                    dec.reason
+                );
+            }
+            *running_writers.entry((chosen.clone(), QuotaPool::Gemini)).or_default() += 1;
+            *running_totals.entry(chosen).or_default() += 1;
+
+            let mut dist = vec![
+                running_totals.get("acct-a").copied().unwrap_or(0),
+                running_totals.get("acct-b").copied().unwrap_or(0),
+                running_totals.get("acct-c").copied().unwrap_or(0),
+            ];
+            dist.sort();
+            assert_eq!(&dist, want_dist, "step {step} distribution mismatch: {running_totals:?}");
+        }
+        assert_eq!(running_totals.get("acct-a"), Some(&2));
+        assert_eq!(running_totals.get("acct-b"), Some(&2));
+        assert_eq!(running_totals.get("acct-c"), Some(&2));
+    }
+
+    #[test]
+    fn load_balance_counts_scout_and_review_roles_across_all_pools() {
+        let (base, root, _, _, state) = setup_three_test_slots();
+        let now_ep = iso_epoch("2026-11-27T10:00:00Z").unwrap();
+        let cfg = enabled_cfg();
+        let q = mk_three_pool_quota(
+            now_ep,
+            (100.0, 100.0),
+            (100.0, 100.0),
+            (100.0, 100.0),
+            "2026-11-27T15:00:00Z",
+        );
+
+        let runs_root = base.path.join("runs");
+        let make_run = |name: &str, meta: Value, review_json: Option<Value>, marker: Option<&str>| {
+            let dir = runs_root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            write_json(dir.join("meta.json"), &meta).unwrap();
+            if let Some(rv) = review_json {
+                write_json(dir.join("review.json"), &rv).unwrap();
+            }
+            if let Some(m) = marker {
+                fs::write(dir.join(m), "").unwrap();
+            }
+            dir
+        };
+
+        // 1. Read-only scout on acct-a (Gemini pool) -> NOT a writer, MUST count in running_totals!
+        let r_scout = make_run(
+            "run-scout",
+            json!({"model": "agy/gemini-4-neon", "mode": "read", "agyAccount": "acct-a"}),
+            None,
+            None,
+        );
+        // 2. Write run in reviewing phase: author was acct-a, active reviewer is acct-b -> MUST count acct-b, NOT acct-a!
+        let r_reviewing = make_run(
+            "run-reviewing",
+            json!({"model": "agy/gemini-4-neon", "mode": "write", "agyAccount": "acct-a", "reviewAgyAccount": "acct-b"}),
+            Some(json!({"status": "reviewing"})),
+            None,
+        );
+        // 3. Unknown-pool agy read-only review on acct-a -> MUST count acct-a!
+        let r_unknown = make_run(
+            "run-unknown-pool",
+            json!({"model": "agy/mystery-v1", "mode": "read", "agyAccount": "acct-a"}),
+            None,
+            None,
+        );
+        // 4. Waiting and scouting runs -> MUST be excluded.
+        let r_waiting = make_run(
+            "run-waiting",
+            json!({"model": "agy/gemini-4-neon", "mode": "write", "agyAccount": "acct-c"}),
+            None,
+            Some(".waiting"),
+        );
+        let r_scouting = make_run(
+            "run-scouting",
+            json!({"model": "agy/gemini-4-neon", "mode": "write", "agyAccount": "acct-c"}),
+            None,
+            Some(".scouting"),
+        );
+        // 5. Non-agy pi run -> MUST be excluded.
+        let r_pi = make_run(
+            "run-pi",
+            json!({"model": "openai-codex/gpt-5", "agent": "pi", "mode": "write", "agyAccount": "acct-c"}),
+            None,
+            None,
+        );
+
+        let all_runs = vec![r_scout.clone(), r_reviewing, r_unknown, r_waiting, r_scouting, r_pi];
+        let totals = count_running_totals_in(&all_runs, None);
+        assert_eq!(totals.get("acct-a"), Some(&2), "scout + unknown-pool agy on acct-a: {totals:?}");
+        assert_eq!(totals.get("acct-b"), Some(&1), "active reviewer on acct-b: {totals:?}");
+        assert_eq!(totals.get("acct-c"), None, "waiting/scouting/pi excluded: {totals:?}");
+
+        // Excluding r_scout drops acct-a from 2 to 1.
+        let totals_ex = count_running_totals_in(&all_runs, Some(&r_scout));
+        assert_eq!(totals_ex.get("acct-a"), Some(&1));
+
+        // Even with EMPTY running_writers (pure scout/review workload), selector spreads to idle acct-c!
+        let mut pc = BTreeMap::new();
+        pc.insert(QuotaPool::Gemini, "acct-a".to_string());
+        let dec = select_account_for_new_session_with_totals_in(
+            &root,
+            &state,
+            &q,
+            &pc,
+            &BTreeMap::new(),
+            &totals,
+            "agy/gemini-4-neon",
+            "",
+            false,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(dec.selected_id.as_deref(), Some("acct-c"));
+        assert!(dec.pointer_changed);
+        assert!(dec.reason.contains("并发负载均衡"), "reason={}", dec.reason);
+    }
+
+    #[test]
+    fn load_balance_same_concurrency_green_quota_hysteresis_15pct() {
+        let (_base, root, _, _, state) = setup_three_test_slots();
+        let now_ep = iso_epoch("2026-11-27T10:00:00Z").unwrap();
+        let cfg = enabled_cfg();
+        let mut pc = BTreeMap::new();
+        pc.insert(QuotaPool::Gemini, "acct-a".to_string());
+
+        // 1. Equal concurrency (0, 0, 0), 5h gap = 10% (< 15%) -> stays on acct-a (no ping-pong).
+        let q_small_gap = mk_three_pool_quota(
+            now_ep,
+            (80.0, 80.0),
+            (90.0, 95.0),
+            (89.0, 99.0),
+            "2026-11-27T15:00:00Z",
+        );
+        let d_stay = select_account_for_new_session_with_totals_in(
+            &root,
+            &state,
+            &q_small_gap,
+            &pc,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            "agy/gemini-4-neon",
+            "",
+            false,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(d_stay.selected_id.as_deref(), Some("acct-a"));
+        assert!(!d_stay.pointer_changed);
+        assert!(d_stay.switched.is_none());
+
+        // 2. Equal concurrency (0, 0, 0), 5h gap = 23% (77% vs 100% >= 15%) -> switches to acct-c (highest 5h, then 7d).
+        let q_big_gap = mk_three_pool_quota(
+            now_ep,
+            (77.0, 80.0),
+            (100.0, 85.0),
+            (100.0, 95.0),
+            "2026-11-27T15:00:00Z",
+        );
+        let d_switch = select_account_for_new_session_with_totals_in(
+            &root,
+            &state,
+            &q_big_gap,
+            &pc,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            "agy/gemini-4-neon",
+            "",
+            false,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(d_switch.selected_id.as_deref(), Some("acct-c"));
+        assert!(d_switch.pointer_changed);
+        assert!(d_switch.reason.contains("额度均衡"), "reason={}", d_switch.reason);
+        assert!(d_switch.reason.contains("23%"), "reason={}", d_switch.reason);
+
+        // 3. Equal concurrency (1, 1, 2): acct-c has higher load (2 > 1) so must NOT be picked;
+        //    acct-b has same load (1 == 1) and 95% >= 77% + 15% -> switches to acct-b.
+        let mut totals = BTreeMap::new();
+        totals.insert("acct-a".to_string(), 1);
+        totals.insert("acct-b".to_string(), 1);
+        totals.insert("acct-c".to_string(), 2);
+        let q_tie_load = mk_three_pool_quota(
+            now_ep,
+            (77.0, 80.0),
+            (95.0, 80.0),
+            (100.0, 100.0),
+            "2026-11-27T15:00:00Z",
+        );
+        let d_same_load = select_account_for_new_session_with_totals_in(
+            &root,
+            &state,
+            &q_tie_load,
+            &pc,
+            &BTreeMap::new(),
+            &totals,
+            "agy/gemini-4-neon",
+            "",
+            false,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(d_same_load.selected_id.as_deref(), Some("acct-b"));
+        assert!(d_same_load.pointer_changed);
+        assert!(d_same_load.reason.contains("额度均衡"), "reason={}", d_same_load.reason);
+    }
+
+    #[test]
+    fn load_balance_never_downgrades_green_to_idle_yellow() {
+        let (_base, root, _, _, state) = setup_three_test_slots();
+        let now_ep = iso_epoch("2026-11-27T10:00:00Z").unwrap();
+        let cfg = enabled_cfg();
+
+        // acct-a is Green (80%/80%) with 3 running; acct-b & acct-c are Yellow (20%/80%) with 0 running.
+        // MUST stay on Green acct-a; never downgrade to Yellow just to reduce concurrency!
+        let q_one_green = mk_three_pool_quota(
+            now_ep,
+            (80.0, 80.0),
+            (20.0, 80.0),
+            (25.0, 90.0),
+            "2026-11-27T15:00:00Z",
+        );
+        let mut pc = BTreeMap::new();
+        pc.insert(QuotaPool::Gemini, "acct-a".to_string());
+        let mut totals = BTreeMap::new();
+        totals.insert("acct-a".to_string(), 3);
+        let d_keep_green = select_account_for_new_session_with_totals_in(
+            &root,
+            &state,
+            &q_one_green,
+            &pc,
+            &BTreeMap::new(),
+            &totals,
+            "agy/gemini-4-neon",
+            "",
+            false,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(d_keep_green.selected_id.as_deref(), Some("acct-a"));
+        assert!(!d_keep_green.pointer_changed);
+        assert!(d_keep_green.switched.is_none());
+
+        // Reverse: acct-a is Yellow (20%/80%, running=0); acct-b is Green (90%/90%, running=2);
+        // acct-c is Green (70%/70%, running=0). Level 1 upgrades to Green and picks lowest running (acct-c)!
+        let q_two_green = mk_three_pool_quota(
+            now_ep,
+            (20.0, 80.0),
+            (90.0, 90.0),
+            (70.0, 70.0),
+            "2026-11-27T15:00:00Z",
+        );
+        let mut totals_rev = BTreeMap::new();
+        totals_rev.insert("acct-b".to_string(), 2);
+        let d_upgrade = select_account_for_new_session_with_totals_in(
+            &root,
+            &state,
+            &q_two_green,
+            &pc,
+            &BTreeMap::new(),
+            &totals_rev,
+            "agy/gemini-4-neon",
+            "",
+            false,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(d_upgrade.selected_id.as_deref(), Some("acct-c"));
+        assert!(d_upgrade.pointer_changed);
+        assert!(d_upgrade.reason.contains("跨档切换"), "reason={}", d_upgrade.reason);
+    }
+
+    #[test]
+    fn load_balance_sticky_pinned_and_fixed_mode_unaffected() {
+        let (_base, root, real_home, real_cfg, mut state) = setup_two_test_slots();
+        let now_ep = iso_epoch("2026-11-27T10:00:00Z").unwrap();
+        let cfg = enabled_cfg();
+        let q = mk_pool_quota(now_ep, (60.0, 80.0), (100.0, 100.0), "2026-11-27T15:00:00Z");
+
+        let mut pc = BTreeMap::new();
+        pc.insert(QuotaPool::Gemini, "acct-a".to_string());
+        let mut totals = BTreeMap::new();
+        totals.insert("acct-a".to_string(), 5);
+
+        // 1. Pinned (`reply` / rework sticky) session in auto mode stays 100% on acct-a.
+        {
+            let _lock = acquire_accounts_lock(&root).unwrap();
+            let (prep, ptr_upd) = AgyCredOverlay::prepare_for_session_locked(
+                &root,
+                &real_home,
+                &real_cfg,
+                Some("acct-a"),
+                None,
+                "agy/gemini-4-neon",
+                "",
+                true,
+                &cfg,
+                &q,
+                &pc,
+                &BTreeMap::new(),
+                &totals,
+                now_ep,
+            )
+            .unwrap();
+            assert_eq!(prep.account_id.as_deref(), Some("acct-a"));
+            assert!(prep.switched.is_none());
+            assert!(ptr_upd.is_none());
+        }
+
+        // 2. Fixed mode (`use acct-a`) stays 100% on acct-a regardless of concurrency or quota gap.
+        state["mode"] = json!("fixed");
+        save_state(&root, &state).unwrap();
+        let d_fixed = select_account_for_new_session_with_totals_in(
+            &root,
+            &state,
+            &q,
+            &pc,
+            &BTreeMap::new(),
+            &totals,
+            "agy/gemini-4-neon",
+            "",
+            false,
+            &cfg,
+            now_ep,
+        );
+        assert_eq!(d_fixed.selected_id.as_deref(), Some("acct-a"));
+        assert!(!d_fixed.pointer_changed);
+        assert!(d_fixed.switched.is_none());
+    }
+
+    #[test]
+    fn load_balance_unknown_model_pool_prefers_lower_concurrency_without_mutating_pointer() {
+        let (_base, root, _, _, state) = setup_three_test_slots();
+        let now_ep = iso_epoch("2026-11-27T10:00:00Z").unwrap();
+        let cfg = enabled_cfg();
+        // acct-a & acct-c are non-0%; acct-b has a 0% entry.
+        let q = mk_three_pool_quota(
+            now_ep,
+            (80.0, 80.0),
+            (0.0, 80.0),
+            (80.0, 80.0),
+            "2026-11-27T15:00:00Z",
+        );
+        let mut totals = BTreeMap::new();
+        totals.insert("acct-a".to_string(), 2);
+        totals.insert("acct-c".to_string(), 1);
+        let dec = select_account_for_new_session_with_totals_in(
+            &root,
+            &state,
+            &q,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &totals,
+            "agy/mystery-v1",
+            "",
+            false,
+            &cfg,
+            now_ep,
+        );
+        // Must skip 0% acct-b and load-balance to lower-running non-0% acct-c without changing poolCurrent.
+        assert_eq!(dec.selected_id.as_deref(), Some("acct-c"));
+        assert!(!dec.pointer_changed);
+        assert_eq!(dec.pool, None);
+        assert!(dec.switched.is_some());
+        assert!(dec.reason.contains("未知模型池并发负载均衡"), "reason={}", dec.reason);
     }
 
     #[test]

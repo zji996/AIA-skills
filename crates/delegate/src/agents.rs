@@ -2055,13 +2055,15 @@ pub fn run_agent_cancellable(
                 }
             }
         };
-        let prep = crate::agy_accounts::AgyCredOverlay::prepare_for_session_with_opts(
+        let exclude_run_dir = meta_path.parent().unwrap_or(run);
+        let prep = crate::agy_accounts::AgyCredOverlay::prepare_for_session_with_pin_target(
             pinned_id.as_deref(),
             s(meta, "model"),
             s(meta, "thinking"),
             true,
             preferred_acct,
-            Some(run),
+            Some(exclude_run_dir),
+            Some((meta_path.as_path(), pin_key)),
         )?;
         let sticky_missing = if !preserve_switch
             && !is_reviewer

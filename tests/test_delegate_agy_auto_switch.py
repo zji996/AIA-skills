@@ -130,7 +130,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
                 p.unlink()
         agy.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
+            "import fcntl, json, os, sys\n"
             "from pathlib import Path\n"
             "argv = sys.argv[1:]\n"
             "if '--version' in argv or '--help' in argv:\n"
@@ -150,8 +150,15 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
             "if not os.environ.get('DELEGATE_RUN_DIR'):\n"
             "    sys.exit(0)\n"
             f"counter = Path({str(counter_file)!r})\n"
-            "call_idx = int(counter.read_text()) + 1 if counter.exists() else 1\n"
-            "counter.write_text(str(call_idx))\n"
+            "with open(counter, 'a+', encoding='utf-8') as cf:\n"
+            "    fcntl.flock(cf.fileno(), fcntl.LOCK_EX)\n"
+            "    cf.seek(0)\n"
+            "    raw_cnt = cf.read().strip()\n"
+            "    call_idx = int(raw_cnt) + 1 if raw_cnt else 1\n"
+            "    cf.seek(0)\n"
+            "    cf.truncate()\n"
+            "    cf.write(str(call_idx))\n"
+            "    cf.flush()\n"
             "raw_in = sys.stdin.readline()\n"
             "msg = json.loads(raw_in.strip().splitlines()[-1]) if raw_in.strip() else {}\n"
             "content = msg.get('message', {}).get('content', '')\n"
@@ -868,7 +875,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
             "    emit_agy('fallback fresh done on gamma', cid='conv-gamma')\n"
         )
         self._write_three_account_quota_cache(
-            alpha_gem=(80.0, 80.0), beta_gem=(95.0, 95.0), gamma_gem=(85.0, 85.0)
+            alpha_gem=(85.0, 85.0), beta_gem=(95.0, 95.0), gamma_gem=(90.0, 90.0)
         )
         started = self.cli(
             "start", "--workdir", str(repo), "--worktree", "--no-scout", "--accept", "true",
@@ -1094,6 +1101,85 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         gc_res = self.cli("_gc-worker")
         self.assertEqual(gc_res.returncode, 0, gc_res.stderr)
         self.assertFalse(gc_orphan.exists(), "_gc-worker must sweep orphan delegate-agy-home-* dirs")
+
+    def test_auto_mode_spreads_three_concurrent_runs_across_three_green_accounts_and_preserves_reply_stickiness(self):
+        """Three simultaneous new runs in auto mode spread evenly across alpha/beta/gamma, while reply stays sticky."""
+        self._seed_three_accounts()
+        self._enable_auto_mode()
+        repo = self.repo({"src/app.txt": "v0\n"})
+        self._write_three_account_quota_cache(
+            alpha_gem=(100.0, 100.0), beta_gem=(100.0, 100.0), gamma_gem=(100.0, 100.0)
+        )
+
+        # CLI `list` and `status` surface multi-account concurrency load balancing for `auto`.
+        list_out = self._run_raw("agy", "account", "list").stdout
+        self.assertIn("并发均衡", list_out)
+        status_out = self._run_raw("agy", "account", "status").stdout
+        self.assertIn("多号并发负载均衡", status_out)
+
+        gate = self.work / "lb-gate.flag"
+        started_dir = self.work / "lb-started"
+        started_dir.mkdir(parents=True, exist_ok=True)
+        self._install_scripted_agy(
+            "import time\n"
+            f"started_dir = Path({str(started_dir)!r})\n"
+            f"gate = Path({str(gate)!r})\n"
+            "acct = os.environ.get('DELEGATE_AGY_ACCOUNT', '')\n"
+            "run_name = Path(os.environ['DELEGATE_RUN_DIR']).name\n"
+            "if not gate.exists():\n"
+            "    (started_dir / f'{run_name}-{acct}').write_text(acct, encoding='utf-8')\n"
+            "    while not gate.exists():\n"
+            "        time.sleep(0.05)\n"
+            "emit_agy(f'done on {acct}', cid=f'conv-lb-{run_name}')\n"
+        )
+
+        # Launch 3 concurrent read-only scout runs (verifying non-writers are also load-balanced).
+        run_ids = []
+        run_dirs = []
+        for idx in range(3):
+            res = self.cli(
+                "start", "--workdir", str(repo), "--tier", "scout", "--read-only",
+                f"concurrent scout {idx}",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            rid = self._parse_run_id(res.stdout)
+            run_ids.append(rid)
+            run_dirs.append(Path(self.env["DELEGATE_RUNS"]) / rid)
+
+        self.until(
+            lambda: len(list(started_dir.iterdir())) == 3,
+            f"all 3 concurrent scouts should start; saw {list(started_dir.iterdir())}",
+            timeout=25.0,
+        )
+        gate.write_text("go", encoding="utf-8")
+        for rdir in run_dirs:
+            self.until(lambda d=rdir: (d / "summary.json").is_file(), f"{rdir.name} settles", timeout=25.0)
+
+        assigned = [json.loads((d / "meta.json").read_text(encoding="utf-8")).get("agyAccount") for d in run_dirs]
+        self.assertEqual(
+            sorted(assigned),
+            ["alpha", "beta", "gamma"],
+            f"3 concurrent scouts must spread 1-1-1 across all 3 green accounts, got {assigned}",
+        )
+
+        # Verify sticky reply on run 0 stays on its original account even if beta/gamma have 100% and alpha has 60%.
+        orig_acct = assigned[0]
+        self._write_three_account_quota_cache(
+            alpha_gem=(60.0, 80.0) if orig_acct == "alpha" else (100.0, 100.0),
+            beta_gem=(60.0, 80.0) if orig_acct == "beta" else (100.0, 100.0),
+            gamma_gem=(60.0, 80.0) if orig_acct == "gamma" else (100.0, 100.0),
+        )
+        rep = self.cli("reply", run_ids[0], "follow-up must stay sticky")
+        self.assertEqual(rep.returncode, 0, rep.stderr + rep.stdout)
+        rep_id = self._parse_run_id(rep.stdout)
+        rep_dir = Path(self.env["DELEGATE_RUNS"]) / rep_id
+        self.until(lambda: (rep_dir / "summary.json").is_file(), "sticky reply settles", timeout=25.0)
+        rep_meta = json.loads((rep_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            rep_meta.get("agyAccount"),
+            orig_acct,
+            f"sticky reply must keep original account {orig_acct}, got {rep_meta.get('agyAccount')}",
+        )
 
 
 if __name__ == "__main__":
