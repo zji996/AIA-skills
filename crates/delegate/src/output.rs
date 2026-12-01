@@ -1205,6 +1205,9 @@ pub fn human_detail(run: &Path, status: &Value) -> String {
     {
         lines.push(format!("  {line}"));
     }
+    if b(status, "agy404AutoRecovered") {
+        lines.push("  上游 404 自动续跑：已原地新会话恢复 1 次".to_string());
+    }
     if b(&meta, "netBaseRebased") && !s(&meta, "netBase").is_empty() {
         let sha = s(&meta, "netBase");
         lines.push(format!("  netBase: {}", &sha[..sha.len().min(7)]));

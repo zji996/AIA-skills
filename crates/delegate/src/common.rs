@@ -460,10 +460,11 @@ mod test_isolation {
     #[derive(Default)]
     struct Overrides {
         state: Option<PathBuf>,
+        config: Option<PathBuf>,
     }
 
     thread_local! {
-        static OVERRIDES: RefCell<Overrides> = const { RefCell::new(Overrides { state: None }) };
+        static OVERRIDES: RefCell<Overrides> = const { RefCell::new(Overrides { state: None, config: None }) };
     }
 
     fn normalize_lexical(path: &Path) -> PathBuf {
@@ -605,7 +606,9 @@ mod test_isolation {
     }
 
     pub(super) fn resolve_config_dir() -> PathBuf {
-        let path = test_dirs().config.clone();
+        let path = OVERRIDES
+            .with(|o| o.borrow().config.clone())
+            .unwrap_or_else(|| test_dirs().config.clone());
         assert_isolated("config_dir", &path);
         path
     }
@@ -638,10 +641,27 @@ mod test_isolation {
         let prev = OVERRIDES.with(|o| o.borrow_mut().state.replace(dir));
         TestStateDirGuard { prev }
     }
+
+    pub struct TestConfigDirGuard {
+        prev: Option<PathBuf>,
+    }
+
+    impl Drop for TestConfigDirGuard {
+        fn drop(&mut self) {
+            OVERRIDES.with(|o| {
+                o.borrow_mut().config = self.prev.take();
+            });
+        }
+    }
+
+    pub fn override_test_config_dir(dir: PathBuf) -> TestConfigDirGuard {
+        let prev = OVERRIDES.with(|o| o.borrow_mut().config.replace(dir));
+        TestConfigDirGuard { prev }
+    }
 }
 
 #[cfg(test)]
-pub use test_isolation::override_test_state_dir;
+pub use test_isolation::{override_test_config_dir, override_test_state_dir};
 
 pub fn home() -> PathBuf {
     #[cfg(test)]

@@ -1371,6 +1371,12 @@ fn status_with_opts_and_work(
             out[key] = meta[key].clone();
         }
     }
+    if b(&meta, "agy404AutoRecovered") {
+        out["agy404AutoRecovered"] = json!(true);
+        if meta["agy404AutoRecovery"].is_object() {
+            out["agy404AutoRecovery"] = meta["agy404AutoRecovery"].clone();
+        }
+    }
     let review_doc = {
         let f = json(run.join("review.json"));
         if f.is_object() {
@@ -1462,6 +1468,8 @@ fn status_with_opts_and_work(
             "agyAccount",
             "agyAccountSwitch",
             "reviewAgyAccountSwitch",
+            "agy404AutoRecovered",
+            "agy404AutoRecovery",
             "cleanup",
             "warnings",
             "warning",

@@ -5940,6 +5940,14 @@ pub fn run_accept_and_review(
             holder.clone(),
             grace.clone(),
         );
+        (author_verdict, author_answer, next_attempts) = supervise::try_agy_404_auto_retry(
+            meta,
+            run,
+            (author_verdict, author_answer, next_attempts),
+            Some(&verdict_file),
+            holder.clone(),
+            grace.clone(),
+        );
         (author_verdict, author_answer, next_attempts) = supervise::resume_stalled(
             &author_next,
             run,

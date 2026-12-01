@@ -5457,6 +5457,154 @@ pub fn attempt_quota_exhausted_error(run: &Path, attempt: i64) -> Option<String>
     None
 }
 
+fn has_ascii_token(lower: &str, token: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == token)
+}
+
+/// Unified fail-closed exclusion check for `agy` 404 auto-retry: returns true for auth failures
+/// (`401`/`403`), quota/rate limits (`429`), and model-missing errors.
+fn is_agy_404_excluded_error(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    is_auth_failure_error(&lower)
+        || has_ascii_token(&lower, "403")
+        || lower.contains("forbidden")
+        || lower.contains("permission_denied")
+        || lower.contains("permission denied")
+        || is_quota_exhausted_error(&lower)
+        || has_ascii_token(&lower, "429")
+        || lower.contains("resource_exhausted")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || is_unrecognized_model_error(&lower)
+        || lower.contains("model not found")
+        || lower.contains("no such model")
+        || lower.contains("unknown model")
+        || lower.contains("unsupported model")
+}
+
+fn is_generic_turn_error_placeholder(detail: &str) -> bool {
+    matches!(
+        detail.trim().to_ascii_lowercase().as_str(),
+        "" | "error" | "failed" | "unknown"
+    )
+}
+
+/// Strictly detect transient upstream `agy` server `NOT_FOUND (code 404)` entity-not-found errors
+/// (fail-closed per P7):
+/// - Matches `NOT_FOUND (code 404)` or `AGY_ERROR` payloads with `"status":"NOT_FOUND"` and
+///   `"error_code":404`.
+/// - Explicitly excludes auth failures (`401`/`403`), quota/rate limits (`429`), model-missing
+///   errors, and ordinary/generic `404` text.
+pub fn is_agy_entity_not_found_404_error(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_agy_404_excluded_error(&lower) {
+        return false;
+    }
+    if lower.contains("not_found (code 404)") {
+        return true;
+    }
+    if let Some(pos) = lower.find("agy_error") {
+        let rest = &trimmed[pos..];
+        if let Some(brace) = rest.find('{') {
+            let candidate = &rest[brace..];
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(candidate) {
+                let status_ok = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|st| st.eq_ignore_ascii_case("NOT_FOUND"));
+                let code_ok = obj.get("error_code").and_then(Value::as_i64) == Some(404);
+                if status_ok && code_ok {
+                    return true;
+                }
+            }
+        }
+        // Fallback for `AGY_ERROR: {...}` truncated by event clipping.
+        let compact: String = lower[pos..]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let has_status = compact.contains("\"status\":\"not_found\"");
+        let has_code = compact.contains("\"error_code\":404,")
+            || compact.contains("\"error_code\":404}")
+            || compact.ends_with("\"error_code\":404");
+        if has_status && has_code {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspect `run/events.jsonl` (for `attempt`) and `run/stderr.log` tail to determine whether the
+/// attempt ended due to an upstream `agy` `NOT_FOUND (code 404)` error (fail-closed per P7).
+pub fn attempt_agy_404_error(run: &Path, attempt: i64) -> Option<String> {
+    let evs = crate::runs::events(run);
+    let mut saw_attempt = false;
+    for ev in evs.iter().rev() {
+        if ev.get("attempt").and_then(Value::as_i64) == Some(attempt) {
+            saw_attempt = true;
+            if s(ev, "e") == "turn_error" {
+                let detail = s(ev, "detail");
+                if is_agy_entity_not_found_404_error(detail) {
+                    return Some(clip(detail.trim(), 300));
+                }
+                if is_agy_404_excluded_error(detail)
+                    || !is_generic_turn_error_placeholder(detail)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    if !saw_attempt {
+        if let Some(ev) = evs.iter().rev().find(|ev| s(ev, "e") == "turn_error") {
+            let detail = s(ev, "detail");
+            if is_agy_entity_not_found_404_error(detail) {
+                return Some(clip(detail.trim(), 300));
+            }
+            if is_agy_404_excluded_error(detail)
+                || !is_generic_turn_error_placeholder(detail)
+            {
+                return None;
+            }
+        }
+    }
+    let stderr_txt = read(run.join("stderr.log"));
+    let tail_lines: Vec<&str> = stderr_txt
+        .lines()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let tail = tail_lines.join("\n");
+    // Fail-closed: if ANY excluded error (401/403/429/quota/model-missing) appears in the
+    // stderr tail, never skip past it to match an older 404 line.
+    if is_agy_404_excluded_error(&tail) {
+        return None;
+    }
+    if let Some(line) = tail_lines
+        .iter()
+        .rev()
+        .find(|line| is_agy_entity_not_found_404_error(line))
+    {
+        return Some(clip(line.trim(), 300));
+    }
+    if is_agy_entity_not_found_404_error(&tail) {
+        return Some(clip(tail.trim(), 300));
+    }
+    None
+}
+
 const MODEL_CATALOG_TTL_SECS: i64 = 8 * 3600;
 const MODEL_CATALOG_FAILURE_BACKOFF_SECS: i64 = 5 * 60;
 
@@ -15984,5 +16132,172 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
         .unwrap();
         assert!(healed["accounts"]["guimondbuchinsky"].get("authFailedEpoch").is_none());
         assert!(detect_auth_failures_in(&state_root).is_empty());
+    }
+
+    #[test]
+    fn agy_404_error_detector_matches_strictly_and_excludes_non_404_errors() {
+        assert!(is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404,"code_kind":"http","retryable":false}"#
+        ));
+        assert!(is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"status": "NOT_FOUND", "error_code": 404, "short_error": "Requested entity was not found."}"#
+        ));
+        assert!(is_agy_entity_not_found_404_error(
+            "NOT_FOUND (code 404): Requested entity was not found."
+        ));
+        // Clipped JSON without closing brace still matches when both fields are intact.
+        assert!(is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"status":"NOT_FOUND","error_code":404,"short_error":"Requested entity..."#
+        ));
+
+        // Strict fail-closed exclusions:
+        assert!(!is_agy_entity_not_found_404_error(""));
+        assert!(!is_agy_entity_not_found_404_error("HTTP 404 Not Found"));
+        assert!(!is_agy_entity_not_found_404_error("Error 404: file not found"));
+        assert!(!is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"short_error":"UNAUTHENTICATED (code 401): Expected OAuth 2 access token","status":"UNAUTHENTICATED","error_code":401}"#
+        ));
+        assert!(!is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"short_error":"PERMISSION_DENIED (code 403): Forbidden","status":"PERMISSION_DENIED","error_code":403}"#
+        ));
+        assert!(!is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached.","status":"RESOURCE_EXHAUSTED","error_code":429}"#
+        ));
+        assert!(!is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Model not found","status":"NOT_FOUND","error_code":404}"#
+        ));
+        assert!(!is_agy_entity_not_found_404_error(
+            "Invalid model selection: gemini-foo is not recognized as a known model"
+        ));
+        assert!(!is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"status":"NOT_FOUND","error_code":500}"#
+        ));
+        assert!(!is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"status":"INTERNAL","error_code":404}"#
+        ));
+        assert!(!is_agy_entity_not_found_404_error(
+            r#"AGY_ERROR: {"status":"NOT_FOUND","error_code":4040}"#
+        ));
+        assert!(!is_agy_entity_not_found_404_error("connection reset by peer"));
+    }
+
+    #[test]
+    fn attempt_agy_404_error_checks_events_and_stderr_safely() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-agy-404-attempt-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Detected via turn_error in events.jsonl for the matching attempt.
+        write(
+            base.join("events.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "e": "turn_error",
+                    "attempt": 1,
+                    "detail": r#"AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404}"#
+                })
+            ),
+        )
+        .unwrap();
+        let hit = attempt_agy_404_error(&base, 1).expect("attempt 1 404 hit");
+        assert!(hit.contains("NOT_FOUND"), "{hit}");
+
+        // 2. Any explicit non-404 turn_error (401, 403, transient 429, 500, network) must
+        // fail-closed and NEVER fall through to a stale 404 in stderr.log.
+        write(
+            base.join("stderr.log"),
+            "NOT_FOUND (code 404): Requested entity was not found.\n",
+        )
+        .unwrap();
+        for (att, detail) in [
+            (
+                2i64,
+                r#"AGY_ERROR: {"short_error":"UNAUTHENTICATED (code 401)","status":"UNAUTHENTICATED","error_code":401}"#,
+            ),
+            (
+                3i64,
+                r#"AGY_ERROR: {"short_error":"PERMISSION_DENIED (code 403): Forbidden","status":"PERMISSION_DENIED","error_code":403}"#,
+            ),
+            (
+                4i64,
+                r#"AGY_ERROR: {"short_error":"Too Many Requests (code 429): rate limit exceeded","status":"TOO_MANY_REQUESTS","error_code":429}"#,
+            ),
+            (5i64, "INTERNAL (code 500): upstream service error"),
+            (6i64, "connection reset by peer"),
+        ] {
+            append(
+                base.join("events.jsonl"),
+                &format!(
+                    "{}\n",
+                    json!({
+                        "e": "turn_error",
+                        "attempt": att,
+                        "detail": detail,
+                    })
+                ),
+            )
+            .unwrap();
+            assert!(
+                attempt_agy_404_error(&base, att).is_none(),
+                "attempt {att} ({detail}) must fail-closed despite stale 404 in stderr.log"
+            );
+        }
+
+        // 3. Generic placeholder turn_error ("ERROR") may still fall back to clean stderr.log 404.
+        append(
+            base.join("events.jsonl"),
+            &format!(
+                "{}\n",
+                json!({
+                    "e": "turn_error",
+                    "attempt": 7,
+                    "detail": "ERROR",
+                })
+            ),
+        )
+        .unwrap();
+        let hit_placeholder =
+            attempt_agy_404_error(&base, 7).expect("placeholder ERROR falls back to clean stderr 404");
+        assert!(hit_placeholder.contains("NOT_FOUND (code 404)"), "{hit_placeholder}");
+
+        // 4. Stderr-only 404 (no turn_error for attempt) is detected.
+        let base2 = base.join("stderr-only");
+        fs::create_dir_all(&base2).unwrap();
+        write(
+            base2.join("stderr.log"),
+            "some preamble\nAGY_ERROR: {\"short_error\":\"NOT_FOUND (code 404): Requested entity was not found.\",\"status\":\"NOT_FOUND\",\"error_code\":404}\n",
+        )
+        .unwrap();
+        let hit2 = attempt_agy_404_error(&base2, 1).expect("stderr 404 hit");
+        assert!(hit2.contains("NOT_FOUND (code 404)"), "{hit2}");
+
+        // 5. Stderr tail with an older 404 followed by 401 / 403 / 429 / model-missing must
+        // fail-closed (never skip past the excluded error to match the earlier 404 line).
+        for (tag, trailing_err) in [
+            ("401", r#"AGY_ERROR: {"short_error":"UNAUTHENTICATED (code 401)","status":"UNAUTHENTICATED","error_code":401}"#),
+            ("403", r#"AGY_ERROR: {"short_error":"PERMISSION_DENIED (code 403): Forbidden","status":"PERMISSION_DENIED","error_code":403}"#),
+            ("429", "HTTP 429 Too Many Requests: rate limit exceeded"),
+            ("model-missing", "Model not found: gemini-unknown"),
+        ] {
+            let mixed = base.join(format!("stderr-mixed-{tag}"));
+            fs::create_dir_all(&mixed).unwrap();
+            write(
+                mixed.join("stderr.log"),
+                format!(
+                    "NOT_FOUND (code 404): Requested entity was not found.\n{trailing_err}\n"
+                ),
+            )
+            .unwrap();
+            assert!(
+                attempt_agy_404_error(&mixed, 1).is_none(),
+                "stderr tail with earlier 404 + trailing {tag} must fail-closed"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

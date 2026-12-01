@@ -2166,6 +2166,7 @@ pub fn run_agent_cancellable(
                             disk[switch_key] = sw_obj;
                             dirty = true;
                         } else if (fresh_agy || meta["stickyModelMissing"].is_object())
+                            && !b(meta, "isAgy404Retry")
                             && disk.get(switch_key).is_some()
                         {
                             if let Some(obj) = disk.as_object_mut() {

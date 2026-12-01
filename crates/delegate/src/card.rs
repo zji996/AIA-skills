@@ -4809,6 +4809,9 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
             card_doc[key] = sum[key].clone();
         }
     }
+    if b(meta, "agy404AutoRecovered") || b(sum, "agy404AutoRecovered") {
+        card_doc["agy404AutoRecovered"] = json!(true);
+    }
     Ok(card_doc)
 }
 
@@ -5036,6 +5039,9 @@ pub fn render_card_human(card: &Value) -> String {
         crate::agy_accounts::format_account_switch_line(&card["reviewAgyAccountSwitch"], true)
     {
         out.push(line);
+    }
+    if b(card, "agy404AutoRecovered") {
+        out.push("上游 404 自动续跑：已原地新会话恢复 1 次".to_string());
     }
     if card["scout"].is_object() {
         let sc = &card["scout"];

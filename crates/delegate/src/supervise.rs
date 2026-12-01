@@ -761,6 +761,7 @@ pub(crate) fn continuation_with_file(meta: &Value, run: &Path, prompt_file: &Pat
         obj.remove("freshAgySession");
         obj.remove("preferredAgyAccount");
         obj.remove("stickyModelMissing");
+        obj.remove("isAgy404Retry");
     }
     Some(next)
 }
@@ -1720,6 +1721,174 @@ pub(crate) fn try_agy_model_missing_fresh_retry(
     (v, a, att)
 }
 
+/// Build the fresh-session prompt used when an `agy` attempt fails with an upstream
+/// `NOT_FOUND (code 404)` server error: preserves the original task context first (including
+/// parent brief for sticky continuations, delivered `in_run` appends, and any rework verdict),
+/// and appends a concise continuation notice afterwards.
+pub(crate) fn build_agy_404_retry_prompt(
+    run: &Path,
+    meta: &Value,
+    verdict_file: Option<&Path>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let base_context = if !s(meta, "fork").is_empty() {
+        let composed = build_model_missing_fresh_prompt(run, meta);
+        composed.trim().to_string()
+    } else {
+        read(run.join("prompt.md")).trim().to_string()
+    };
+    if !base_context.is_empty() {
+        sections.push(base_context);
+    }
+
+    let delivered = crate::pending_reply::delivered_in_run_items(run);
+    if !delivered.is_empty() {
+        let mut lines = Vec::new();
+        for item in &delivered {
+            lines.push(format!(
+                "### 追加 #{}（{}）\n\n{}",
+                item.seq,
+                item.queued_at,
+                item.message.trim()
+            ));
+        }
+        if let Some(note) = crate::pending_reply::merge_git_ignored_notes(&delivered) {
+            lines.push(note);
+        }
+        sections.push(format!(
+            "## 运行期间已消费的追加指令（必须一并落实）\n\n{}",
+            lines.join("\n\n")
+        ));
+    }
+
+    if let Some(vf) = verdict_file {
+        let verdict_text = read(vf);
+        if !verdict_text.trim().is_empty() {
+            sections.push(format!(
+                "## 本轮返工审查意见（原文：{}）\n\n{}",
+                vf.display(),
+                verdict_text.trim()
+            ));
+        }
+    }
+
+    let notice = if s(meta, "mode") == "read-only" {
+        "---\n\n\
+         【自动续跑提示】上一次因上游偶发 404（NOT_FOUND）中断，已原地开启新会话续接。\
+         请继续完成上述只读任务并给出完整结论。"
+    } else {
+        "---\n\n\
+         【自动续跑提示】上一次因上游偶发 404（NOT_FOUND）中断，已原地开启新会话续接（当前 worktree 已有未提交改动均保留）。\
+         请先检查当前 worktree 的 `git status` / `git diff` 核对已有改动，在此基础上继续完成剩余工作与验收，不要推翻已完成的正确改动。"
+    };
+    sections.push(notice.to_string());
+
+    format!("{}\n", sections.join("\n\n"))
+}
+
+/// Handle transient upstream `agy` server `NOT_FOUND (code 404)` entity-not-found errors
+/// inside the same supervisor process (STRICTLY at most once per run lifecycle):
+/// - Triggers ONLY when `verdict == "failed"`, `!lane::stopped()`, colleague is `agy`,
+///   not a reviewer, not yet recovered (`!meta["agy404AutoRecovered"]`), and
+///   `attempt_agy_404_error` strictly matches `NOT_FOUND (code 404)` / `AGY_ERROR` 404.
+/// - Persists `agy404AutoRecovered: true` in `meta.json` BEFORE spawning the retry so a 2nd
+///   404 (in the same round or a later rework round) fails immediately without looping.
+/// - Opens a fresh `agy` session in the same worktree (keeping uncommitted changes and the
+///   existing account-selection policy, without reusing the disappeared server session id).
+pub(crate) fn try_agy_404_auto_retry(
+    meta: &mut Value,
+    run: &Path,
+    first: (String, String, i64),
+    verdict_file: Option<&Path>,
+    holder: Arc<AtomicI32>,
+    grace: Arc<Mutex<Option<f64>>>,
+) -> (String, String, i64) {
+    let (verdict, answer, attempts) = first;
+    if verdict != "failed" || lane::stopped() {
+        return (verdict, answer, attempts);
+    }
+    let model = s(meta, "model").to_string();
+    let is_agy = crate::agy::is_agy(&model) || s(meta, "agent") == crate::agy::BIN;
+    if !is_agy || b(meta, "isReviewer") || b(meta, "isExtraReviewer") {
+        return (verdict, answer, attempts);
+    }
+    sync_agy_account_fields(run, meta);
+    if b(meta, "agy404AutoRecovered") || meta["agy404AutoRecovery"].is_object() {
+        return (verdict, answer, attempts);
+    }
+    let Some(err_detail) = crate::agy_accounts::attempt_agy_404_error(run, attempts) else {
+        return (verdict, answer, attempts);
+    };
+
+    let prompt_file = run.join("agy-404-retry-prompt.md");
+    let body = build_agy_404_retry_prompt(run, meta, verdict_file);
+    if write(&prompt_file, body).is_err() {
+        return (verdict, answer, attempts);
+    }
+
+    let mode = s(meta, "mode").to_string();
+    let at = iso();
+    let next_attempt = attempts + 1;
+    let recovery_record = json!({
+        "attempt": attempts,
+        "nextAttempt": next_attempt,
+        "model": model,
+        "error": clip(&err_detail, 200),
+        "at": at,
+    });
+
+    meta["agy404AutoRecovered"] = json!(true);
+    meta["agy404AutoRecovery"] = recovery_record.clone();
+    let mut disk = json(run.join("meta.json"));
+    if disk.is_object() {
+        disk["agy404AutoRecovered"] = json!(true);
+        disk["agy404AutoRecovery"] = recovery_record.clone();
+        let _ = write_json(run.join("meta.json"), &disk);
+    }
+
+    let run_id = crate::events::run_id_for(run, meta);
+    let repo = crate::events::repo_for_meta(meta);
+    let ev_payload = json!({
+        "attempt": attempts,
+        "nextAttempt": next_attempt,
+        "model": model,
+        "mode": mode,
+        "error": clip(&err_detail, 200),
+        "reason": "上游偶发 NOT_FOUND (404)，原地新会话自动续跑（限 1 次）",
+    });
+    let mut run_ev = ev_payload.clone();
+    run_ev["e"] = json!("agy_404_auto_retry");
+    run_ev["run"] = json!(&run_id);
+    log_event(run, run_ev);
+    crate::events::emit(&run_id, &repo, "agy_404_auto_retry", ev_payload);
+
+    let mut next_meta = meta.clone();
+    next_meta["fork"] = Value::Null;
+    next_meta["agentPromptFile"] = json!(prompt_file);
+    next_meta["freshAgySession"] = json!(true);
+    next_meta["isAgy404Retry"] = json!(true);
+    if verdict_file.is_some() {
+        next_meta["isRework"] = json!(true);
+    }
+    if let Some(obj) = next_meta.as_object_mut() {
+        obj.remove("agyAccount");
+        obj.remove("preferredAgyAccount");
+    }
+
+    let (v, a, att) = attempts_from(&next_meta, run, next_attempt, holder.clone(), grace.clone());
+    sync_agy_account_fields(run, meta);
+    let resumed = resume_transient(&next_meta, run, (v, a, att), holder.clone(), grace.clone());
+    let (v, a, att) = resume_stalled(
+        &next_meta,
+        run,
+        (resumed.verdict, resumed.answer, resumed.attempts),
+        holder,
+        grace,
+    );
+    sync_agy_account_fields(run, meta);
+    (v, a, att)
+}
+
 fn sync_agy_account_fields(run: &Path, meta: &mut Value) {
     let disk = json(run.join("meta.json"));
     if !disk.is_object() {
@@ -1730,6 +1899,8 @@ fn sync_agy_account_fields(run: &Path, meta: &mut Value) {
         "agyAccountSwitch",
         "agyHandoff",
         "agyModelFallback",
+        "agy404AutoRecovered",
+        "agy404AutoRecovery",
         "reviewAgyAccount",
         "reviewAgyAccountSwitch",
     ] {
@@ -2839,6 +3010,15 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
             grace.clone(),
         );
         sync_agy_account_fields(run, &mut meta);
+        (verdict, answer, attempts) = try_agy_404_auto_retry(
+            &mut meta,
+            run,
+            (verdict, answer, attempts),
+            None,
+            holder.clone(),
+            grace.clone(),
+        );
+        sync_agy_account_fields(run, &mut meta);
         (verdict, answer, attempts) = resume_stalled(
             &meta,
             run,
@@ -3113,6 +3293,12 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
     for key in ["agyAccountSwitch", "reviewAgyAccountSwitch"] {
         if meta[key].is_object() {
             sum[key] = meta[key].clone();
+        }
+    }
+    if b(&meta, "agy404AutoRecovered") {
+        sum["agy404AutoRecovered"] = json!(true);
+        if meta["agy404AutoRecovery"].is_object() {
+            sum["agy404AutoRecovery"] = meta["agy404AutoRecovery"].clone();
         }
     }
     worktree::capture_final_entries(&meta, run);
@@ -3879,6 +4065,433 @@ mod token_tests {
                 s(&wsum, "error")
             );
             assert!(!s_dir.join(".delivered").exists(), "case {tag} must not touch shared scout");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn seed_test_agy_account(config_root: &Path, state_root: &Path) {
+        let acct_root = config_root.join("agy-accounts");
+        let slot_dir = acct_root.join("acct-a");
+        fs::create_dir_all(&slot_dir).unwrap();
+        write_json(
+            acct_root.join("accounts.json"),
+            &json!({
+                "version": 1,
+                "active": "acct-a",
+                "mode": "fixed",
+                "accounts": {
+                    "acct-a": {
+                        "email": "test@example.com",
+                        "addedAt": "2026-12-01T00:00:00Z",
+                        "loginGen": 1
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        write(
+            slot_dir.join("oauth_creds.json"),
+            r#"{"access_token":"tok","refresh_token":"ref","expiry_date":4102444800000}"#,
+        )
+        .unwrap();
+        write_json(
+            state_root.join("agy-quota.json"),
+            &json!({
+                "version": 1,
+                "accounts": {
+                    "acct-a": {
+                        "modelCatalog": [
+                            {"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}
+                        ],
+                        "modelCatalogUpdatedEpoch": epoch() as i64
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    }
+
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn agy_404_auto_retry_recovers_once_preserves_worktree_and_records_trace() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-agy-404-recover-once-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state_root = base.join("state");
+        let config_root = base.join("config");
+        let run = base.join("run");
+        let wt = base.join("wt");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&config_root).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        let _state_guard = crate::common::override_test_state_dir(state_root.clone());
+        let _config_guard = crate::common::override_test_config_dir(config_root.clone());
+        seed_test_agy_account(&config_root, &state_root);
+
+        // Pre-existing uncommitted edit in worktree must survive intact across 404 auto-retry.
+        write(wt.join("wip.txt"), "keep-me-uncommitted\n").unwrap();
+        write(run.join("prompt.md"), "ORIGINAL_TASK_CONTEXT_404\n").unwrap();
+
+        let count_file = base.join("calls.txt");
+        let args_log = base.join("args.log");
+        let stdin_log = base.join("stdin.log");
+        let mock_bin = base.join("mock-agy.sh");
+        write_exec_script(
+            &mock_bin,
+            &format!(
+                "#!/bin/sh\n\
+                 n=0\n\
+                 [ -f '{cnt}' ] && n=$(cat '{cnt}')\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > '{cnt}'\n\
+                 printf 'CALL=%s ARGS=%s\\n' \"$n\" \"$*\" >> '{alog}'\n\
+                 IFS= read -r first_line || true\n\
+                 printf 'CALL=%s STDIN=%s\\n' \"$n\" \"$first_line\" >> '{slog}'\n\
+                 if [ \"$n\" -eq 1 ]; then\n\
+                   printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-404-old\"}}'\n\
+                   printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-404-old\",\"status\":\"ERROR\",\"error\":\"AGY_ERROR: {{\\\"short_error\\\":\\\"NOT_FOUND (code 404): Requested entity was not found.\\\",\\\"status\\\":\\\"NOT_FOUND\\\",\\\"error_code\\\":404,\\\"code_kind\\\":\\\"http\\\",\\\"retryable\\\":false}}\",\"response\":\"\"}}}}'\n\
+                   exit 1\n\
+                 fi\n\
+                 printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-404-fresh\"}}'\n\
+                 printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-404-fresh\",\"status\":\"SUCCESS\",\"response\":\"Recovered cleanly after 404.\\n\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}}}'\n\
+                 exit 0\n",
+                cnt = count_file.display(),
+                alog = args_log.display(),
+                slog = stdin_log.display(),
+            ),
+        );
+
+        let mut meta = json!({
+            "run": "20261202-030000-agy-404-once",
+            "dir": run,
+            "repo": wt,
+            "workdir": wt,
+            "mode": "write",
+            "agent": "agy",
+            "model": "agy/gemini-4-neon",
+            "thinking": "high",
+            "fork": "conv-404-parent",
+            "agentBin": mock_bin,
+            "noAppend": true,
+            "agyAccountSwitch": {"kind": "auto", "from": "acct-b", "to": "acct-a", "reason": "initial auto"},
+            "timeoutSeconds": 30,
+        });
+        write_json(run.join("meta.json"), &meta).unwrap();
+
+        let holder = Arc::new(AtomicI32::new(0));
+        let grace = Arc::new(Mutex::new(None));
+        let first = attempts_from(&meta, &run, 1, holder.clone(), grace.clone());
+        assert_eq!(first.0, "failed");
+        assert_eq!(first.2, 1);
+
+        let (v, ans, att) =
+            try_agy_404_auto_retry(&mut meta, &run, first, None, holder, grace);
+        assert_eq!(
+            v,
+            "ok",
+            "first 404 should auto-recover once; stderr={} events={}",
+            read(run.join("stderr.log")),
+            read(run.join("events.jsonl"))
+        );
+        assert!(ans.contains("Recovered cleanly after 404"), "{ans}");
+        assert_eq!(att, 2);
+        assert_eq!(read(&count_file).trim(), "2");
+
+        // Uncommitted worktree file must be untouched.
+        assert_eq!(read(wt.join("wip.txt")), "keep-me-uncommitted\n");
+
+        // Call 1 must have carried `--conversation conv-404-parent`; Call 2 (404 auto-retry)
+        // must open a fresh session without `--conversation` or any old session id, and carry
+        // original task context followed by the 404 continuation hint.
+        let args_txt = read(&args_log);
+        let call1_args = args_txt
+            .lines()
+            .find(|l| l.starts_with("CALL=1 "))
+            .expect("call 1 args");
+        assert!(
+            call1_args.contains("--conversation conv-404-parent"),
+            "initial sticky call must pass --conversation: {call1_args}"
+        );
+        let call2_args = args_txt
+            .lines()
+            .find(|l| l.starts_with("CALL=2 "))
+            .expect("call 2 args");
+        assert!(
+            !call2_args.contains("--conversation"),
+            "404 retry must open fresh session without --conversation: {call2_args}"
+        );
+        assert!(
+            !call2_args.contains("conv-404-parent") && !call2_args.contains("conv-404-old"),
+            "404 retry must not reuse old session id: {call2_args}"
+        );
+        let retry_prompt = read(run.join("agy-404-retry-prompt.md"));
+        let orig_pos = retry_prompt
+            .find("ORIGINAL_TASK_CONTEXT_404")
+            .expect("original task in retry prompt");
+        let hint_pos = retry_prompt
+            .find("git status")
+            .expect("git status hint in retry prompt");
+        assert!(orig_pos < hint_pos, "404 continuation hint must follow original task context");
+        assert!(retry_prompt.contains("git diff"), "{retry_prompt}");
+        assert!(retry_prompt.contains("404"), "{retry_prompt}");
+
+        // Meta persistence & preserved prior switch.
+        assert!(b(&meta, "agy404AutoRecovered"));
+        let disk_meta = json(run.join("meta.json"));
+        assert!(b(&disk_meta, "agy404AutoRecovered"));
+        assert_eq!(disk_meta["agy404AutoRecovery"]["attempt"], json!(1));
+        assert_eq!(disk_meta["agy404AutoRecovery"]["nextAttempt"], json!(2));
+        assert_eq!(s(&disk_meta["agyAccountSwitch"], "kind"), "auto");
+
+        // Diagnostic event logged in run/events.jsonl and global state/events.jsonl.
+        let run_evs = crate::runs::events(&run);
+        let retry_ev = run_evs
+            .iter()
+            .find(|e| s(e, "e") == "agy_404_auto_retry")
+            .expect("agy_404_auto_retry in run events.jsonl");
+        assert_eq!(retry_ev["attempt"], json!(1));
+        assert_eq!(retry_ev["nextAttempt"], json!(2));
+        let global_evs = read(state_root.join("events.jsonl"));
+        assert!(global_evs.contains("agy_404_auto_retry"), "{global_evs}");
+
+        // Status exposes the recovery trace.
+        let st = crate::runs::status(&run);
+        assert!(b(&st, "agy404AutoRecovered"));
+        assert_eq!(st["agy404AutoRecovery"]["nextAttempt"], json!(2));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agy_404_auto_retry_stops_after_second_404_without_looping() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-agy-404-second-fail-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state_root = base.join("state");
+        let config_root = base.join("config");
+        let run = base.join("run");
+        let wt = base.join("wt");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&config_root).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        let _state_guard = crate::common::override_test_state_dir(state_root.clone());
+        let _config_guard = crate::common::override_test_config_dir(config_root.clone());
+        seed_test_agy_account(&config_root, &state_root);
+
+        write(run.join("prompt.md"), "TASK_ALWAYS_404\n").unwrap();
+        let count_file = base.join("calls.txt");
+        let mock_bin = base.join("mock-agy-always-404.sh");
+        write_exec_script(
+            &mock_bin,
+            &format!(
+                "#!/bin/sh\n\
+                 n=0\n\
+                 [ -f '{cnt}' ] && n=$(cat '{cnt}')\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > '{cnt}'\n\
+                 printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-404-'\"$n\"'\"}}'\n\
+                 printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-404-'\"$n\"'\",\"status\":\"ERROR\",\"error\":\"AGY_ERROR: {{\\\"short_error\\\":\\\"NOT_FOUND (code 404): Requested entity was not found.\\\",\\\"status\\\":\\\"NOT_FOUND\\\",\\\"error_code\\\":404,\\\"code_kind\\\":\\\"http\\\",\\\"retryable\\\":false}}\",\"response\":\"\"}}}}'\n\
+                 exit 1\n",
+                cnt = count_file.display(),
+            ),
+        );
+
+        let mut meta = json!({
+            "run": "20261202-030100-agy-404-twice",
+            "dir": run,
+            "repo": wt,
+            "workdir": wt,
+            "mode": "write",
+            "agent": "agy",
+            "model": "agy/gemini-4-neon",
+            "thinking": "high",
+            "agentBin": mock_bin,
+            "noAppend": true,
+            "timeoutSeconds": 30,
+        });
+        write_json(run.join("meta.json"), &meta).unwrap();
+
+        let holder = Arc::new(AtomicI32::new(0));
+        let grace = Arc::new(Mutex::new(None));
+        let first = attempts_from(&meta, &run, 1, holder.clone(), grace.clone());
+        assert_eq!(first.0, "failed");
+
+        let (v, _ans, att) =
+            try_agy_404_auto_retry(&mut meta, &run, first, None, holder.clone(), grace.clone());
+        assert_eq!(v, "failed", "second 404 must fail directly");
+        assert_eq!(att, 2);
+        assert_eq!(read(&count_file).trim(), "2", "must execute at most 1 auto-retry");
+        assert!(b(&meta, "agy404AutoRecovered"));
+
+        // Even if called again later in the same run lifecycle (e.g. rework round), 0 extra retries.
+        let (v2, _ans2, att2) =
+            try_agy_404_auto_retry(&mut meta, &run, (v, String::new(), att), None, holder, grace);
+        assert_eq!(v2, "failed");
+        assert_eq!(att2, 2);
+        assert_eq!(read(&count_file).trim(), "2");
+
+        let retry_events = crate::runs::events(&run)
+            .into_iter()
+            .filter(|e| s(e, "e") == "agy_404_auto_retry")
+            .count();
+        assert_eq!(retry_events, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agy_404_auto_retry_never_triggers_on_401_403_429_non_404_timeout_or_non_agy() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-agy-404-exclusions-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state_root = base.join("state");
+        let config_root = base.join("config");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&config_root).unwrap();
+        let _state_guard = crate::common::override_test_state_dir(state_root.clone());
+        let _config_guard = crate::common::override_test_config_dir(config_root.clone());
+        seed_test_agy_account(&config_root, &state_root);
+
+        let cases = [
+            (
+                "401-auth",
+                "agy",
+                "agy/gemini-4-neon",
+                "failed",
+                false,
+                r#"AGY_ERROR: {"short_error":"UNAUTHENTICATED (code 401): Expected OAuth 2 access token","status":"UNAUTHENTICATED","error_code":401}"#,
+            ),
+            (
+                "403-forbidden",
+                "agy",
+                "agy/gemini-4-neon",
+                "failed",
+                false,
+                r#"AGY_ERROR: {"short_error":"PERMISSION_DENIED (code 403): Forbidden","status":"PERMISSION_DENIED","error_code":403}"#,
+            ),
+            (
+                "429-quota",
+                "agy",
+                "agy/gemini-4-neon",
+                "failed",
+                false,
+                r#"AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached.","status":"RESOURCE_EXHAUSTED","error_code":429}"#,
+            ),
+            (
+                "generic-404-text",
+                "agy",
+                "agy/gemini-4-neon",
+                "failed",
+                false,
+                "HTTP 404 Not Found: endpoint missing",
+            ),
+            (
+                "model-not-found",
+                "agy",
+                "agy/gemini-4-neon",
+                "failed",
+                false,
+                r#"AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Model not found","status":"NOT_FOUND","error_code":404}"#,
+            ),
+            (
+                "timeout-verdict",
+                "agy",
+                "agy/gemini-4-neon",
+                "timeout",
+                false,
+                r#"AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404}"#,
+            ),
+            (
+                "non-agy-pi",
+                "pi",
+                "openai/gpt-5",
+                "failed",
+                false,
+                r#"AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404}"#,
+            ),
+            (
+                "reviewer",
+                "agy",
+                "agy/gemini-4-neon",
+                "failed",
+                true,
+                r#"AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404}"#,
+            ),
+        ];
+
+        for (tag, agent, model, verdict, is_reviewer, err_detail) in cases {
+            let run = base.join(format!("run-{tag}"));
+            let wt = base.join(format!("wt-{tag}"));
+            fs::create_dir_all(&run).unwrap();
+            fs::create_dir_all(&wt).unwrap();
+            write(run.join("prompt.md"), "DO_NOT_RETRY\n").unwrap();
+            write(
+                run.join("events.jsonl"),
+                format!(
+                    "{}\n",
+                    json!({"e": "turn_error", "attempt": 1, "detail": err_detail})
+                ),
+            )
+            .unwrap();
+
+            let count_file = base.join(format!("calls-{tag}.txt"));
+            let mock_bin = base.join(format!("mock-{tag}.sh"));
+            write_exec_script(
+                &mock_bin,
+                &format!(
+                    "#!/bin/sh\necho 1 > '{}'\nexit 0\n",
+                    count_file.display()
+                ),
+            );
+
+            let mut meta = json!({
+                "run": format!("20261202-030200-{tag}"),
+                "dir": run,
+                "repo": wt,
+                "workdir": wt,
+                "mode": "write",
+                "agent": agent,
+                "model": model,
+                "agentBin": mock_bin,
+                "isReviewer": is_reviewer,
+                "noAppend": true,
+            });
+            write_json(run.join("meta.json"), &meta).unwrap();
+
+            let holder = Arc::new(AtomicI32::new(0));
+            let grace = Arc::new(Mutex::new(None));
+            let (v, _a, att) = try_agy_404_auto_retry(
+                &mut meta,
+                &run,
+                (verdict.into(), String::new(), 1),
+                None,
+                holder,
+                grace,
+            );
+            assert_eq!(v, verdict, "case {tag} must keep original verdict");
+            assert_eq!(att, 1, "case {tag} must not increment attempts");
+            assert!(!count_file.exists(), "case {tag} must never invoke mock_bin");
+            assert!(!b(&meta, "agy404AutoRecovered"), "case {tag} must not set agy404AutoRecovered");
+            assert!(
+                !crate::runs::events(&run)
+                    .iter()
+                    .any(|e| s(e, "e") == "agy_404_auto_retry"),
+                "case {tag} must not emit agy_404_auto_retry"
+            );
         }
 
         let _ = fs::remove_dir_all(&base);

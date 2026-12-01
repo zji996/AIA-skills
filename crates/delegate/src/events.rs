@@ -1349,6 +1349,15 @@ pub fn format_human(ev: &Value) -> String {
                 format!("换号接力 {from} → {to}（{}）", clip(reason, 80))
             }
         }
+        "agy_404_auto_retry" => {
+            let att = n(p, "attempt");
+            let next_att = n(p, "nextAttempt");
+            if att > 0 && next_att > 0 {
+                format!("上游 404 自动续跑（第 {att} 次中断 → 第 {next_att} 次新会话）")
+            } else {
+                "上游 404 自动续跑（原地新会话，限 1 次）".to_string()
+            }
+        }
         "quota_would_hold" => {
             let pool = {
                 let lbl = s(p, "poolLabel");
@@ -2104,6 +2113,10 @@ mod tests {
             "kind": "agy_account_handoff",
             "payload": {"from": "acct-a", "to": "acct-b", "reason": "运行中额度耗尽"}
         });
+        let retry_404_ev = json!({
+            "kind": "agy_404_auto_retry",
+            "payload": {"attempt": 1, "nextAttempt": 2, "model": "agy/gemini-4-neon"}
+        });
         let rate_shift_ev = json!({
             "kind": "quota_rate_shift",
             "payload": {
@@ -2122,9 +2135,11 @@ mod tests {
         });
         assert!(!is_alert_event(&auto_ev));
         assert!(!is_alert_event(&handoff_ev));
+        assert!(!is_alert_event(&retry_404_ev));
         assert!(!is_alert_event(&rate_shift_ev));
         assert!(format_human(&auto_ev).contains("自动选号 acct-a → acct-b"));
         assert!(format_human(&handoff_ev).contains("换号接力 acct-a → acct-b"));
+        assert!(format_human(&retry_404_ev).contains("上游 404 自动续跑（第 1 次中断 → 第 2 次新会话）"));
         let rs_txt = format_human(&rate_shift_ev);
         assert!(rs_txt.contains("费率漂移：acct-a"));
         assert!(rs_txt.contains("1.5.16→1.5.17"));
