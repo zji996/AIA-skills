@@ -578,10 +578,29 @@ pub fn parse_colab_sessions(text: &str) -> Vec<ColabCliSession> {
     out
 }
 
+const ACCOUNT_FIELD_KEYS: &[&str] = &["account", "accountId", "colab_account", "colabAccount"];
+
+fn read_account_field(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ACCOUNT_FIELD_KEYS {
+        if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Parse `~/.cache/delegate/colab-status.json`.
 pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
     let v: Value = serde_json::from_str(raw).ok()?;
     let obj = v.as_object()?;
+    let top_account = read_account_field(obj);
+    let accounts_len = obj
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
     let version = obj.get("version").and_then(Value::as_u64).unwrap_or(1) as u32;
     let provider = obj
         .get("provider")
@@ -633,12 +652,8 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let account = so
-                .get("account")
-                .or_else(|| so.get("accountId"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.trim().to_string());
+            let account = read_account_field(so)
+                .or_else(|| (accounts_len <= 1).then(|| top_account.clone()).flatten());
             let endpoint = so
                 .get("endpoint")
                 .and_then(Value::as_str)
@@ -686,6 +701,7 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
                 .and_then(Value::as_bool)
                 .or_else(|| so.get("remoteOnly").and_then(Value::as_bool))
                 .or_else(|| so.get("remoteIndependent").and_then(Value::as_bool))
+                .or_else(|| so.get("remote_independent").and_then(Value::as_bool))
                 .unwrap_or(false);
             let remote_independent = remote_flag || is_remote_independent_status(&status);
 
@@ -723,6 +739,7 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
+                .or_else(|| read_account_field(ao))
                 .unwrap_or_else(|| format!("account-{}", idx + 1));
             let label = ao
                 .get("label")
@@ -802,14 +819,9 @@ pub fn parse_colab_status_json(raw: &str) -> Option<ColabStatusFile> {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         if top_ep > 0 {
-            let id = obj
-                .get("account")
-                .or_else(|| obj.get("accountId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default")
-                .to_string();
+            let id = top_account
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
             auth_failed_accounts.push(id);
         }
     }
@@ -917,14 +929,14 @@ where
         }
     }
 
-    // 3. Active assignments > 0 but no tracked status-file sessions for > 2 minutes.
-    let has_tracked_sessions = state.sessions.iter().any(|s| s.from_status_file);
-    if !has_tracked_sessions {
+    // 3. Active assignments > 0 with no tracked status-file sessions (globally or on an active
+    //    account in multi-account mode) for > 2 minutes.
+    if let Some(gpu) = orphan_account_gpu(state) {
         if let Some(since) = state.orphan_active_since {
             let elapsed_secs = now_epoch - since;
             if elapsed_secs > IDLE_ORPHAN_SECS {
                 return Some(ColabIdleAlert {
-                    gpu: state.primary_gpu(),
+                    gpu,
                     idle_mins: (elapsed_secs / 60) as u64,
                     reason: ColabIdleReason::OrphanAssignment { elapsed_secs },
                 });
@@ -932,6 +944,44 @@ where
         }
     }
 
+    None
+}
+
+fn orphan_account_gpu(state: &ColabState) -> Option<String> {
+    if state.active_assignments == 0 {
+        return None;
+    }
+    let has_any_tracked = state.sessions.iter().any(|s| s.from_status_file);
+    if !has_any_tracked {
+        return Some(state.primary_gpu());
+    }
+    if state.accounts.len() > 1
+        && !state
+            .sessions
+            .iter()
+            .any(|s| s.from_status_file && s.account.is_none())
+    {
+        for acc in &state.accounts {
+            if acc.active_assignments == 0 {
+                continue;
+            }
+            let acc_covered = state
+                .sessions
+                .iter()
+                .any(|s| s.from_status_file && s.account.as_deref() == Some(acc.id.as_str()));
+            if !acc_covered {
+                let gpu = state
+                    .sessions
+                    .iter()
+                    .find(|s| {
+                        s.account.as_deref() == Some(acc.id.as_str()) && !s.gpu.trim().is_empty()
+                    })
+                    .map(|s| s.gpu.trim().to_string())
+                    .unwrap_or_else(|| state.primary_gpu());
+                return Some(gpu);
+            }
+        }
+    }
     None
 }
 
@@ -1037,8 +1087,7 @@ where
     };
 
     // Update orphan timer (`active_assignments > 0` with no tracked status-file sessions).
-    let has_tracked_sessions = state.sessions.iter().any(|s| s.from_status_file);
-    if state.active_assignments > 0 && !has_tracked_sessions {
+    if orphan_account_gpu(&state).is_some() {
         if state.orphan_active_since.is_none() {
             state.orphan_active_since = Some(now_epoch);
         }
@@ -1092,16 +1141,29 @@ fn merge_sessions(
     let mut merged = Vec::with_capacity(cli_slice.len());
 
     for cs in cli_slice {
-        // Match status-file session by concrete name first.
-        let file_idx = if cs.name != "?" && !cs.name.is_empty() {
+        // Match status-file session by exact endpoint first, then by concrete name.
+        let file_idx = if !cs.endpoint.is_empty() {
             file_slice
                 .iter()
                 .enumerate()
-                .find(|(idx, fs)| !matched_file[*idx] && fs.name == cs.name)
+                .find(|(idx, fs)| {
+                    !matched_file[*idx] && fs.endpoint.as_deref() == Some(cs.endpoint.as_str())
+                })
                 .map(|(idx, _)| idx)
         } else {
             None
-        };
+        }
+        .or_else(|| {
+            if cs.name != "?" && !cs.name.is_empty() {
+                file_slice
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, fs)| !matched_file[*idx] && fs.name == cs.name)
+                    .map(|(idx, _)| idx)
+            } else {
+                None
+            }
+        });
 
         if let Some(idx) = file_idx {
             matched_file[idx] = true;
@@ -1132,25 +1194,46 @@ fn merge_sessions(
         }
     }
 
-    // Preserve any unmatched status-file sessions if CLI reported fewer named items
-    // (e.g. an unnamed `?` server assignment alongside a locally written status file).
+    // Preserve any unmatched status-file sessions if CLI reported unnamed `?` server assignments.
+    // Pass 1: match same GPU (case-insensitive) first so mixed-GPU accounts (e.g. L4 + T4) never swap.
+    let apply_file_to_slot = |slot: &mut ColabSession, fs: &ColabSession| {
+        let endpoint = slot.endpoint.clone();
+        let cli_gpu = slot.gpu.clone();
+        *slot = fs.clone();
+        if !cli_gpu.is_empty() {
+            slot.gpu = cli_gpu;
+        }
+        if endpoint.is_some() {
+            slot.endpoint = endpoint;
+        }
+        slot.from_status_file = true;
+    };
     for (idx, fs) in file_slice.iter().enumerate() {
-        if !matched_file[idx] {
-            if let Some(slot) = merged
-                .iter_mut()
-                .find(|m| !m.from_status_file && (m.name == "?" || m.name.is_empty()))
-            {
-                let endpoint = slot.endpoint.clone();
-                let cli_gpu = slot.gpu.clone();
-                *slot = fs.clone();
-                if !cli_gpu.is_empty() {
-                    slot.gpu = cli_gpu;
-                }
-                if endpoint.is_some() {
-                    slot.endpoint = endpoint;
-                }
-                slot.from_status_file = true;
-            }
+        let fs_gpu = fs.gpu.trim();
+        if matched_file[idx] || fs_gpu.is_empty() {
+            continue;
+        }
+        if let Some(slot) = merged.iter_mut().find(|m| {
+            !m.from_status_file
+                && (m.name == "?" || m.name.is_empty())
+                && !m.gpu.trim().is_empty()
+                && m.gpu.trim().eq_ignore_ascii_case(fs_gpu)
+        }) {
+            matched_file[idx] = true;
+            apply_file_to_slot(slot, fs);
+        }
+    }
+    // Pass 2: fall back to any remaining unmatched `[?]` slot.
+    for (idx, fs) in file_slice.iter().enumerate() {
+        if matched_file[idx] {
+            continue;
+        }
+        if let Some(slot) = merged
+            .iter_mut()
+            .find(|m| !m.from_status_file && (m.name == "?" || m.name.is_empty()))
+        {
+            matched_file[idx] = true;
+            apply_file_to_slot(slot, fs);
         }
     }
 
@@ -1499,6 +1582,189 @@ fn discover_isolated_slots(accounts_dir: &Path) -> Vec<(String, PathBuf, PathBuf
     slots
 }
 
+type SlotPollResult = (
+    String,
+    usize,
+    Result<(ColabUsage, Vec<ColabCliSession>), ColabCliError>,
+);
+
+fn merge_isolated_slot_results_with<F>(
+    results: Vec<SlotPollResult>,
+    status_file: Option<ColabStatusFile>,
+    prev: Option<&ColabState>,
+    now_epoch: i64,
+    pid_alive: F,
+) -> (Option<ColabState>, bool, Option<String>)
+where
+    F: Fn(u32) -> bool,
+{
+    let sf_accounts = status_file
+        .as_ref()
+        .map(|f| f.accounts.as_slice())
+        .unwrap_or(&[]);
+    let sf_sessions = status_file
+        .as_ref()
+        .map(|f| f.sessions.as_slice())
+        .unwrap_or(&[]);
+
+    // Only assign legacy unscoped (`account: None`) status-file sessions when exactly
+    // one account globally has `active_assignments > 0`.
+    let active_account_count = results
+        .iter()
+        .filter(|(alias, _, res)| match res {
+            Ok((usage, _)) => usage.active_assignments > 0,
+            Err(_) => sf_accounts
+                .iter()
+                .find(|a| a.id == *alias)
+                .or_else(|| prev.and_then(|p| p.accounts.iter().find(|a| a.id == *alias)))
+                .map(|a| a.active_assignments)
+                .unwrap_or(0)
+                > 0,
+        })
+        .count();
+    let assign_unscoped_to_sole_active = active_account_count == 1;
+
+    let mut accounts = Vec::with_capacity(results.len());
+    let mut auth_failed_accounts = Vec::new();
+    let mut all_sessions = Vec::new();
+    let mut total_balance_x100: i64 = 0;
+    let mut total_rate_x100: u64 = 0;
+    let mut total_active: usize = 0;
+    let mut total_capacity: usize = 0;
+    let mut any_ok = false;
+    let mut errors = Vec::new();
+
+    for (alias, max_c, res) in results {
+        total_capacity += max_c;
+        let cached_acc = sf_accounts.iter().find(|a| a.id == alias).or_else(|| {
+            prev.and_then(|p| p.accounts.iter().find(|a| a.id == alias))
+        });
+        match res {
+            Ok((usage, cli_sess)) => {
+                any_ok = true;
+                total_balance_x100 += usage.balance_x100;
+                total_rate_x100 += usage.rate_per_hr_x100;
+                total_active += usage.active_assignments;
+                let include_unscoped =
+                    assign_unscoped_to_sole_active && usage.active_assignments > 0;
+                let acc_file_sessions: Vec<ColabSession> = sf_sessions
+                    .iter()
+                    .filter(|s| {
+                        s.account.as_deref() == Some(alias.as_str())
+                            || (include_unscoped && s.account.is_none())
+                    })
+                    .cloned()
+                    .collect();
+                if usage.active_assignments > 0 {
+                    let mut merged_s = merge_sessions(
+                        Some(&cli_sess),
+                        (!acc_file_sessions.is_empty()).then_some(acc_file_sessions.as_slice()),
+                    );
+                    for s in &mut merged_s {
+                        if s.account.is_none() {
+                            s.account = Some(alias.clone());
+                        }
+                    }
+                    all_sessions.extend(merged_s);
+                }
+                accounts.push(ColabAccountState {
+                    id: alias,
+                    label: cached_acc.and_then(|a| a.label.clone()),
+                    email: cached_acc.and_then(|a| a.email.clone()),
+                    balance_x100: usage.balance_x100,
+                    rate_per_hr_x100: usage.rate_per_hr_x100,
+                    active_assignments: usage.active_assignments,
+                    max_concurrent: max_c,
+                    auth_failed: false,
+                    last_error: None,
+                });
+            }
+            Err(err) => {
+                let is_unauth = err.is_unauthorized();
+                let msg = err.message();
+                errors.push(format!("{alias}: {msg}"));
+                if is_unauth {
+                    auth_failed_accounts.push(alias.clone());
+                }
+                let bal = cached_acc.map(|a| a.balance_x100).unwrap_or(0);
+                let rate = cached_acc.map(|a| a.rate_per_hr_x100).unwrap_or(0);
+                let act = cached_acc.map(|a| a.active_assignments).unwrap_or(0);
+                total_balance_x100 += bal;
+                total_rate_x100 += rate;
+                total_active += act;
+                if act > 0 {
+                    let acc_file_sessions: Vec<ColabSession> = sf_sessions
+                        .iter()
+                        .filter(|s| {
+                            s.account.as_deref() == Some(alias.as_str())
+                                || (assign_unscoped_to_sole_active && s.account.is_none())
+                        })
+                        .cloned()
+                        .map(|mut s| {
+                            if s.account.is_none() {
+                                s.account = Some(alias.clone());
+                            }
+                            s
+                        })
+                        .collect();
+                    if !acc_file_sessions.is_empty() {
+                        all_sessions.extend(acc_file_sessions);
+                    } else if let Some(p) = prev {
+                        all_sessions.extend(
+                            p.sessions
+                                .iter()
+                                .filter(|s| s.account.as_deref() == Some(alias.as_str()))
+                                .cloned(),
+                        );
+                    }
+                }
+                accounts.push(ColabAccountState {
+                    id: alias,
+                    label: cached_acc.and_then(|a| a.label.clone()),
+                    email: cached_acc.and_then(|a| a.email.clone()),
+                    balance_x100: bal,
+                    rate_per_hr_x100: rate,
+                    active_assignments: act,
+                    max_concurrent: max_c,
+                    auth_failed: is_unauth || cached_acc.is_some_and(|a| a.auth_failed),
+                    last_error: Some(msg),
+                });
+            }
+        }
+    }
+
+    let mut state = ColabState {
+        cli_available: true,
+        balance_x100: Some(total_balance_x100),
+        rate_per_hr_x100: total_rate_x100,
+        active_assignments: total_active,
+        total_capacity: Some(total_capacity),
+        sessions: all_sessions,
+        accounts,
+        updated_at_epoch: if any_ok {
+            Some(now_epoch)
+        } else {
+            prev.and_then(|p| p.updated_at_epoch)
+        },
+        orphan_active_since: prev.and_then(|p| p.orphan_active_since),
+        stale: !any_ok,
+        last_error: (!errors.is_empty()).then(|| errors.join("; ")),
+        idle_alert: None,
+        auth_failed_accounts,
+    };
+
+    if orphan_account_gpu(&state).is_some() {
+        if state.orphan_active_since.is_none() {
+            state.orphan_active_since = Some(now_epoch);
+        }
+    } else {
+        state.orphan_active_since = None;
+    }
+    state.idle_alert = evaluate_idle_alert_with(&state, now_epoch, pid_alive);
+    let err_msg = state.last_error.clone();
+    (Some(state), false, err_msg)
+}
+
 fn poll_isolated_slots_once(
     bin: &Path,
     slots: &[(String, PathBuf, PathBuf, usize)],
@@ -1506,12 +1772,7 @@ fn poll_isolated_slots_once(
     prev: Option<&ColabState>,
     now_epoch: i64,
 ) -> (Option<ColabState>, bool, Option<String>) {
-    type SlotPoll = (
-        String,
-        usize,
-        Result<(ColabUsage, Vec<ColabCliSession>), ColabCliError>,
-    );
-    let results: Vec<SlotPoll> = thread::scope(|scope| {
+    let results: Vec<SlotPollResult> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(slots.len());
         for (alias, data_dir, sessions_cfg, max_c) in slots {
             let alias_owned = alias.clone();
@@ -1555,124 +1816,7 @@ fn poll_isolated_slots_once(
             .collect()
     });
 
-    let sf_accounts = status_file
-        .as_ref()
-        .map(|f| f.accounts.as_slice())
-        .unwrap_or(&[]);
-    let sf_sessions = status_file
-        .as_ref()
-        .map(|f| f.sessions.as_slice())
-        .unwrap_or(&[]);
-
-    let mut accounts = Vec::with_capacity(results.len());
-    let mut auth_failed_accounts = Vec::new();
-    let mut all_sessions = Vec::new();
-    let mut total_balance_x100: i64 = 0;
-    let mut total_rate_x100: u64 = 0;
-    let mut total_active: usize = 0;
-    let mut total_capacity: usize = 0;
-    let mut any_ok = false;
-    let mut errors = Vec::new();
-
-    for (alias, max_c, res) in results {
-        total_capacity += max_c;
-        let cached_acc = sf_accounts.iter().find(|a| a.id == alias).or_else(|| {
-            prev.and_then(|p| p.accounts.iter().find(|a| a.id == alias))
-        });
-        match res {
-            Ok((usage, cli_sess)) => {
-                any_ok = true;
-                total_balance_x100 += usage.balance_x100;
-                total_rate_x100 += usage.rate_per_hr_x100;
-                total_active += usage.active_assignments;
-                let acc_file_sessions: Vec<ColabSession> = sf_sessions
-                    .iter()
-                    .filter(|s| s.account.as_deref() == Some(alias.as_str()))
-                    .cloned()
-                    .collect();
-                if usage.active_assignments > 0 {
-                    let mut merged_s = merge_sessions(
-                        Some(&cli_sess),
-                        (!acc_file_sessions.is_empty()).then_some(acc_file_sessions.as_slice()),
-                    );
-                    for s in &mut merged_s {
-                        if s.account.is_none() {
-                            s.account = Some(alias.clone());
-                        }
-                    }
-                    all_sessions.extend(merged_s);
-                }
-                accounts.push(ColabAccountState {
-                    id: alias,
-                    label: cached_acc.and_then(|a| a.label.clone()),
-                    email: cached_acc.and_then(|a| a.email.clone()),
-                    balance_x100: usage.balance_x100,
-                    rate_per_hr_x100: usage.rate_per_hr_x100,
-                    active_assignments: usage.active_assignments,
-                    max_concurrent: max_c,
-                    auth_failed: false,
-                    last_error: None,
-                });
-            }
-            Err(err) => {
-                let is_unauth = err.is_unauthorized();
-                let msg = err.message();
-                errors.push(format!("{alias}: {msg}"));
-                if is_unauth {
-                    auth_failed_accounts.push(alias.clone());
-                }
-                let bal = cached_acc.map(|a| a.balance_x100).unwrap_or(0);
-                let rate = cached_acc.map(|a| a.rate_per_hr_x100).unwrap_or(0);
-                let act = cached_acc.map(|a| a.active_assignments).unwrap_or(0);
-                total_balance_x100 += bal;
-                total_rate_x100 += rate;
-                total_active += act;
-                accounts.push(ColabAccountState {
-                    id: alias,
-                    label: cached_acc.and_then(|a| a.label.clone()),
-                    email: cached_acc.and_then(|a| a.email.clone()),
-                    balance_x100: bal,
-                    rate_per_hr_x100: rate,
-                    active_assignments: act,
-                    max_concurrent: max_c,
-                    auth_failed: is_unauth || cached_acc.is_some_and(|a| a.auth_failed),
-                    last_error: Some(msg),
-                });
-            }
-        }
-    }
-
-    let mut state = ColabState {
-        cli_available: true,
-        balance_x100: Some(total_balance_x100),
-        rate_per_hr_x100: total_rate_x100,
-        active_assignments: total_active,
-        total_capacity: Some(total_capacity),
-        sessions: all_sessions,
-        accounts,
-        updated_at_epoch: if any_ok {
-            Some(now_epoch)
-        } else {
-            prev.and_then(|p| p.updated_at_epoch)
-        },
-        orphan_active_since: prev.and_then(|p| p.orphan_active_since),
-        stale: !any_ok,
-        last_error: (!errors.is_empty()).then(|| errors.join("; ")),
-        idle_alert: None,
-        auth_failed_accounts,
-    };
-
-    let has_tracked_sessions = state.sessions.iter().any(|s| s.from_status_file);
-    if state.active_assignments > 0 && !has_tracked_sessions {
-        if state.orphan_active_since.is_none() {
-            state.orphan_active_since = Some(now_epoch);
-        }
-    } else {
-        state.orphan_active_since = None;
-    }
-    state.idle_alert = evaluate_idle_alert_with(&state, now_epoch, is_pid_alive);
-    let err_msg = state.last_error.clone();
-    (Some(state), false, err_msg)
+    merge_isolated_slot_results_with(results, status_file, prev, now_epoch, is_pid_alive)
 }
 
 fn poll_colab_once(
@@ -2520,5 +2664,483 @@ mod tests {
             cap.starts_with("Colab 2/6 · 4980 CU"),
             "unexpected multi-account capsule: {cap}"
         );
+    }
+
+    fn mk_unnamed_cli_session(endpoint: &str, gpu: &str) -> ColabCliSession {
+        ColabCliSession {
+            name: "?".to_string(),
+            endpoint: endpoint.to_string(),
+            gpu: gpu.to_string(),
+            shape: None,
+            variant: None,
+            status: Some("running".to_string()),
+        }
+    }
+
+    #[test]
+    fn multi_account_colab_account_aliases_with_remote_and_unnamed_cli_prevent_false_idle() {
+        let raw = r#"{
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-02T08:29:30Z",
+            "colab_account": "acc1",
+            "sessions": [
+                {
+                    "name": "remote-l4",
+                    "gpu": "L4",
+                    "colab_account": "acc1",
+                    "remoteIndependent": true,
+                    "localPid": 91001,
+                    "runName": "exp-l4-v2",
+                    "step": 3400,
+                    "lastLogAt": "2026-12-02T08:29:10Z"
+                },
+                {
+                    "name": "remote-a100",
+                    "gpu": "A100",
+                    "colabAccount": "acc2",
+                    "remoteIndependent": true,
+                    "localPid": 91002,
+                    "runName": "exp-a100-v5",
+                    "step": 820,
+                    "lastLogAt": "2026-12-02T08:28:40Z"
+                }
+            ]
+        }"#;
+        let sf = parse_colab_status_json(raw).expect("parse colab_account status");
+        assert_eq!(sf.sessions.len(), 2);
+        assert_eq!(sf.sessions[0].account.as_deref(), Some("acc1"));
+        assert_eq!(sf.sessions[1].account.as_deref(), Some("acc2"));
+
+        // Priority check: account > accountId > colab_account > colabAccount.
+        let prio_sf = parse_colab_status_json(
+            r#"{
+                "sessions": [
+                    {"name": "s1", "account": "a1", "accountId": "a2", "colab_account": "a3", "colabAccount": "a4"},
+                    {"name": "s2", "account": " ", "accountId": "a2", "colab_account": "a3", "colabAccount": "a4"},
+                    {"name": "s3", "colab_account": "a3", "colabAccount": "a4"},
+                    {"name": "s4", "colabAccount": "a4"}
+                ]
+            }"#,
+        )
+        .expect("parse priority");
+        assert_eq!(prio_sf.sessions[0].account.as_deref(), Some("a1"));
+        assert_eq!(prio_sf.sessions[1].account.as_deref(), Some("a2"));
+        assert_eq!(prio_sf.sessions[2].account.as_deref(), Some("a3"));
+        assert_eq!(prio_sf.sessions[3].account.as_deref(), Some("a4"));
+
+        // Local CLI sees remote assignments as unnamed `[?]`.
+        let results: Vec<SlotPollResult> = vec![
+            (
+                "acc1".to_string(),
+                2,
+                Ok((
+                    ColabUsage {
+                        balance_x100: 240_000,
+                        rate_per_hr_x100: 180,
+                        active_assignments: 1,
+                    },
+                    vec![mk_unnamed_cli_session("m-s-acc1-l4", "L4")],
+                )),
+            ),
+            (
+                "acc2".to_string(),
+                2,
+                Ok((
+                    ColabUsage {
+                        balance_x100: 150_000,
+                        rate_per_hr_x100: 196,
+                        active_assignments: 1,
+                    },
+                    vec![mk_unnamed_cli_session("m-s-acc2-a100", "A100")],
+                )),
+            ),
+            (
+                "acc3".to_string(),
+                2,
+                Ok((
+                    ColabUsage {
+                        balance_x100: 100_000,
+                        rate_per_hr_x100: 0,
+                        active_assignments: 0,
+                    },
+                    vec![],
+                )),
+            ),
+        ];
+
+        let now = parse_iso_utc_epoch("2026-12-02T08:30:00Z").unwrap();
+        // Even with a stale `prev.orphan_active_since` > 10m ago and all PIDs dead locally,
+        // remoteIndependent sessions matched via `colab_account` / `colabAccount` clear orphan
+        // state and produce zero idle alerts.
+        let prev = ColabState {
+            orphan_active_since: Some(now - 600),
+            ..ColabState::default()
+        };
+        let (state_opt, _, err) =
+            merge_isolated_slot_results_with(results, Some(sf), Some(&prev), now, |_| false);
+        assert!(err.is_none());
+        let st = state_opt.expect("merged isolated state");
+        assert!(
+            st.idle_alert.is_none(),
+            "unexpected idle alert: {:?}",
+            st.idle_alert
+        );
+        assert!(st.orphan_active_since.is_none());
+        assert_eq!(st.sessions.len(), 2);
+
+        let s1 = st
+            .sessions
+            .iter()
+            .find(|s| s.account.as_deref() == Some("acc1"))
+            .expect("acc1 session");
+        assert!(s1.from_status_file);
+        assert_eq!(s1.name, "remote-l4");
+        assert_eq!(s1.gpu, "L4");
+        assert_eq!(s1.endpoint.as_deref(), Some("m-s-acc1-l4"));
+        assert_eq!(s1.run_name.as_deref(), Some("exp-l4-v2"));
+        assert_eq!(s1.step, Some(3400));
+
+        let s2 = st
+            .sessions
+            .iter()
+            .find(|s| s.account.as_deref() == Some("acc2"))
+            .expect("acc2 session");
+        assert!(s2.from_status_file);
+        assert_eq!(s2.name, "remote-a100");
+        assert_eq!(s2.gpu, "A100");
+        assert_eq!(s2.endpoint.as_deref(), Some("m-s-acc2-a100"));
+        assert_eq!(s2.run_name.as_deref(), Some("exp-a100-v5"));
+        assert_eq!(s2.step, Some(820));
+    }
+
+    #[test]
+    fn merge_sessions_pairs_unnamed_slots_by_gpu_before_fallback() {
+        // CLI lists T4 first and L4 second, both unnamed `?`.
+        let cli = vec![
+            mk_unnamed_cli_session("m-s-t4-slot", "T4"),
+            mk_unnamed_cli_session("m-s-l4-slot", "L4"),
+        ];
+        // Status file lists L4 (lowercase) first and T4 second.
+        let file = vec![
+            ColabSession {
+                name: "job-l4".to_string(),
+                gpu: "l4".to_string(),
+                account: Some("acc1".to_string()),
+                endpoint: None,
+                started_at: None,
+                local_pid: None,
+                run_name: Some("run-l4".to_string()),
+                step: Some(500),
+                last_log_at: Some("2026-12-02T08:29:00Z".to_string()),
+                last_ckpt_at: None,
+                log_path: None,
+                status: "running".to_string(),
+                remote_independent: true,
+                from_status_file: true,
+            },
+            ColabSession {
+                name: "job-t4".to_string(),
+                gpu: "T4".to_string(),
+                account: Some("acc1".to_string()),
+                endpoint: None,
+                started_at: None,
+                local_pid: None,
+                run_name: Some("run-t4".to_string()),
+                step: Some(120),
+                last_log_at: Some("2026-12-02T08:29:00Z".to_string()),
+                last_ckpt_at: None,
+                log_path: None,
+                status: "running".to_string(),
+                remote_independent: true,
+                from_status_file: true,
+            },
+        ];
+
+        let merged = merge_sessions(Some(&cli), Some(&file));
+        assert_eq!(merged.len(), 2);
+
+        // Slot 0 (T4 endpoint) must receive job-t4; slot 1 (L4 endpoint) must receive job-l4.
+        assert_eq!(merged[0].endpoint.as_deref(), Some("m-s-t4-slot"));
+        assert_eq!(merged[0].gpu, "T4");
+        assert_eq!(merged[0].name, "job-t4");
+        assert_eq!(merged[0].run_name.as_deref(), Some("run-t4"));
+        assert_eq!(merged[0].step, Some(120));
+        assert!(merged[0].from_status_file);
+
+        assert_eq!(merged[1].endpoint.as_deref(), Some("m-s-l4-slot"));
+        assert_eq!(merged[1].gpu, "L4");
+        assert_eq!(merged[1].name, "job-l4");
+        assert_eq!(merged[1].run_name.as_deref(), Some("run-l4"));
+        assert_eq!(merged[1].step, Some(500));
+        assert!(merged[1].from_status_file);
+
+        // Two-pass order independence: an untyped (empty GPU) file session listed first must not
+        // steal the GPU-matched slot from a typed L4 session listed second.
+        let mixed_file = vec![
+            ColabSession {
+                name: "job-generic".to_string(),
+                gpu: "".to_string(),
+                account: Some("acc1".to_string()),
+                endpoint: None,
+                started_at: None,
+                local_pid: None,
+                run_name: Some("run-generic".to_string()),
+                step: Some(77),
+                last_log_at: None,
+                last_ckpt_at: None,
+                log_path: None,
+                status: "running".to_string(),
+                remote_independent: true,
+                from_status_file: true,
+            },
+            file[0].clone(),
+        ];
+        let merged_fallback = merge_sessions(Some(&cli), Some(&mixed_file));
+        assert_eq!(merged_fallback[1].name, "job-l4");
+        assert_eq!(merged_fallback[1].endpoint.as_deref(), Some("m-s-l4-slot"));
+        assert_eq!(merged_fallback[0].name, "job-generic");
+        assert_eq!(merged_fallback[0].endpoint.as_deref(), Some("m-s-t4-slot"));
+    }
+
+    #[test]
+    fn legacy_unscoped_session_and_true_orphan_dead_pid_log_stalled_alerts() {
+        let now = parse_iso_utc_epoch("2026-12-02T08:30:00Z").unwrap();
+
+        // 1. Legacy single-account status file (`account: None`) + 1 active account globally:
+        //    assigned to that sole active account without false idle alert.
+        let legacy_sf = parse_colab_status_json(
+            r#"{
+                "updatedAt": "2026-12-02T08:29:30Z",
+                "sessions": [{
+                    "name": "legacy-train",
+                    "gpu": "L4",
+                    "remoteIndependent": true,
+                    "runName": "legacy-run",
+                    "step": 600,
+                    "lastLogAt": "2026-12-02T08:29:00Z"
+                }]
+            }"#,
+        )
+        .expect("legacy sf");
+        assert!(legacy_sf.sessions[0].account.is_none());
+
+        let one_active: Vec<SlotPollResult> = vec![
+            (
+                "acc1".to_string(),
+                2,
+                Ok((
+                    ColabUsage {
+                        balance_x100: 100_000,
+                        rate_per_hr_x100: 0,
+                        active_assignments: 0,
+                    },
+                    vec![],
+                )),
+            ),
+            (
+                "acc2".to_string(),
+                2,
+                Ok((
+                    ColabUsage {
+                        balance_x100: 200_000,
+                        rate_per_hr_x100: 180,
+                        active_assignments: 1,
+                    },
+                    vec![mk_unnamed_cli_session("m-s-acc2", "L4")],
+                )),
+            ),
+        ];
+        let (st_one_opt, _, _) = merge_isolated_slot_results_with(
+            one_active,
+            Some(legacy_sf.clone()),
+            None,
+            now,
+            |_| false,
+        );
+        let st_one = st_one_opt.expect("state");
+        assert!(st_one.idle_alert.is_none());
+        assert_eq!(st_one.sessions.len(), 1);
+        assert!(st_one.sessions[0].from_status_file);
+        assert_eq!(st_one.sessions[0].account.as_deref(), Some("acc2"));
+        assert_eq!(st_one.sessions[0].run_name.as_deref(), Some("legacy-run"));
+
+        // 2. Same legacy `account: None` session when TWO accounts are active: must NOT guess;
+        //    after >2m triggers OrphanAssignment.
+        let two_active: Vec<SlotPollResult> = vec![
+            (
+                "acc1".to_string(),
+                2,
+                Ok((
+                    ColabUsage {
+                        balance_x100: 100_000,
+                        rate_per_hr_x100: 180,
+                        active_assignments: 1,
+                    },
+                    vec![mk_unnamed_cli_session("m-s-acc1", "L4")],
+                )),
+            ),
+            (
+                "acc2".to_string(),
+                2,
+                Ok((
+                    ColabUsage {
+                        balance_x100: 200_000,
+                        rate_per_hr_x100: 180,
+                        active_assignments: 1,
+                    },
+                    vec![mk_unnamed_cli_session("m-s-acc2", "T4")],
+                )),
+            ),
+        ];
+        let prev_old = ColabState {
+            orphan_active_since: Some(now - 180),
+            ..ColabState::default()
+        };
+        let (st_two_opt, _, _) = merge_isolated_slot_results_with(
+            two_active,
+            Some(legacy_sf),
+            Some(&prev_old),
+            now,
+            |_| false,
+        );
+        let st_two = st_two_opt.expect("state");
+        assert!(st_two.sessions.iter().all(|s| !s.from_status_file));
+        assert!(matches!(
+            st_two.idle_alert.as_ref().map(|a| &a.reason),
+            Some(ColabIdleReason::OrphanAssignment { elapsed_secs: 180 })
+        ));
+
+        // 3. Multi-account where acc1 has a valid `colab_account` session, while acc2 has an
+        //    active assignment with NO managed session for >2m: must still fire OrphanAssignment.
+        let partial_sf = parse_colab_status_json(
+            r#"{
+                "updatedAt": "2026-12-02T08:29:30Z",
+                "sessions": [{
+                    "name": "train-acc1",
+                    "gpu": "L4",
+                    "colab_account": "acc1",
+                    "remoteIndependent": true,
+                    "runName": "exp1",
+                    "step": 100,
+                    "lastLogAt": "2026-12-02T08:29:00Z"
+                }]
+            }"#,
+        )
+        .expect("partial sf");
+        let partial_results: Vec<SlotPollResult> = vec![
+            (
+                "acc1".to_string(),
+                2,
+                Ok((
+                    ColabUsage {
+                        balance_x100: 100_000,
+                        rate_per_hr_x100: 180,
+                        active_assignments: 1,
+                    },
+                    vec![mk_unnamed_cli_session("m-s-acc1", "L4")],
+                )),
+            ),
+            (
+                "acc2".to_string(),
+                2,
+                Ok((
+                    ColabUsage {
+                        balance_x100: 200_000,
+                        rate_per_hr_x100: 196,
+                        active_assignments: 1,
+                    },
+                    vec![mk_unnamed_cli_session("m-s-acc2-orphan", "T4")],
+                )),
+            ),
+        ];
+        let (st_partial_opt, _, _) = merge_isolated_slot_results_with(
+            partial_results,
+            Some(partial_sf),
+            Some(&prev_old),
+            now,
+            |_| false,
+        );
+        let st_partial = st_partial_opt.expect("state");
+        let alert = st_partial
+            .idle_alert
+            .as_ref()
+            .expect("orphan alert for acc2");
+        assert_eq!(alert.gpu, "T4");
+        assert!(matches!(
+            alert.reason,
+            ColabIdleReason::OrphanAssignment { elapsed_secs: 180 }
+        ));
+
+        // 4. Real DeadPid (non-remoteIndependent) and LogStalled (>5m) still trigger.
+        let dead_sf = parse_colab_status_json(
+            r#"{
+                "sessions": [{
+                    "name": "local-job",
+                    "gpu": "L4",
+                    "colab_account": "acc1",
+                    "localPid": 55555,
+                    "lastLogAt": "2026-12-02T08:29:30Z"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let dead_results: Vec<SlotPollResult> = vec![(
+            "acc1".to_string(),
+            2,
+            Ok((
+                ColabUsage {
+                    balance_x100: 100_000,
+                    rate_per_hr_x100: 180,
+                    active_assignments: 1,
+                },
+                vec![mk_unnamed_cli_session("m-s-dead", "L4")],
+            )),
+        )];
+        let (st_dead, _, _) =
+            merge_isolated_slot_results_with(dead_results, Some(dead_sf), None, now, |_| false);
+        assert!(matches!(
+            st_dead.unwrap().idle_alert.map(|a| a.reason),
+            Some(ColabIdleReason::DeadPid { pid: 55555, .. })
+        ));
+
+        let stalled_sf = parse_colab_status_json(
+            r#"{
+                "sessions": [{
+                    "name": "stalled-remote",
+                    "gpu": "A100",
+                    "colabAccount": "acc1",
+                    "remoteIndependent": true,
+                    "localPid": 66666,
+                    "lastLogAt": "2026-12-02T08:20:00Z"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let stalled_results: Vec<SlotPollResult> = vec![(
+            "acc1".to_string(),
+            2,
+            Ok((
+                ColabUsage {
+                    balance_x100: 100_000,
+                    rate_per_hr_x100: 196,
+                    active_assignments: 1,
+                },
+                vec![mk_unnamed_cli_session("m-s-stalled", "A100")],
+            )),
+        )];
+        let (st_stalled, _, _) = merge_isolated_slot_results_with(
+            stalled_results,
+            Some(stalled_sf),
+            None,
+            now,
+            |_| false,
+        );
+        assert!(matches!(
+            st_stalled.unwrap().idle_alert.map(|a| a.reason),
+            Some(ColabIdleReason::LogStalled {
+                stalled_secs: 600,
+                ..
+            })
+        ));
     }
 }

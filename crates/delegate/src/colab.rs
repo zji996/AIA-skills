@@ -157,6 +157,7 @@ pub struct ColabSessionView {
     pub last_log_raw: Option<String>,
     pub run_name: Option<String>,
     pub step: Option<String>,
+    pub remote_independent: bool,
 }
 
 impl ColabSessionView {
@@ -193,6 +194,9 @@ impl ColabSessionView {
         }
         if let Some(ref st) = self.step {
             obj.insert("step".into(), json!(st));
+        }
+        if self.remote_independent {
+            obj.insert("remoteIndependent".into(), json!(true));
         }
         Value::Object(obj)
     }
@@ -675,6 +679,35 @@ fn value_step(v: &Value) -> Option<String> {
     }
 }
 
+const ACCOUNT_FIELD_KEYS: &[&str] = &["account", "accountId", "colab_account", "colabAccount"];
+const ACCOUNT_ITEM_ID_KEYS: &[&str] = &[
+    "id",
+    "name",
+    "email",
+    "account",
+    "accountId",
+    "colab_account",
+    "colabAccount",
+];
+
+fn read_account_field(v: &Value) -> Option<String> {
+    value_str(v, ACCOUNT_FIELD_KEYS)
+}
+
+fn is_remote_independent_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "remote"
+            | "detached"
+            | "remote_detached"
+            | "remote-detached"
+            | "remote_only"
+            | "remote-only"
+            | "independent"
+            | "external"
+    )
+}
+
 fn parse_session_obj(
     obj: &Value,
     default_account: Option<&str>,
@@ -688,8 +721,7 @@ fn parse_session_obj(
         .unwrap_or_else(|| "GPU".to_string());
     let shape = value_str(obj, &["shape", "machineShape"]).unwrap_or_default();
     let variant = value_str(obj, &["variant"]).unwrap_or_default();
-    let account = value_str(obj, &["account", "accountId"])
-        .or_else(|| default_account.map(str::to_string));
+    let account = read_account_field(obj).or_else(|| default_account.map(str::to_string));
     let rate = value_f64(obj, &["rate", "usageRate", "consumptionRateHourly"]);
     let local_pid = value_i32(obj, &["localPid", "local_pid", "pid"]).or_else(|| {
         single_fallback.and_then(|d| value_i32(d, &["localPid", "local_pid", "pid"]))
@@ -705,6 +737,15 @@ fn parse_session_obj(
     let run_name = value_str(obj, &["runName", "run_name"])
         .or_else(|| single_fallback.and_then(|d| value_str(d, &["runName", "run_name"])));
     let step = value_step(obj).or_else(|| single_fallback.and_then(value_step));
+    let remote_flag = obj
+        .get("remote")
+        .and_then(Value::as_bool)
+        .or_else(|| obj.get("remoteOnly").and_then(Value::as_bool))
+        .or_else(|| obj.get("remoteIndependent").and_then(Value::as_bool))
+        .or_else(|| obj.get("remote_independent").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let status = value_str(obj, &["status"]).unwrap_or_default();
+    let remote_independent = remote_flag || is_remote_independent_status(&status);
 
     ColabSessionView {
         name,
@@ -719,6 +760,7 @@ fn parse_session_obj(
         last_log_raw,
         run_name,
         step,
+        remote_independent,
     }
 }
 
@@ -738,7 +780,7 @@ pub fn evaluate_document(
     let top_gpu = value_str(doc, &["gpu", "hardware", "accelerator"]);
     let top_run_name = value_str(doc, &["runName", "run_name"]);
     let top_step = value_step(doc);
-    let top_account = value_str(doc, &["account", "accountId"]);
+    let top_account = read_account_field(doc);
 
     let mut accounts: Vec<ColabAccountSummary> = Vec::new();
     let mut auth_failures: Vec<ColabAuthFailure> = Vec::new();
@@ -752,7 +794,7 @@ pub fn evaluate_document(
             if !item.is_object() {
                 continue;
             }
-            let id = value_str(item, &["id", "name", "email", "account"])
+            let id = value_str(item, ACCOUNT_ITEM_ID_KEYS)
                 .unwrap_or_else(|| format!("account-{}", idx + 1));
             let email = value_str(item, &["email"]);
             let label = value_str(item, &["label"]);
@@ -901,28 +943,30 @@ pub fn evaluate_document(
             let stop_session = (!sess.name.is_empty() && sess.name != "?")
                 .then(|| sess.name.clone());
 
-            // Rule 1: localPid does not exist on this machine.
-            if let Some(pid) = sess.local_pid {
-                if !is_pid_alive(pid) {
-                    let ref_ts = sess.last_log_at.or(updated_epoch);
-                    let idle_mins = ref_ts.map_or(0, |t| (now - t).max(0) as u64 / 60);
-                    let mut reason = format!("localPid {pid} 已退出");
-                    if let Some(ts) = sess.last_log_at {
-                        if now - ts > IDLE_LOG_STALE_SECS {
-                            let stale_m = (now - ts).max(0) as u64 / 60;
-                            reason.push_str(&format!("，且日志已 {stale_m}m 无更新"));
+            // Rule 1: localPid does not exist on this machine (skip remote-independent sessions).
+            if !sess.remote_independent {
+                if let Some(pid) = sess.local_pid {
+                    if !is_pid_alive(pid) {
+                        let ref_ts = sess.last_log_at.or(updated_epoch);
+                        let idle_mins = ref_ts.map_or(0, |t| (now - t).max(0) as u64 / 60);
+                        let mut reason = format!("localPid {pid} 已退出");
+                        if let Some(ts) = sess.last_log_at {
+                            if now - ts > IDLE_LOG_STALE_SECS {
+                                let stale_m = (now - ts).max(0) as u64 / 60;
+                                reason.push_str(&format!("，且日志已 {stale_m}m 无更新"));
+                            }
                         }
+                        idle_alerts.push(IdleAlert {
+                            gpu: sess.gpu.clone(),
+                            idle_mins,
+                            rate: sess_rate,
+                            session: stop_session,
+                            account: sess.account.clone(),
+                            reason_code: "dead_pid",
+                            reason_text: reason,
+                        });
+                        continue;
                     }
-                    idle_alerts.push(IdleAlert {
-                        gpu: sess.gpu.clone(),
-                        idle_mins,
-                        rate: sess_rate,
-                        session: stop_session,
-                        account: sess.account.clone(),
-                        reason_code: "dead_pid",
-                        reason_text: reason,
-                    });
-                    continue;
                 }
             }
 
@@ -1381,7 +1425,7 @@ pub fn merge_refresh_into_doc(
     // If multi-account list is present and identifies a local/default account (or has 1 entry),
     // update that account entry and recompute totals across all accounts.
     let mut updated_multi_account = false;
-    let top_acc_id = value_str(&doc, &["account", "accountId"]);
+    let top_acc_id = read_account_field(&doc);
     if let Some(obj) = doc.as_object_mut() {
         clear_auth_failed_fields(obj);
     }
@@ -1395,7 +1439,7 @@ pub fn merge_refresh_into_doc(
                         || b(a, "default")
                         || top_acc_id
                             .as_deref()
-                            .is_some_and(|id| value_str(a, &["id", "name", "email"]).as_deref() == Some(id))
+                            .is_some_and(|id| value_str(a, ACCOUNT_ITEM_ID_KEYS).as_deref() == Some(id))
                 })
                 .or_else(|| (accounts.len() == 1).then_some(0));
             if let Some(idx) = target_idx {
@@ -1464,7 +1508,7 @@ fn record_auth_failure_in_doc(
     };
     let top_acc_id = target_account
         .map(str::to_string)
-        .or_else(|| value_str(doc, &["account", "accountId"]));
+        .or_else(|| read_account_field(doc));
     let mut marked_account = false;
     if let Some(accounts) = doc.get_mut("accounts").and_then(Value::as_array_mut) {
         if !accounts.is_empty() {
@@ -1472,7 +1516,7 @@ fn record_auth_failure_in_doc(
                 .iter()
                 .position(|a| {
                     target_account.is_some_and(|tid| {
-                        value_str(a, &["id", "name", "email"]).as_deref() == Some(tid)
+                        value_str(a, ACCOUNT_ITEM_ID_KEYS).as_deref() == Some(tid)
                     })
                 })
                 .or_else(|| {
@@ -1481,7 +1525,7 @@ fn record_auth_failure_in_doc(
                             || b(a, "active")
                             || b(a, "default")
                             || top_acc_id.as_deref().is_some_and(|id| {
-                                value_str(a, &["id", "name", "email"]).as_deref() == Some(id)
+                                value_str(a, ACCOUNT_ITEM_ID_KEYS).as_deref() == Some(id)
                             })
                     })
                 })
@@ -2427,7 +2471,7 @@ fn build_account_list_items(
         .and_then(Value::as_array)
     {
         for item in arr {
-            if let Some(id) = value_str(item, &["id", "name", "email", "account"]) {
+            if let Some(id) = value_str(item, ACCOUNT_ITEM_ID_KEYS) {
                 status_by_id.insert(id, item);
             }
         }
@@ -2440,7 +2484,7 @@ fn build_account_list_items(
         .map(str::to_string)
         .or_else(|| {
             existing_status
-                .and_then(|d| value_str(d, &["account", "accountId"]))
+                .and_then(read_account_field)
                 .filter(|a| aliases.iter().any(|x| x == a))
         });
 
@@ -2745,7 +2789,7 @@ fn index_existing_sessions(
             if !item.is_object() {
                 continue;
             }
-            let acc = value_str(item, &["account", "accountId"])
+            let acc = read_account_field(item)
                 .or_else(|| fallback_acc.map(str::to_string))
                 .unwrap_or_default();
             if let Some(ep) = value_str(item, &["endpoint"]) {
@@ -2759,11 +2803,11 @@ fn index_existing_sessions(
         }
     };
     if let Some(arr) = doc.get("sessions").and_then(Value::as_array) {
-        ingest(arr, value_str(doc, &["account", "accountId"]).as_deref());
+        ingest(arr, read_account_field(doc).as_deref());
     }
     if let Some(accs) = doc.get("accounts").and_then(Value::as_array) {
         for acc_obj in accs {
-            let acc_id = value_str(acc_obj, &["id", "name", "email", "account"]);
+            let acc_id = value_str(acc_obj, ACCOUNT_ITEM_ID_KEYS);
             if let Some(arr) = acc_obj.get("sessions").and_then(Value::as_array) {
                 ingest(arr, acc_id.as_deref());
             }
@@ -2808,6 +2852,7 @@ fn merge_parsed_sessions_for_account(
                 last_log_raw: None,
                 run_name: None,
                 step: None,
+                remote_independent: false,
             }
         };
         sv.name = fsess.name.clone();
@@ -2844,7 +2889,7 @@ fn sync_accounts_into_doc(
     let mut prev_by_id: HashMap<String, Value> = HashMap::new();
     if let Some(arr) = doc.get("accounts").and_then(Value::as_array) {
         for item in arr {
-            if let Some(id) = value_str(item, &["id", "name", "email", "account"]) {
+            if let Some(id) = value_str(item, ACCOUNT_ITEM_ID_KEYS) {
                 prev_by_id.insert(id, item.clone());
             }
         }
@@ -5751,5 +5796,193 @@ esac
         assert!(err.contains("a-zero：余额不足"), "err={err}");
         assert!(err.contains("b-full：满 2/2"), "err={err}");
         assert!(err.contains("c-expired：掉登录"), "err={err}");
+    }
+
+    #[test]
+    fn colab_account_aliases_prevent_false_orphan_and_preserve_real_alerts() {
+        let now = iso_epoch("2026-12-02T08:30:00Z").unwrap();
+        let file = PathBuf::from("/tmp/colab-status.json");
+
+        // 1. Multi-account status file written by `run_on_colab.py` using `colab_account` /
+        //    `colabAccount` and `remoteIndependent: true` (remote PID not alive locally):
+        //    all sessions map to their respective accounts, show real runName/step, and produce
+        //    zero idle_alerts.
+        let doc = json!({
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-02T08:29:30Z",
+            "colab_account": "acc1",
+            "accounts": [
+                {
+                    "id": "acc1",
+                    "balance": 2400.0,
+                    "usageRate": 1.80,
+                    "activeAssignments": 1,
+                    "maxConcurrent": 2,
+                    "updatedAt": "2026-12-02T08:20:00Z"
+                },
+                {
+                    "id": "acc2",
+                    "balance": 1500.0,
+                    "usageRate": 1.96,
+                    "activeAssignments": 1,
+                    "maxConcurrent": 2,
+                    "updatedAt": "2026-12-02T08:20:00Z"
+                },
+                {
+                    "id": "acc3",
+                    "balance": 1000.0,
+                    "usageRate": 0.0,
+                    "activeAssignments": 0,
+                    "maxConcurrent": 2
+                }
+            ],
+            "sessions": [
+                {
+                    "name": "remote-l4",
+                    "gpu": "L4",
+                    "colab_account": "acc1",
+                    "remoteIndependent": true,
+                    "localPid": 88881,
+                    "runName": "exp-l4",
+                    "step": 4200,
+                    "lastLogAt": "2026-12-02T08:29:00Z"
+                },
+                {
+                    "name": "remote-a100",
+                    "gpu": "A100",
+                    "colabAccount": "acc2",
+                    "remoteIndependent": true,
+                    "localPid": 88882,
+                    "runName": "exp-a100",
+                    "step": 950,
+                    "lastLogAt": "2026-12-02T08:28:30Z"
+                }
+            ]
+        });
+        let snap = evaluate_document(&doc, file.clone(), now, |_| false);
+        assert!(
+            snap.idle_alerts.is_empty(),
+            "expected no false idle alerts, got {:?}",
+            snap.idle_alerts
+        );
+        assert_eq!(snap.sessions.len(), 2);
+        assert_eq!(snap.sessions[0].account.as_deref(), Some("acc1"));
+        assert_eq!(snap.sessions[0].run_name.as_deref(), Some("exp-l4"));
+        assert_eq!(snap.sessions[0].step.as_deref(), Some("4200"));
+        assert!(snap.sessions[0].remote_independent);
+        assert_eq!(snap.sessions[1].account.as_deref(), Some("acc2"));
+        assert_eq!(snap.sessions[1].run_name.as_deref(), Some("exp-a100"));
+        assert_eq!(snap.sessions[1].step.as_deref(), Some("950"));
+        assert!(snap.sessions[1].remote_independent);
+
+        // 2. Priority check: account > accountId > colab_account > colabAccount.
+        assert_eq!(
+            read_account_field(&json!({
+                "account": "p1",
+                "accountId": "p2",
+                "colab_account": "p3",
+                "colabAccount": "p4"
+            }))
+            .as_deref(),
+            Some("p1")
+        );
+        assert_eq!(
+            read_account_field(&json!({
+                "account": "   ",
+                "accountId": "p2",
+                "colab_account": "p3",
+                "colabAccount": "p4"
+            }))
+            .as_deref(),
+            Some("p2")
+        );
+        assert_eq!(
+            read_account_field(&json!({
+                "colab_account": "p3",
+                "colabAccount": "p4"
+            }))
+            .as_deref(),
+            Some("p3")
+        );
+        assert_eq!(
+            read_account_field(&json!({
+                "colabAccount": "p4"
+            }))
+            .as_deref(),
+            Some("p4")
+        );
+
+        // 3. True orphan_assignment on an uncovered account (>2m) still triggers,
+        //    while the covered `colab_account` does not.
+        let orphan_multi = json!({
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-02T08:29:30Z",
+            "accounts": [
+                {
+                    "id": "acc1",
+                    "balance": 2400.0,
+                    "usageRate": 1.80,
+                    "activeAssignments": 1,
+                    "maxConcurrent": 2,
+                    "updatedAt": "2026-12-02T08:20:00Z"
+                },
+                {
+                    "id": "acc2",
+                    "balance": 1500.0,
+                    "usageRate": 1.96,
+                    "activeAssignments": 1,
+                    "maxConcurrent": 2,
+                    "orphanSinceAt": "2026-12-02T08:25:00Z"
+                }
+            ],
+            "sessions": [
+                {
+                    "name": "remote-l4",
+                    "gpu": "L4",
+                    "colab_account": "acc1",
+                    "remoteIndependent": true,
+                    "runName": "exp-l4",
+                    "step": 4200,
+                    "lastLogAt": "2026-12-02T08:29:00Z"
+                }
+            ]
+        });
+        let snap_orphan = evaluate_document(&orphan_multi, file.clone(), now, |_| false);
+        assert_eq!(snap_orphan.idle_alerts.len(), 1);
+        assert_eq!(snap_orphan.idle_alerts[0].reason_code, "orphan_assignment");
+        assert_eq!(snap_orphan.idle_alerts[0].account.as_deref(), Some("acc2"));
+        assert_eq!(snap_orphan.idle_alerts[0].idle_mins, 5);
+
+        // 4. Real DeadPid (non-remoteIndependent) and LogStalled (>5m even on remoteIndependent)
+        //    still trigger as before.
+        let real_alerts = json!({
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-02T08:29:30Z",
+            "activeAssignments": 2,
+            "usageRate": 3.60,
+            "sessions": [
+                {
+                    "name": "local-dead",
+                    "gpu": "L4",
+                    "colab_account": "acc1",
+                    "localPid": 77777,
+                    "lastLogAt": "2026-12-02T08:29:00Z"
+                },
+                {
+                    "name": "remote-stalled",
+                    "gpu": "T4",
+                    "colabAccount": "acc2",
+                    "remoteIndependent": true,
+                    "localPid": 88888,
+                    "lastLogAt": "2026-12-02T08:20:00Z"
+                }
+            ]
+        });
+        let snap_real = evaluate_document(&real_alerts, file, now, |_| false);
+        assert_eq!(snap_real.idle_alerts.len(), 2);
+        assert_eq!(snap_real.idle_alerts[0].reason_code, "dead_pid");
+        assert_eq!(snap_real.idle_alerts[0].account.as_deref(), Some("acc1"));
+        assert_eq!(snap_real.idle_alerts[1].reason_code, "log_stale");
+        assert_eq!(snap_real.idle_alerts[1].account.as_deref(), Some("acc2"));
     }
 }
