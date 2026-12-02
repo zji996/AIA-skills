@@ -5,14 +5,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILLS_SRC="$REPO_ROOT/skills"
 MARKER=".aia-skills-install"
 
-# Record which host config directories already existed before install.sh creates skill dirs.
-HAD_CLAUDE=0
-[ -d "$HOME/.claude" ] && HAD_CLAUDE=1
-HAD_GEMINI=0
-[ -d "$HOME/.gemini" ] && HAD_GEMINI=1
-HAD_CODEX=0
-[ -d "$HOME/.codex" ] && HAD_CODEX=1
-
 # Shared directories and the agents that scan each of them.
 PRIMARY_DIRS=(
   "$HOME/.agents/skills"
@@ -33,23 +25,6 @@ declare -A OWN_DIR=(
   [kilo]="$HOME/.kilo/skills"
 )
 MANAGED_DIRS=("${PRIMARY_DIRS[@]}" "$HOME/.codex/skills" "$HOME/.cursor/skills" "$HOME/.kilo/skills")
-
-find_delegate_bin() {
-  local cand
-  for cand in \
-    "${DELEGATE_BIN:-}" \
-    "$SKILLS_SRC/delegate/bin/delegate" \
-    "${CARGO_TARGET_DIR:-$REPO_ROOT/crates/delegate/target}/debug/delegate" \
-    "$HOME/.agents/skills/delegate/bin/delegate" \
-    "$HOME/.claude/skills/delegate/bin/delegate" \
-    "$(command -v delegate 2>/dev/null || true)"; do
-    if [ -n "$cand" ] && [ -x "$cand" ]; then
-      printf '%s\n' "$cand"
-      return 0
-    fi
-  done
-  return 1
-}
 
 usage() {
   cat >&2 <<'EOF'
@@ -156,14 +131,6 @@ if [ "$ACTION" = uninstall ]; then
     removed=$((removed + 1))
     echo "  [Removed] $entry"
   done < <(owned_entries)
-  if [ ${#SELECTED_SKILLS[@]} -eq 0 ] || [[ " ${SELECTED_SKILLS[*]} " == *" delegate "* ]]; then
-    delegate_bin="$(find_delegate_bin || true)"
-    if [ -n "$delegate_bin" ]; then
-      [ -f "$HOME/.claude/settings.json" ] && "$delegate_bin" install-hooks --host claude --uninstall
-      [ -f "$HOME/.gemini/config/hooks.json" ] && "$delegate_bin" install-hooks --host agy --uninstall
-      [ -f "$HOME/.codex/hooks.json" ] && "$delegate_bin" install-hooks --host codex --uninstall
-    fi
-  fi
   echo "Done! Removed $removed entries."
   exit 0
 fi
@@ -259,13 +226,6 @@ replace_entry() {
 }
 
 echo "=== Installing AIA-skills ($MODE) ==="
-# A skill that declares `binary:` gets its prebuilt binary first, so a copy carries it too.
-# AIA_SKILLS_SKIP_BINARIES=1 leaves binaries alone (offline checks, tests of the installer itself).
-for skill in "${SELECTED_SKILLS[@]}"; do
-  if [ -z "${AIA_SKILLS_SKIP_BINARIES:-}" ] && [ -n "$(frontmatter_value "$SKILLS_SRC/$skill/SKILL.md" binary)" ]; then
-    "$REPO_ROOT/scripts/fetch-binary.sh" "$skill" || { echo "Skipping $skill: its binary is missing" >&2; exit 1; }
-  fi
-done
 for skill in "${SELECTED_SKILLS[@]}"; do
   plan_skill "$skill"
   src="$SKILLS_SRC/$skill"
@@ -302,33 +262,5 @@ while IFS= read -r entry; do
   remove_entry "$entry"
   echo "  [Pruned] $entry (source skill no longer exists)"
 done < <(owned_entries)
-
-# When a supported controller config dir already existed and delegate is installed,
-# wire its Stop/PreToolUse hooks via the single `delegate install-hooks` entrypoint.
-for skill in "${SELECTED_SKILLS[@]}"; do
-  if [ "$skill" = delegate ]; then
-    delegate_bin="$(find_delegate_bin || true)"
-    if [ -n "$delegate_bin" ]; then
-      [ "$HAD_CLAUDE" -eq 1 ] && "$delegate_bin" install-hooks --host claude
-      [ "$HAD_GEMINI" -eq 1 ] && "$delegate_bin" install-hooks --host agy
-      [ "$HAD_CODEX" -eq 1 ] && "$delegate_bin" install-hooks --host codex
-    fi
-    break
-  fi
-done
-
-# Warm up delegate's state index and archive usage cache asynchronously on install/upgrade.
-if [ -z "${AIA_SKILLS_SKIP_BINARIES:-}" ]; then
-  for skill in "${SELECTED_SKILLS[@]}"; do
-    if [ "$skill" = delegate ]; then
-      delegate_state="${XDG_STATE_HOME:-$HOME/.local/state}/delegate"
-      delegate_bin="$SKILLS_SRC/delegate/bin/delegate"
-      if [ -d "$delegate_state" ] && [ -x "$delegate_bin" ]; then
-        "$delegate_bin" _gc-worker </dev/null >/dev/null 2>&1 &
-      fi
-      break
-    fi
-  done
-fi
 
 echo "Done! Installed ${#SELECTED_SKILLS[@]} skills."

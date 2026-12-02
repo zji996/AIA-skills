@@ -4,8 +4,8 @@
 Tests are black-box and isolated by their own temporary directories, so whole test methods can
 run side by side. Heavy ThreadPoolExecutor stress tests (or tests marked `_stress_serial = True`)
 are split out of the parallel worker pool and executed serially afterward so they do not starve
-other tests. Workers are forked after discovery, so module-level setup (such as building the
-delegate binary) happens once. Slowest tests are listed so the suite can be kept lean.
+other tests. Workers are forked after discovery so module-level setup runs once. Slowest tests
+are listed so the suite can be kept lean.
 
     run-tests.py [-j N] [-k PATTERN] [--slowest N] [--repeat N]
 """

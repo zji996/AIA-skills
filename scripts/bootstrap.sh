@@ -10,17 +10,13 @@ MIRROR_URL="${AIA_SKILLS_MIRROR:-https://github.com/zji996/AIA-skills.git}"
 usage() {
   cat >&2 <<'EOF'
 usage: bootstrap.sh [--dir <path>] [--ref <branch|tag>] [--github | --source <git-url>]
-                    [--with-pi | --with-pi-sync] [install options...]
+                    [install options...]
 
-  --dir           checkout location (default: $AIA_SKILLS_DIR or ~/.local/share/aia-skills)
-  --ref           branch or tag to install (default: main)
-  --github        clone from GitHub instead of the primary repository
-  --source        clone from a specific git URL
-  --with-pi       also install or update Pi via the bundled pi-kit, keeping existing
-                  Pi settings and packages (pi-kit --additive); needed by delegate
-  --with-pi-sync  same, but apply pi-kit's full declarative setup (pi-kit --sync)
+  --dir     checkout location (default: $AIA_SKILLS_DIR or ~/.local/share/aia-skills)
+  --ref     branch or tag to install (default: main)
+  --github  clone from GitHub instead of the primary repository
+  --source  clone from a specific git URL
 Remaining arguments go to scripts/install.sh, e.g. --copy, --force or skill names.
-Set PI_KIT_MIRROR=cn to force npm mirrors (npmmirror).
 Re-running the same command updates an existing checkout.
 EOF
   exit 2
@@ -29,19 +25,8 @@ EOF
 log() { printf '==> %s\n' "$*" >&2; }
 die() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
 
-# pi-kit is a submodule with a URL relative to the checkout's origin, so it
-# comes from the same host the skills were cloned from.
-install_pi() {
-  local dir=$1 mode=$2
-  log "Installing Pi via pi-kit ($mode)"
-  git -C "$dir" submodule sync --quiet -- third_party/pi-kit
-  GIT_TERMINAL_PROMPT=0 git -C "$dir" submodule update --init --quiet -- third_party/pi-kit ||
-    die "could not fetch third_party/pi-kit; skills are installed, re-run to retry Pi"
-  sh "$dir/third_party/pi-kit/install.sh" "--$mode" </dev/null || die "pi-kit failed; skills are installed, re-run to retry Pi"
-}
-
 main() {
-  local dir="${AIA_SKILLS_DIR:-$HOME/.local/share/aia-skills}" ref=main source="" pi_mode=""
+  local dir="${AIA_SKILLS_DIR:-$HOME/.local/share/aia-skills}" ref=main source=""
   local install_args=()
   while (( $# )); do
     case "$1" in
@@ -49,8 +34,6 @@ main() {
       --ref) [[ $# -ge 2 ]] || usage; ref=$2; shift 2 ;;
       --github) source=$MIRROR_URL; shift ;;
       --source) [[ $# -ge 2 ]] || usage; source=$2; shift 2 ;;
-      --with-pi) pi_mode=additive; shift ;;
-      --with-pi-sync) pi_mode=sync; shift ;;
       -h|--help) usage ;;
       *) install_args+=("$1"); shift ;;
     esac
@@ -86,7 +69,6 @@ main() {
   fi
 
   "$dir/scripts/install.sh" ${install_args[@]+"${install_args[@]}"}
-  [[ -z "$pi_mode" ]] || install_pi "$dir" "$pi_mode"
   log "Installed from $dir ($(git -C "$dir" describe --tags --always 2>/dev/null)). Re-run this command to update."
 }
 

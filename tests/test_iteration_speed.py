@@ -18,29 +18,11 @@ SPEC.loader.exec_module(GATE)
 
 
 def source_binary():
-    override = os.environ.get("DELEGATE_BIN")
-    if override:
-        return Path(override).resolve()
-    crate = ROOT / "crates/delegate"
-    if not (crate / "Cargo.toml").is_file() or not shutil.which("cargo"):
-        return None
-    built = subprocess.run(
-        ["cargo", "build", "--locked", "--quiet", "--message-format=json-render-diagnostics"],
-        cwd=crate,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    if built.returncode:
-        raise RuntimeError("cargo build of crates/delegate failed")
-    for line in built.stdout.splitlines():
-        event = json.loads(line)
-        if (
-            event.get("reason") == "compiler-artifact"
-            and event.get("executable")
-            and event["target"]["name"] == "delegate"
-        ):
-            return Path(event["executable"]).resolve()
-    raise RuntimeError("cargo build of crates/delegate produced no delegate executable")
+    for var in ("ITERATION_SPEED_NATIVE_BIN", "RWAY_BIN", "DELEGATE_BIN"):
+        override = os.environ.get(var)
+        if override:
+            return Path(override).resolve()
+    return None
 
 
 NATIVE_BIN = source_binary()
@@ -82,6 +64,7 @@ class IterationSpeedTests(unittest.TestCase):
         self.home.mkdir()
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("CARGO_", "RUST", "UV_", "XDG_", "ITERATION_SPEED_"))}
+        self.env.pop("RWAY_BIN", None)
         self.env.pop("DELEGATE_BIN", None)
         self.env.update(
             HOME=str(self.home),
@@ -384,8 +367,43 @@ class IterationSpeedTests(unittest.TestCase):
         self.assertIn("rust\t", report.stdout)
         self.assertIn("flaky\t", report.stdout)
 
+    def test_shim_prefers_rway_then_falls_back_to_delegate_and_python(self):
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        rway_bin = fake_bin / "rway"
+        delegate_bin = fake_bin / "delegate"
+        rway_bin.write_text("#!/bin/sh\nif [ \"$2\" = '--help' ]; then exit 0; fi\necho VIA_RWAY\n")
+        delegate_bin.write_text("#!/bin/sh\nif [ \"$2\" = '--help' ]; then exit 0; fi\necho VIA_DELEGATE\n")
+        rway_bin.chmod(0o755)
+        delegate_bin.chmod(0o755)
 
-@unittest.skipIf(NATIVE_BIN is None, "cargo / crates/delegate not available for native tests")
+        shim_env = dict(self.env)
+        shim_env.pop("ITERATION_SPEED_NO_NATIVE", None)
+        # Keep system utilities (python3, git, sh) while shadowing rway/delegate with fake_bin first.
+        shim_env["PATH"] = f"{fake_bin}:{shim_env.get('PATH', '')}"
+
+        # 1. Both rway and delegate available -> prefers rway.
+        res_rway = subprocess.run([str(SCRIPT), "gate", "--name", "shim", "--", "true"],
+                                  cwd=self.repo, env=shim_env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(res_rway.returncode, 0, res_rway.stderr)
+        self.assertEqual(res_rway.stdout.strip(), "VIA_RWAY")
+
+        # 2. rway lacks subcommand -> falls back to delegate.
+        rway_bin.write_text("#!/bin/sh\nexit 2\n")
+        res_del = subprocess.run([str(SCRIPT), "gate", "--name", "shim", "--", "true"],
+                                 cwd=self.repo, env=shim_env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(res_del.returncode, 0, res_del.stderr)
+        self.assertEqual(res_del.stdout.strip(), "VIA_DELEGATE")
+
+        # 3. Neither supports subcommand -> falls back to built-in Python gate.py.
+        delegate_bin.write_text("#!/bin/sh\nexit 2\n")
+        res_py = subprocess.run([str(SCRIPT), "gate", "--name", "shim", "--", "true"],
+                                cwd=self.repo, env=shim_env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(res_py.returncode, 0, res_py.stderr)
+        self.assertIn("Gate shim:", res_py.stderr)
+
+
+@unittest.skipIf(NATIVE_BIN is None, "ITERATION_SPEED_NATIVE_BIN / RWAY_BIN / DELEGATE_BIN not set")
 class NativeIterationSpeedTests(IterationSpeedTests):
     """Run all gate/step/steps tests through the native `delegate` binary plus native-only parity checks."""
 
@@ -414,6 +432,7 @@ class NativeIterationSpeedTests(IterationSpeedTests):
     test_time_missing_command_does_not_write = None
     test_gate_budget_and_regression_boundaries = None
     test_cargo_parser_handles_split_streams_ansi_and_unknown_output = None
+    test_shim_prefers_rway_then_falls_back_to_delegate_and_python = None
 
     def test_native_gate_delegate_json_budget_precedence(self):
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)

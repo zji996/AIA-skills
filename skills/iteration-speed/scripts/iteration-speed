@@ -214,15 +214,16 @@ find_native_bin() {
     local candidates=()
     if [ -n "${ITERATION_SPEED_NATIVE_BIN:-}" ]; then
         candidates+=("$ITERATION_SPEED_NATIVE_BIN")
+    elif [ -n "${RWAY_BIN:-}" ]; then
+        candidates+=("$RWAY_BIN")
     elif [ -n "${DELEGATE_BIN:-}" ]; then
         candidates+=("$DELEGATE_BIN")
     else
-        candidates+=(
-            "$SCRIPT_DIR/../../delegate/bin/rway"
-            "$SCRIPT_DIR/../../delegate/bin/delegate"
-        )
         if candidate=$(command -v rway 2>/dev/null); then candidates+=("$candidate"); fi
         if candidate=$(command -v delegate 2>/dev/null); then candidates+=("$candidate"); fi
+    fi
+    if [ "${#candidates[@]}" -eq 0 ]; then
+        return 1
     fi
     for candidate in "${candidates[@]}"; do
         if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ] && "$candidate" "$action" --help >/dev/null 2>&1; then

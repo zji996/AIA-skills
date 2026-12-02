@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `aia-skills`：瘦身本仓库为 6 项通用技能（`agent-handoff`、`agent-interface-design`、`iteration-speed`、`openai-image-gen`、`repo-governance`、`scroll-gesture`）——移除已独立拆仓至 [`rway`](https://github.com/zji996/rway) 的 `crates/`、`skills/delegate/`、`docs/`、`evals/delegate.md`、`evals/novice-fixtures/`、`tests/test_delegate*.py`、`tests/test_eval_novice.py`、`tests/fixtures/`、`third_party/pi-kit`（及 `.gitmodules`）与相关二进制/钩子/同步脚本；精简 `scripts/install.sh`、`scripts/check.sh`、`scripts/verify.sh`、`scripts/bootstrap.sh` 与 `.delegate.json`/`.repo-governance.json`（保留 `install.sh` 的 `owned_entries` 清理机制以自动摘除旧仓 `skills/delegate` 软链并保全外部 `rway` 软链与 `~/.local/bin/{rway,delegate}`）；`iteration-speed` 薄垫片移除旧仓相对路径并按 `rway` 优先、`delegate` 回退查找原生二进制。
 - `delegate`：原生融合 `iteration-speed` 的 `step` / `steps` / `gate` 子命令至 Rust 二进制（支持跨 worktree 内容哈希步骤缓存、门禁预算与 `wait4` CPU 回退检测、`.delegate.json` + `.iteration-speed.json` 双配置兼容），并在 `skills/iteration-speed/scripts/iteration-speed` 保留优先调用原生二进制、非 Linux 自动回退 Python 的薄垫片（W504）。
 - `delegate`：升级代码健康治理与审查卡体量棘轮——`delegate lines` 与 `delegate-tui` 体检里程碑由红色告警降级为中性提醒黄（`达体检线` / 建议 `delegate lines baseline`）、移除 `services/` 默认非生产排除盲区、缓存 v5 零额外 I/O 顺带产出全注册仓生产巨石（`>2.5k`/`>1.5k`）、7 日热度排序与基线子系统净增 Top 5 并在总览代码区附单行紧凑巨石索引；`card.rs` 改用 `lines::prod_code_lines` 彻底消除补内联 `#[cfg(test)]` 误报，落地零配置生产文件增量棘轮（`1,500/+100`、`2,500/+60`）与单测试函数棘轮（`150/+40`，支持独立 `test_fn_size` 开关），并完成历史测试夹具与文档的账号名/主机名开源脱敏。
 
