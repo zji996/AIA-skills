@@ -2665,6 +2665,7 @@ impl App {
         if Some(next) != self.selected_account {
             self.selected_account = Some(next);
             self.detail_scroll = 0;
+            self.account_switch_error = None;
             true
         } else {
             false
@@ -2737,25 +2738,35 @@ impl App {
         }
     }
 
-    pub fn open_host_login_switch_confirm(&mut self) -> bool {
+    pub fn open_host_login_switch_confirm(&mut self) -> AppAction {
         if self.switching_account.is_some() {
             self.set_toast("正在切换账号，请稍候…");
-            return false;
+            return AppAction::Redraw;
         }
         match self.selected_account_row() {
             Some(AccountRow::Auto) => {
                 self.set_toast("主控登录不支持 auto，请先选中具体账号再按 m");
-                false
+                AppAction::Redraw
             }
             Some(AccountRow::Slot(idx)) => {
                 let Some(acct) = self.snapshot.agy_accounts.accounts.get(idx).cloned() else {
                     self.set_toast("当前没有可切换的 agy 账号");
-                    return false;
+                    return AppAction::Redraw;
                 };
                 let agy = &self.snapshot.agy_accounts;
                 if agy.is_host_login(&acct.id) && !agy.live_drifted {
+                    if agy.pending_host_login_slot().is_some() {
+                        let target_id = acct.id;
+                        self.switching_account = Some(target_id.clone());
+                        self.account_switch_error = None;
+                        self.dirty = true;
+                        return AppAction::SwitchAgyHostLogin {
+                            id: target_id,
+                            force: false,
+                        };
+                    }
                     self.set_toast(format!("{} 已是当前主控登录", acct.id));
-                    return false;
+                    return AppAction::Redraw;
                 }
                 let bare_running_count = agy.bare_running_agy_count();
                 let current_host = agy.host_login_display();
@@ -2770,11 +2781,11 @@ impl App {
                     force_suggested,
                 };
                 self.dirty = true;
-                true
+                AppAction::Redraw
             }
             None => {
                 self.set_toast("当前没有可切换的 agy 账号");
-                false
+                AppAction::Redraw
             }
         }
     }
@@ -3498,11 +3509,9 @@ impl App {
                     self.open_account_switch_confirm();
                     AppAction::Redraw
                 }
-                // `m` switches host interactive `~/.gemini` login (`delegate agy login <id>`).
-                KeyCode::Char('m') => {
-                    self.open_host_login_switch_confirm();
-                    AppAction::Redraw
-                }
+                // `m` switches host interactive `~/.gemini` login (`delegate agy login <id>`),
+                // or cancels a pending host switch when pressed on the current host slot.
+                KeyCode::Char('m') => self.open_host_login_switch_confirm(),
                 // `c` confirms quota rate shifts (selected account, or all when on `auto` row).
                 KeyCode::Char('c') => match self.selected_account_row() {
                     Some(AccountRow::Auto) => {
@@ -5324,7 +5333,7 @@ mod quota_two_layer_key_tests {
         );
         app.switching_account = None;
 
-        // `m` on `danny` (already host) -> toast.
+        // `m` on `danny` (already host) without pending -> toast.
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         assert_eq!(app.overlay, Overlay::None);
@@ -5332,6 +5341,19 @@ mod quota_two_layer_key_tests {
             app.toast.as_ref().map(|(m, _)| m.as_str()),
             Some("danny 已是当前主控登录")
         );
+
+        // `m` on `danny` (already host) WITH pending_host_login -> directly emits SwitchAgyHostLogin to cancel pending.
+        app.snapshot.agy_accounts.pending_host_login = Some("alpha".to_string());
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+            AppAction::SwitchAgyHostLogin {
+                id: "danny".to_string(),
+                force: false,
+            }
+        );
+        assert_eq!(app.overlay, Overlay::None);
+        app.switching_account = None;
+        app.snapshot.agy_accounts.pending_host_login = None;
 
         // `m` on `auto` row -> toast; `c` on `auto` row -> ack all.
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));

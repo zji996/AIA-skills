@@ -1035,7 +1035,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
     let is_auto_mode = agy.auto_switch.enabled;
-    let host_lbl = agy.host_login_display_for(&app.revealed_accounts);
+    let host_lbl = agy.host_login_summary_for(&app.revealed_accounts);
     let del_lbl = if is_auto_mode {
         "auto 负载均衡".to_string()
     } else if let Some(active) = agy.active.as_deref().filter(|s| !s.is_empty()) {
@@ -1167,6 +1167,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             };
             let name = acct.display_name(app.is_account_revealed(&acct.id));
             let is_host = agy.is_host_login(&acct.id);
+            let is_pending_host = agy.is_pending_host_login(&acct.id);
             let u24: u64 = acct.usage.hourly_24h.iter().sum();
             let spark = inline_spark_text(&acct.usage.hourly_24h, 10);
             let head_style = if (is_auto_mode && acct_procs > 0) || (!is_auto_mode && acct.active) {
@@ -1176,9 +1177,14 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 bold_primary()
             };
-            if is_host {
+            if let Some((badge, badge_fg)) = if is_host {
+                Some(("[主控]", STATUS_QUEUED))
+            } else if is_pending_host {
+                Some(("[待切主控]", STATUS_PENDING))
+            } else {
+                None
+            } {
                 let left = format!("{prefix} {name} ");
-                let badge = "[主控]";
                 let right = format!(
                     " ({role})  24h {}  {spark}  近1h {}",
                     format_tokens_short(u24),
@@ -1191,7 +1197,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
                     head_spans.push(Span::styled(
                         badge,
                         Style::default()
-                            .fg(STATUS_QUEUED)
+                            .fg(badge_fg)
                             .add_modifier(Modifier::BOLD),
                     ));
                     let rem = inner_w.saturating_sub(left_w + badge_w);
@@ -1349,7 +1355,14 @@ fn build_backup_accounts_compact_line(
             .next()
             .unwrap_or(&disp);
         let is_host = agy.is_host_login(&acct.id);
-        let host_sfx = if is_host { " [主控]" } else { "" };
+        let is_pending_host = agy.is_pending_host_login(&acct.id);
+        let host_sfx = if is_host {
+            " [主控]"
+        } else if is_pending_host {
+            " [待切主控]"
+        } else {
+            ""
+        };
         let procs = agy.running_count_for(&acct.id);
         let proc_sfx = if is_auto_mode && procs > 0 {
             format!("·跑{procs}")
@@ -2127,7 +2140,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     let an = &app.snapshot.analytics;
     let agy = &app.snapshot.agy_accounts;
     let is_auto_mode = agy.auto_switch.enabled;
-    let host_lbl = agy.host_login_display_for(&app.revealed_accounts);
+    let host_lbl = agy.host_login_summary_for(&app.revealed_accounts);
     let del_lbl = if is_auto_mode {
         "auto 负载均衡".to_string()
     } else if let Some(active) = agy.active.as_deref().filter(|s| !s.is_empty()) {
@@ -2185,6 +2198,8 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
             let name = acct.display_name(app.is_account_revealed(&acct.id));
             let host_sfx = if agy.is_host_login(&acct.id) {
                 " [主控]"
+            } else if agy.is_pending_host_login(&acct.id) {
+                " [待切主控]"
             } else {
                 ""
             };

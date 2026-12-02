@@ -7675,7 +7675,9 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
     assert!(host_modal.contains("仅切换本机交互式 agy 主控账号（~/.gemini）"), "{host_modal}");
     assert!(host_modal.contains("当前有 1 个本机主控 agy 进程在跑"), "{host_modal}");
     assert!(
-        host_modal.contains("按 f 强制") && host_modal.contains("--force"),
+        host_modal.contains("Enter/y 预约下次启动生效")
+            && host_modal.contains("f 立即强制切换(--force)")
+            && host_modal.contains("下次启动 agy 自动切换至 alpha"),
         "{host_modal}"
     );
     // Confirming with `f` emits forced SwitchAgyHostLogin.
@@ -7715,5 +7717,119 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
     assert_eq!(
         app.toast.as_ref().map(|(m, _)| m.as_str()),
         Some("主控登录不支持 auto，请先选中具体账号再按 m")
+    );
+}
+
+#[test]
+fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
+    use delegate_tui::app::{AppAction, ViewTab};
+    use delegate_tui::data::parse_snapshot_json;
+
+    let raw = r#"{
+        "schemaVersion": 1,
+        "seq": 2,
+        "generatedEpoch": 1796052900,
+        "repos": [],
+        "work": [],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": [],
+        "candidates": [],
+        "agyAccounts": {
+            "active": "danny",
+            "liveSlot": "danny",
+            "pendingHostLogin": "guimondbuchinsky",
+            "liveEmail": "danny@example.test",
+            "runningAgy": [],
+            "accounts": [
+                {
+                    "id": "danny",
+                    "email": "danny@example.test",
+                    "active": true,
+                    "quota": {
+                        "ok": true,
+                        "ageSeconds": 60,
+                        "entries": [
+                            {"pool": "Gemini", "window": "weekly", "remainingPct": 90.0}
+                        ]
+                    }
+                },
+                {
+                    "id": "guimondbuchinsky",
+                    "email": "gui@example.test",
+                    "active": false,
+                    "quota": {
+                        "ok": true,
+                        "ageSeconds": 60,
+                        "entries": [
+                            {"pool": "Gemini", "window": "weekly", "remainingPct": 80.0}
+                        ]
+                    }
+                }
+            ]
+        }
+    }"#;
+    let snap = parse_snapshot_json(raw, None, None).expect("snapshot parses");
+    assert_eq!(
+        snap.agy_accounts.pending_host_login_slot(),
+        Some("guimondbuchinsky")
+    );
+    assert!(snap.agy_accounts.is_pending_host_login("guimondbuchinsky"));
+    assert!(!snap.agy_accounts.is_pending_host_login("danny"));
+
+    let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
+    app.revealed_accounts.insert("danny".to_string());
+    app.revealed_accounts
+        .insert("guimondbuchinsky".to_string());
+
+    // Overview wide + narrow: shows `danny→待切guimondbuchinsky` and `[待切主控]`.
+    app.tab = ViewTab::Overview;
+    for (w, h) in [(160, 40), (80, 26)] {
+        let ov = render_to_string(&mut app, w, h);
+        assert!(
+            ov.contains("主控: danny→待切guimondbuchinsky"),
+            "overview {w}x{h} missing pending host title:\n{ov}"
+        );
+        assert!(
+            ov.contains("[待切主控]"),
+            "overview {w}x{h} missing [待切主控] badge:\n{ov}"
+        );
+    }
+
+    // Quota wide: title has `主控:danny→待切guimondbuchinsky`, row has `[待切主控]`, detail has cancel hint.
+    app.tab = ViewTab::Quota;
+    app.selected_account = Some(1); // select `guimondbuchinsky`
+    let q_wide = render_to_string(&mut app, 160, 36);
+    assert!(
+        q_wide.contains("主控:danny→待切guimondbuchinsky"),
+        "quota wide missing pending title:\n{q_wide}"
+    );
+    assert!(
+        q_wide.contains("[待切主控]"),
+        "quota wide missing [待切主控] badge:\n{q_wide}"
+    );
+    assert!(
+        q_wide.contains("已预约下次启动 agy 切换为 guimondbuchinsky（选当前主控按 m 可取消预约）"),
+        "quota wide missing pending detail hint:\n{q_wide}"
+    );
+
+    // Pressing `m` on `guimondbuchinsky` with bare_running_count == 0 opens immediate-switch modal.
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    let modal = render_to_string(&mut app, 120, 28);
+    assert!(
+        modal.contains("Enter/y 立即切换 · Esc/n 取消"),
+        "no-bare modal missing immediate hint:\n{modal}"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Selecting `danny` (current host) and pressing `m` directly cancels pending switch.
+    app.selected_account = Some(0);
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+        AppAction::SwitchAgyHostLogin {
+            id: "danny".to_string(),
+            force: false,
+        }
     );
 }

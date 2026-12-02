@@ -198,20 +198,33 @@ fn format_account_col_spans(
     disp_name: &str,
     fallback_id: &str,
     is_host: bool,
+    is_pending_host: bool,
     id_w: usize,
     name_style: Style,
 ) -> Vec<Span<'static>> {
-    if !is_host {
+    let Some((badge, badge_style)) = (if is_host {
+        Some((
+            "[主控]",
+            Style::default()
+                .fg(STATUS_QUEUED)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if is_pending_host {
+        Some((
+            "[待切主控]",
+            Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        None
+    }) else {
         return vec![Span::styled(
             pad_right(&truncate(disp_name, id_w), id_w),
             name_style,
         )];
-    }
-    let badge = "[主控]";
+    };
     let badge_w = display_width(badge);
-    let badge_style = Style::default()
-        .fg(STATUS_QUEUED)
-        .add_modifier(Modifier::BOLD);
     if id_w <= badge_w {
         return vec![Span::styled(
             pad_right(&truncate(badge, id_w), id_w),
@@ -277,7 +290,7 @@ fn render_quota_accounts_pane(
     let host_lbl = app
         .snapshot
         .agy_accounts
-        .host_login_display_for(&app.revealed_accounts);
+        .host_login_summary_for(&app.revealed_accounts);
     let title_text = if app.filter.is_empty() {
         format!(" 账号与额度 · 委派:{del_lbl} · 主控:{host_lbl} ")
     } else {
@@ -496,6 +509,7 @@ fn render_quota_accounts_pane(
         };
         let disp_name = acct.display_name(app.is_account_revealed(&acct.id));
         let is_host = app.snapshot.agy_accounts.is_host_login(&acct.id);
+        let is_pending_host = app.snapshot.agy_accounts.is_pending_host_login(&acct.id);
         let name_style =
             if selected || (!is_auto_mode && acct.active) || (is_auto_mode && acct_procs > 0) {
                 bold_primary()
@@ -507,6 +521,7 @@ fn render_quota_accounts_pane(
             &disp_name,
             &acct.id,
             is_host,
+            is_pending_host,
             id_w,
             name_style,
         ));
@@ -801,7 +816,13 @@ fn format_tui_auto_tier_line(asw: &AgyAutoSwitchInfo) -> String {
 
 fn format_tui_host_login_line(agy: &AgyAccountsState) -> String {
     let host = agy.host_login_display();
-    format!("主控层（~/.gemini）：{host}（独立于委派池；选中具体账号按 m 切换主控登录）")
+    if let Some(pending) = agy.pending_host_login_slot() {
+        format!(
+            "主控层（~/.gemini）：{host} · 已预约下次启动 agy 切换为 {pending}（选当前主控按 m 可取消预约）"
+        )
+    } else {
+        format!("主控层（~/.gemini）：{host}（独立于委派池；选中具体账号按 m 切换主控登录）")
+    }
 }
 
 fn format_account_delegation_role_line(app: &App, acct: &AgyAccountItem) -> String {
@@ -835,18 +856,52 @@ fn format_account_delegation_role_line(app: &App, acct: &AgyAccountItem) -> Stri
 fn format_account_host_role_line(app: &App, acct: &AgyAccountItem) -> (String, Style) {
     let agy = &app.snapshot.agy_accounts;
     if agy.is_host_login(&acct.id) {
+        if let Some(pending_disp) = agy.pending_host_login_display_for(&app.revealed_accounts) {
+            (
+                format!(
+                    "主控：当前主控登录 · 已预约下次启动 agy 切换为 {pending_disp}（选当前主控按 m 可取消预约）"
+                ),
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                "主控：当前主控登录（~/.gemini）".to_string(),
+                Style::default()
+                    .fg(STATUS_QUEUED)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }
+    } else if agy.is_pending_host_login(&acct.id) {
+        let pending_disp = if app.is_account_revealed(&acct.id) {
+            acct.id.clone()
+        } else {
+            mask_account_name(&acct.id)
+        };
         (
-            "主控：当前主控登录（~/.gemini）".to_string(),
+            format!(
+                "主控：已预约下次启动 agy 切换为 {pending_disp}（选当前主控按 m 可取消预约）"
+            ),
             Style::default()
-                .fg(STATUS_QUEUED)
+                .fg(STATUS_PENDING)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
         let host_disp = agy.host_login_display_for(&app.revealed_accounts);
-        (
-            format!("主控：否（当前为 {host_disp}，按 m 切为主控）"),
-            muted(),
-        )
+        if let Some(pending_disp) = agy.pending_host_login_display_for(&app.revealed_accounts) {
+            (
+                format!(
+                    "主控：否（当前 {host_disp} · 已预约下次启动 agy 切换为 {pending_disp}，选当前主控按 m 可取消预约；按 m 改约本号）"
+                ),
+                muted(),
+            )
+        } else {
+            (
+                format!("主控：否（当前为 {host_disp}，按 m 切为主控）"),
+                muted(),
+            )
+        }
     }
 }
 
@@ -1101,15 +1156,17 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
         y += 1;
     }
     if let Some(err) = &app.account_switch_error {
-        if y < bottom {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    truncate(&format!("⚠ 切换失败：{err}"), iw),
-                    Style::default().fg(STATUS_FAILED),
-                ))),
-                Rect::new(inner.x, y, inner.width, 1),
-            );
-            y += 1;
+        for wrapped in wrap_text(&format!("⚠ 切换失败：{err}"), iw).into_iter().take(3) {
+            if y < bottom {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        wrapped,
+                        Style::default().fg(STATUS_FAILED),
+                    ))),
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
+                y += 1;
+            }
         }
     }
     for shift_line in build_quota_rate_shift_lines(
@@ -1170,7 +1227,7 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
             if y < bottom {
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
-                        truncate("⚠ 身份不符，未更新（本机登录态与该槽位不匹配）", iw),
+                        truncate("⚠ 身份不符，未更新（实时查询返回身份与该槽位不匹配）", iw),
                         Style::default().fg(STATUS_PENDING),
                     ))),
                     Rect::new(inner.x, y, inner.width, 1),
@@ -1626,6 +1683,14 @@ fn render_quota_narrow_detail(
                     .fg(STATUS_QUEUED)
                     .add_modifier(Modifier::BOLD),
             ));
+        } else if agy.is_pending_host_login(&acct.id) {
+            hdr_spans.push(Span::raw(" "));
+            hdr_spans.push(Span::styled(
+                "[待切主控]",
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            ));
         }
         hdr_spans.push(Span::styled(format!(" · {upd}"), muted()));
         out.push(Line::from(hdr_spans));
@@ -1666,7 +1731,7 @@ fn render_quota_narrow_detail(
             } else if q.identity_mismatch {
                 push_wrapped(
                     &mut out,
-                    "⚠ 身份不符，未更新（本机登录态与该槽位不匹配）",
+                    "⚠ 身份不符，未更新（实时查询返回身份与该槽位不匹配）",
                     inner_w,
                     Style::default().fg(STATUS_PENDING),
                 );

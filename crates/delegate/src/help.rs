@@ -565,7 +565,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--timeout SECONDS", "Limit per model (default: 60)."),
         ]),
         "agy" => ("login [<id>] [options] | account <list|status|pick|add|use|note|remove|import-agy-swap|restore-entry> [options] | quota-rate ack [<id>|--all] [--json]", "Manage local Antigravity CLI (agy) credential slots under ~/.config/delegate/agy-accounts/ (0700 dirs, 0600 files). Local ~/.gemini login (`agy login`) and delegate selection (`agy account use`) are completely decoupled.", &[
-            ("login [<id>] [--reauth] [--force] [--label TEXT] [--agy-bin PATH]", "Switch local ~/.gemini login only (no <id>: list slots with masked emails and highlight local/delegate). Runs isolated OAuth if <id> is missing or --reauth is set; refuses while bare agy runs unless --force."),
+            ("login [<id>] [--reauth] [--force] [--cancel-pending] [--apply-pending] [--label TEXT] [--agy-bin PATH]", "Switch local ~/.gemini login only (no <id>: list slots with masked emails and highlight local/delegate). While bare agy runs without --force, schedules a pending switch applied on next agy launch; use --cancel-pending to cancel or --force to switch immediately."),
             ("quota-rate ack [<id>|--all] [--json]", "Acknowledge current quota rate drift(s) so the quota tab folds them; automatically re-surfaces if 24h rate changes >1.5x again."),
             ("account list [--json]", "List saved slots, delegate selection, local login, email, last used time, and 5h/7d local usage."),
             ("account status [--json]", "Show delegate selection, local login, local usage, running agy processes, and local token expiry."),

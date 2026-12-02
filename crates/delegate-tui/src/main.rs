@@ -1704,6 +1704,16 @@ fn main() {
                             AppAction::SwitchAgyHostLogin { id, force } => {
                                 if force {
                                     app.set_toast(format!("正在强制切换主控登录至 {id}…"));
+                                } else if app.snapshot.agy_accounts.is_host_login(&id)
+                                    && app
+                                        .snapshot
+                                        .agy_accounts
+                                        .pending_host_login_slot()
+                                        .is_some()
+                                {
+                                    app.set_toast("正在取消待切换主控预约…");
+                                } else if app.snapshot.agy_accounts.bare_running_agy_count() > 0 {
+                                    app.set_toast(format!("正在预约主控切换至 {id}…"));
                                 } else {
                                     app.set_toast(format!("正在切换主控登录至 {id}…"));
                                 }

@@ -2253,6 +2253,7 @@ pub struct AgyAccountsState {
     pub root: String,
     pub active: Option<String>,
     pub live_slot: Option<String>,
+    pub pending_host_login: Option<String>,
     pub live_email: String,
     pub live_drifted: bool,
     pub running_agy: Vec<RunningAgyProc>,
@@ -2323,6 +2324,49 @@ impl AgyAccountsState {
 
     pub fn is_host_login(&self, id: &str) -> bool {
         self.host_login_slot() == Some(id)
+    }
+
+    /// Pending host `~/.gemini` login switch target (scheduled for next `agy` launch),
+    /// normalized to `None` when empty or equal to the current live host slot.
+    pub fn pending_host_login_slot(&self) -> Option<&str> {
+        let target = self
+            .pending_host_login
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if self.host_login_slot() == Some(target) {
+            return None;
+        }
+        Some(target)
+    }
+
+    pub fn is_pending_host_login(&self, id: &str) -> bool {
+        self.pending_host_login_slot() == Some(id)
+    }
+
+    /// Privacy-aware display for pending host login target: masks slot id unless revealed via `i`.
+    pub fn pending_host_login_display_for(
+        &self,
+        revealed: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        let slot = self.pending_host_login_slot()?;
+        Some(if revealed.contains(slot) {
+            slot.to_string()
+        } else {
+            mask_account_name(slot)
+        })
+    }
+
+    /// Compact host summary for titles/headers: `<live>` or `<live>→待切<pending>`.
+    pub fn host_login_summary_for(
+        &self,
+        revealed: &std::collections::HashSet<String>,
+    ) -> String {
+        let cur = self.host_login_display_for(revealed);
+        match self.pending_host_login_display_for(revealed) {
+            Some(pending) => format!("{cur}→待切{pending}"),
+            None => cur,
+        }
     }
 
     /// Count of running bare (non-delegate overlay) host `agy` processes (`run.is_none()`).

@@ -237,6 +237,10 @@ fn accounts_lock_path(root: &Path) -> PathBuf {
     root.join(".lock")
 }
 
+fn pending_host_login_path(root: &Path) -> PathBuf {
+    root.join("pending-host-login.json")
+}
+
 fn slot_dir(root: &Path, id: &str) -> PathBuf {
     root.join(id)
 }
@@ -406,6 +410,66 @@ fn save_state(root: &Path, state: &Value) -> Res<()> {
         serde_json::to_string_pretty(state).map_err(|e| e.to_string())?
     );
     write_secret_0600(&accounts_meta_path(root), bytes.as_bytes(), true)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingHostLogin {
+    target: String,
+    #[allow(dead_code)]
+    requested_at: String,
+    #[allow(dead_code)]
+    previous_host: String,
+}
+
+fn load_pending_host_login(root: &Path) -> Option<PendingHostLogin> {
+    let path = pending_host_login_path(root);
+    let raw = fs::read_to_string(&path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let target = v.get("target")?.as_str()?.trim().to_string();
+    if target.is_empty()
+        || target.eq_ignore_ascii_case(AUTO_ACCOUNT_ID)
+        || validate_id(&target).is_err()
+    {
+        return None;
+    }
+    let requested_at = s(&v, "requestedAt").trim().to_string();
+    let previous_host = s(&v, "previousHost").trim().to_string();
+    Some(PendingHostLogin {
+        target,
+        requested_at,
+        previous_host,
+    })
+}
+
+fn effective_pending_host_login(root: &Path, live_slot: Option<&str>) -> Option<String> {
+    let pending = load_pending_host_login(root)?;
+    if live_slot == Some(pending.target.as_str()) {
+        return None;
+    }
+    Some(pending.target)
+}
+
+fn save_pending_host_login(root: &Path, target: &str, previous_host: &str) -> Res<()> {
+    ensure_dir_mode(root, 0o700)?;
+    let payload = json!({
+        "target": target,
+        "requestedAt": iso(),
+        "previousHost": previous_host,
+    });
+    let bytes = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+    );
+    write_secret_0600(&pending_host_login_path(root), bytes.as_bytes(), true)
+}
+
+fn clear_pending_host_login(root: &Path) -> Res<bool> {
+    let path = pending_host_login_path(root);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
+    }
 }
 
 fn read_email_from_json_file(path: &Path, keys: &[&str]) -> Option<String> {
@@ -4234,6 +4298,7 @@ fn snapshot_json_opts(
     let dup_groups = find_duplicate_quota_slot_groups(&items);
 
     let live_slot_id = find_slot_by_email(&state, &live);
+    let pending_host_login = effective_pending_host_login(&root, live_slot_id.as_deref());
     let live_email_masked = if live.is_empty() {
         String::new()
     } else {
@@ -4270,6 +4335,7 @@ fn snapshot_json_opts(
         "mode": if auto_mode { "auto" } else { "fixed" },
         "selected": selected_str,
         "liveSlot": live_slot_id,
+        "pendingHostLogin": pending_host_login,
         "liveEmail": live,
         "liveEmailMasked": live_email_masked,
         "liveDrifted": live_drifted,
@@ -10002,7 +10068,14 @@ fn format_live_login_line(snap: &Value) -> String {
             }
         }
     };
-    format!("主控登录（~/.gemini）：{label}")
+    let pending = snap["pendingHostLogin"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match pending {
+        Some(target) => format!("主控登录（~/.gemini）：{label}（已预约下次启动切换至 {target}）"),
+        None => format!("主控登录（~/.gemini）：{label}"),
+    }
 }
 
 fn format_live_login_label(state: &Value, home_dir: &Path) -> String {
@@ -10038,6 +10111,66 @@ fn detect_bare_running_agy_for_home(home_dir: &Path) -> Vec<RunningAgy> {
         .into_iter()
         .filter(|p| !p.is_overlay)
         .collect()
+}
+
+fn proc_parent_pid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, tail) = stat.rsplit_once(") ")?;
+    // Field 3 is index 0 (`state`); field 4 (`ppid`) is index 1.
+    tail.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+fn is_shell_agy_wrapper_proc(pid: u32) -> bool {
+    let Ok(raw_cmd) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let argv: Vec<String> = raw_cmd
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if argv.len() < 2 {
+        return false;
+    }
+    let b0 = path_basename(&argv[0]);
+    if !matches!(b0, "sh" | "bash" | "dash" | "ash" | "zsh") {
+        return false;
+    }
+    if path_basename(&argv[1]) != "agy" {
+        return false;
+    }
+    if let Ok(exe_path) = fs::read_link(format!("/proc/{pid}/exe")) {
+        if exe_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name == "agy")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Ancestor shell-wrapper PIDs (e.g. `/bin/sh ~/.local/bin/agy`) currently invoking
+/// `delegate agy login --apply-pending` before `exec`ing the real `agy` binary.
+/// Excluding them prevents the launching wrapper itself from blocking its own pending switch,
+/// while still detecting any real interactive `agy` or sibling launch window.
+fn current_process_shell_wrapper_ancestors() -> std::collections::HashSet<u32> {
+    let mut ancestors = std::collections::HashSet::new();
+    let mut cur = std::process::id();
+    for _ in 0..8 {
+        let Some(ppid) = proc_parent_pid(cur) else {
+            break;
+        };
+        if ppid <= 1 || ppid == cur {
+            break;
+        }
+        if is_shell_agy_wrapper_proc(ppid) {
+            ancestors.insert(ppid);
+        }
+        cur = ppid;
+    }
+    ancestors
 }
 
 fn format_model_catalog_brief(mc: &Value) -> String {
@@ -10680,13 +10813,234 @@ fn cmd_add(args: &[String]) -> Res<i32> {
     Ok(0)
 }
 
+struct HostLoginInstallResult {
+    saved_back_id: Option<String>,
+    saved_back_files: usize,
+    installed: usize,
+}
+
+fn save_back_and_install_host_login(
+    root: &Path,
+    home_dir: &Path,
+    state: &mut Value,
+    target_id: &str,
+    did_oauth: bool,
+) -> Res<HostLoginInstallResult> {
+    let target_slot = slot_dir(root, target_id);
+    let current_live_email = live_email(home_dir).unwrap_or_default();
+    let save_back_owner = find_slot_by_email(state, &current_live_email);
+
+    let now = iso();
+    let mut saved_back_files = 0usize;
+    let mut saved_back_id: Option<String> = None;
+    if let Some(owner_id) = save_back_owner {
+        // Do not clobber a slot we just freshly re-authenticated via OAuth with stale live creds.
+        if !(did_oauth && owner_id == target_id) {
+            let owner_slot = slot_dir(root, &owner_id);
+            let owner_email = s(&state["accounts"][&owner_id], "email").to_string();
+            saved_back_files = save_live_to_slot_checked(home_dir, &owner_slot, &owner_email)?;
+            if saved_back_files > 0 {
+                let next_gen = slot_login_gen(state, &owner_id).saturating_add(1);
+                if let Some(obj) = state["accounts"][&owner_id].as_object_mut() {
+                    obj.insert("lastSyncedAt".into(), json!(now));
+                    obj.insert("loginGen".into(), json!(next_gen));
+                    if obj.get("email").and_then(Value::as_str).unwrap_or("").is_empty()
+                        && !current_live_email.is_empty()
+                    {
+                        obj.insert("email".into(), json!(current_live_email));
+                    }
+                }
+                save_state(root, state)?;
+            }
+            saved_back_id = Some(owner_id);
+        }
+    }
+
+    let installed = install_slot_to_home(&target_slot, home_dir)?;
+    let _ = clear_pending_host_login(root);
+    Ok(HostLoginInstallResult {
+        saved_back_id,
+        saved_back_files,
+        installed,
+    })
+}
+
+enum DeferHostLoginOutcome {
+    UntrackedLive {
+        message: String,
+        live_email: String,
+    },
+    AlreadyCurrentHost {
+        cleared_pending: bool,
+    },
+    Deferred {
+        previous_host: String,
+        current_host_display: String,
+    },
+}
+
+fn defer_host_login_in(
+    root: &Path,
+    home_dir: &Path,
+    target_id: &str,
+) -> Res<DeferHostLoginOutcome> {
+    let target_slot = slot_dir(root, target_id);
+    let _lock = acquire_accounts_lock(root)?;
+    let state = load_state(root);
+    if state["accounts"].get(target_id).is_none() || !slot_has_core_token(&target_slot) {
+        return Err(format!(
+            "account slot {target_id:?} is unavailable or missing core OAuth credential files"
+        ));
+    }
+
+    let current_live_email = live_email(home_dir).unwrap_or_default();
+    let live_slot_id = find_slot_by_email(&state, &current_live_email);
+
+    if live_slot_id.is_none() && home_has_any_live_creds(home_dir) {
+        let msg = if current_live_email.is_empty() {
+            "live ~/.gemini credentials exist but do not match any saved slot; import/save them first or pass --force".to_string()
+        } else {
+            format!(
+                "live ~/.gemini account ({}) is not tracked in any saved slot; import/save it first or pass --force",
+                mask_email(&current_live_email)
+            )
+        };
+        return Ok(DeferHostLoginOutcome::UntrackedLive {
+            message: msg,
+            live_email: current_live_email,
+        });
+    }
+
+    if live_slot_id.as_deref() == Some(target_id) {
+        let cleared_pending = clear_pending_host_login(root)?;
+        return Ok(DeferHostLoginOutcome::AlreadyCurrentHost { cleared_pending });
+    }
+
+    let previous_host = live_slot_id.clone().unwrap_or_default();
+    let current_host_display = if !previous_host.is_empty() {
+        previous_host.clone()
+    } else if !current_live_email.is_empty() {
+        mask_email(&current_live_email)
+    } else {
+        "无".to_string()
+    };
+    save_pending_host_login(root, target_id, &previous_host)?;
+    Ok(DeferHostLoginOutcome::Deferred {
+        previous_host,
+        current_host_display,
+    })
+}
+
+enum ApplyPendingOutcome {
+    NoPending,
+    KeptDueToBareAgy {
+        target: String,
+        bare: Vec<RunningAgy>,
+    },
+    AlreadyLive {
+        target: String,
+    },
+    ClearedWarning {
+        target: String,
+        reason: &'static str,
+        message: String,
+    },
+    Applied {
+        target: String,
+        install: HostLoginInstallResult,
+    },
+}
+
+fn apply_pending_host_login_in_with<F>(
+    root: &Path,
+    home_dir: &Path,
+    quota_cache: &Value,
+    detect_bare: F,
+) -> Res<ApplyPendingOutcome>
+where
+    F: FnOnce() -> Vec<RunningAgy>,
+{
+    let pending_path = pending_host_login_path(root);
+    if !pending_path.exists() {
+        return Ok(ApplyPendingOutcome::NoPending);
+    }
+
+    let _lock = acquire_accounts_lock(root)?;
+    if !pending_path.exists() {
+        return Ok(ApplyPendingOutcome::NoPending);
+    }
+
+    let Some(pending) = load_pending_host_login(root) else {
+        let _ = clear_pending_host_login(root);
+        return Ok(ApplyPendingOutcome::ClearedWarning {
+            target: String::new(),
+            reason: "invalid_pending_file",
+            message: "[delegate] 警告：待切换主控预约文件格式无效，已清理并继续启动 agy。"
+                .to_string(),
+        });
+    };
+
+    let bare = detect_bare();
+    if !bare.is_empty() {
+        return Ok(ApplyPendingOutcome::KeptDueToBareAgy {
+            target: pending.target,
+            bare,
+        });
+    }
+
+    let mut state = load_state(root);
+    let current_live_email = live_email(home_dir).unwrap_or_default();
+    let live_slot_id = find_slot_by_email(&state, &current_live_email);
+    if live_slot_id.as_deref() == Some(pending.target.as_str()) {
+        let _ = clear_pending_host_login(root);
+        return Ok(ApplyPendingOutcome::AlreadyLive {
+            target: pending.target,
+        });
+    }
+
+    let target_slot = slot_dir(root, &pending.target);
+    let slot_exists = state["accounts"].get(&pending.target).is_some();
+    let auth_failed = slot_exists
+        && slot_is_auth_failed(&target_slot, &quota_cache["accounts"][&pending.target]);
+    if !slot_exists || !slot_has_core_token(&target_slot) || auth_failed {
+        let _ = clear_pending_host_login(root);
+        return Ok(ApplyPendingOutcome::ClearedWarning {
+            target: pending.target.clone(),
+            reason: "target_unavailable",
+            message: format!(
+                "[delegate] 警告：待切换主控目标槽位 {} 已失效或不存在，已取消预约并继续启动 agy。",
+                pending.target
+            ),
+        });
+    }
+
+    if live_slot_id.is_none() && home_has_any_live_creds(home_dir) {
+        let _ = clear_pending_host_login(root);
+        return Ok(ApplyPendingOutcome::ClearedWarning {
+            target: pending.target.clone(),
+            reason: "untracked_live_credentials",
+            message: format!(
+                "[delegate] 警告：当前 ~/.gemini 凭据未纳入号池，已跳过并取消待切换主控预约（目标：{}）；请先导入或手动执行 delegate agy login {} --force。",
+                pending.target, pending.target
+            ),
+        });
+    }
+
+    let install =
+        save_back_and_install_host_login(root, home_dir, &mut state, &pending.target, false)?;
+    Ok(ApplyPendingOutcome::Applied {
+        target: pending.target,
+        install,
+    })
+}
+
 fn cmd_login(args: &[String]) -> Res<i32> {
     let (main_args, passthrough_args) = split_passthrough_args(args);
-    let usage = "delegate agy login [<id>] [--reauth] [--force] [--label TEXT] [--agy-bin PATH] [--json]";
+    let usage = "delegate agy login [<id>] [--reauth] [--force] [--cancel-pending] [--apply-pending] [--label TEXT] [--agy-bin PATH] [--json]";
     let (pos, flags, kv) = parse_simple(
         usage,
         &main_args,
-        &["--reauth", "--force", "--json"],
+        &["--reauth", "--force", "--cancel-pending", "--apply-pending", "--json"],
         &["--label", "--agy-bin", "--login-arg"],
     )?;
     if pos.len() > 1 {
@@ -10694,10 +11048,150 @@ fn cmd_login(args: &[String]) -> Res<i32> {
     }
     let reauth = has(&flags, "--reauth");
     let force = has(&flags, "--force");
+    let cancel_pending = has(&flags, "--cancel-pending");
+    let apply_pending = has(&flags, "--apply-pending");
     let json_out = has(&flags, "--json");
+
+    if cancel_pending && apply_pending {
+        return Err("cannot pass both --cancel-pending and --apply-pending".into());
+    }
+    if (cancel_pending || apply_pending) && (!pos.is_empty() || reauth) {
+        return Err("--cancel-pending and --apply-pending do not accept <id> or --reauth".into());
+    }
 
     let root = accounts_root();
     let home_dir = home();
+
+    if cancel_pending {
+        let pending_path = pending_host_login_path(&root);
+        let (cleared, prev_target) = if pending_path.exists() {
+            let _lock = acquire_accounts_lock(&root)?;
+            let prev = load_pending_host_login(&root).map(|p| p.target);
+            let cleared = clear_pending_host_login(&root)?;
+            (cleared, prev)
+        } else {
+            (false, None)
+        };
+        let msg = match (&prev_target, cleared) {
+            (Some(prev), true) => format!("已取消待切换主控预约（原目标：{prev}）"),
+            (None, true) => "已取消待切换主控预约".to_string(),
+            _ => "当前无待切换主控预约".to_string(),
+        };
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "clearedPending": cleared,
+                    "previousPending": prev_target,
+                    "message": msg,
+                })
+            );
+        } else {
+            println!("{msg}。");
+        }
+        return Ok(0);
+    }
+
+    if apply_pending {
+        // Zero-overhead fast path when no pending file exists (no lock, no /proc scan).
+        if !pending_host_login_path(&root).exists() {
+            if json_out {
+                println!("{}", json!({ "ok": true, "applied": false }));
+            }
+            return Ok(0);
+        }
+        let quota_cache = load_quota_cache();
+        let wrapper_ancestors = current_process_shell_wrapper_ancestors();
+        let outcome = apply_pending_host_login_in_with(&root, &home_dir, &quota_cache, || {
+            detect_bare_running_agy_for_home(&home_dir)
+                .into_iter()
+                .filter(|p| !wrapper_ancestors.contains(&p.pid))
+                .collect()
+        })?;
+        match outcome {
+            ApplyPendingOutcome::NoPending => {
+                if json_out {
+                    println!("{}", json!({ "ok": true, "applied": false }));
+                }
+            }
+            ApplyPendingOutcome::KeptDueToBareAgy { target, bare } => {
+                let msg = format!(
+                    "[delegate] 仍有 {} 个本机 agy 进程在运行，保留待切换主控预约（目标：{target}），待全部退出后下次启动生效。",
+                    bare.len()
+                );
+                if json_out {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "applied": false,
+                            "keptPending": true,
+                            "pendingHostLogin": target,
+                            "runningAgy": bare.iter().map(running_agy_to_json).collect::<Vec<_>>(),
+                            "message": msg,
+                        })
+                    );
+                } else {
+                    eprintln!("{msg}");
+                }
+            }
+            ApplyPendingOutcome::AlreadyLive { target } => {
+                if json_out {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "applied": false,
+                            "clearedPending": true,
+                            "target": target,
+                            "message": format!("{target} 已是当前主控登录（已清理预约）"),
+                        })
+                    );
+                }
+            }
+            ApplyPendingOutcome::ClearedWarning {
+                target,
+                reason,
+                message,
+            } => {
+                if json_out {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "applied": false,
+                            "clearedPending": true,
+                            "reason": reason,
+                            "target": if target.is_empty() { Value::Null } else { json!(target) },
+                            "message": message,
+                        })
+                    );
+                } else {
+                    eprintln!("{message}");
+                }
+            }
+            ApplyPendingOutcome::Applied { target, install } => {
+                if json_out {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "applied": true,
+                            "id": target,
+                            "savedBackSlot": install.saved_back_id,
+                            "savedBackFiles": install.saved_back_files,
+                            "installedFiles": install.installed,
+                            "message": format!("主控登录已自动切换至 {target}（~/.gemini）"),
+                        })
+                    );
+                } else {
+                    eprintln!("[delegate] 主控登录已自动切换至 {target}（~/.gemini）");
+                }
+            }
+        }
+        return Ok(0);
+    }
 
     // No <id>: list pool accounts (masked emails), highlight local login & delegate selection, print usage.
     let Some(target_id) = pos.first() else {
@@ -10707,6 +11201,7 @@ fn cmd_login(args: &[String]) -> Res<i32> {
         let state = load_state(&root);
         let live = live_email(&home_dir).unwrap_or_default();
         let live_slot_id = find_slot_by_email(&state, &live);
+        let pending_host_login = effective_pending_host_login(&root, live_slot_id.as_deref());
         let live_masked = if live.is_empty() {
             String::new()
         } else {
@@ -10740,12 +11235,14 @@ fn cmd_login(args: &[String]) -> Res<i32> {
                     mask_email(&email)
                 };
                 let is_live = live_slot_id.as_deref() == Some(id.as_str());
+                let is_pending_host = pending_host_login.as_deref() == Some(id.as_str());
                 let is_delegate_selected = !is_auto && active_id.as_deref() == Some(id.as_str());
                 let is_auth_failed = slot_is_auth_failed(&sdir, &quota_cache["accounts"][id]);
                 rows.push(json!({
                     "id": id,
                     "maskedEmail": masked,
                     "isLive": is_live,
+                    "isPendingHost": is_pending_host,
                     "isDelegateSelected": is_delegate_selected,
                     "authFailed": is_auth_failed,
                 }));
@@ -10757,6 +11254,7 @@ fn cmd_login(args: &[String]) -> Res<i32> {
                 json!({
                     "ok": true,
                     "liveSlot": live_slot_id,
+                    "pendingHostLogin": pending_host_login,
                     "liveEmailMasked": live_masked,
                     "delegateMode": if is_auto { "auto" } else { "fixed" },
                     "delegateActive": active_id,
@@ -10778,7 +11276,11 @@ fn cmd_login(args: &[String]) -> Res<i32> {
                 .map(|id| format!("{id}（固定）"))
                 .unwrap_or_else(|| "无".to_string())
         };
-        println!("主控登录（~/.gemini）：{live_desc}");
+        if let Some(ref pending) = pending_host_login {
+            println!("主控登录（~/.gemini）：{live_desc}（已预约下次启动切换至 {pending}）");
+        } else {
+            println!("主控登录（~/.gemini）：{live_desc}");
+        }
         println!("委派选号：{del_desc}");
         if rows.is_empty() {
             println!("号池暂无账号。");
@@ -10790,6 +11292,9 @@ fn cmd_login(args: &[String]) -> Res<i32> {
                 let mut tags = Vec::new();
                 if b(r, "isLive") {
                     tags.push("主控登录");
+                }
+                if b(r, "isPendingHost") {
+                    tags.push("待切主控");
                 }
                 if b(r, "isDelegateSelected") {
                     tags.push("委派选中");
@@ -10805,7 +11310,7 @@ fn cmd_login(args: &[String]) -> Res<i32> {
                 println!("  {id:<16} {masked:<24}{tag_str}");
             }
         }
-        println!("用法：delegate agy login <id> [--reauth] [--force]");
+        println!("用法：delegate agy login <id> [--reauth] [--force] | --cancel-pending");
         return Ok(0);
     };
 
@@ -10814,37 +11319,120 @@ fn cmd_login(args: &[String]) -> Res<i32> {
     }
     validate_id(target_id)?;
 
-    // Reject before OAuth / before touching ~/.gemini when a bare (non-overlay) agy is running.
-    if !force {
-        let bare = detect_bare_running_agy_for_home(&home_dir);
-        if !bare.is_empty() {
-            let msg = format_bare_agy_running_error(&bare);
-            if json_out {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "error": "bare_agy_running",
-                        "message": msg,
-                        "runningAgy": bare.iter().map(running_agy_to_json).collect::<Vec<_>>(),
-                    })
-                );
-            } else {
-                eprintln!("{msg}");
-            }
-            return Ok(1);
-        }
-    }
-
     let pre_state = load_state(&root);
     let slot_exists = pre_state["accounts"].get(target_id).is_some();
     let target_slot = slot_dir(&root, target_id);
     let pre_quota_cache = load_quota_cache();
     let auth_failed_reauth = slot_exists
         && slot_is_auth_failed(&target_slot, &pre_quota_cache["accounts"][target_id]);
+    let needs_oauth = !slot_exists || reauth || auth_failed_reauth;
+
+    // When a bare (non-overlay) agy is running and !force:
+    // - OAuth / --reauth / missing-slot still rejects with bare_agy_running as before.
+    // - Switching to an existing valid slot defers via pending-host-login.json (or clears pending
+    //   when target_id is already the current host login), keeping untracked-creds refusal intact.
+    if !force {
+        let bare = detect_bare_running_agy_for_home(&home_dir);
+        if !bare.is_empty() {
+            if needs_oauth {
+                let msg = format_bare_agy_running_error(&bare);
+                if json_out {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "error": "bare_agy_running",
+                            "message": msg,
+                            "runningAgy": bare.iter().map(running_agy_to_json).collect::<Vec<_>>(),
+                        })
+                    );
+                } else {
+                    eprintln!("{msg}");
+                }
+                return Ok(1);
+            }
+            if !slot_has_core_token(&target_slot) {
+                return Err(format!(
+                    "account slot {target_id:?} is missing core OAuth credential files (pass --reauth to sign in again)"
+                ));
+            }
+            match defer_host_login_in(&root, &home_dir, target_id)? {
+                DeferHostLoginOutcome::UntrackedLive {
+                    message,
+                    live_email,
+                } => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            json!({
+                                "ok": false,
+                                "error": "untracked_live_credentials",
+                                "message": message,
+                                "liveEmail": live_email,
+                            })
+                        );
+                    } else {
+                        eprintln!("delegate agy login: refused — {message}");
+                    }
+                    return Ok(1);
+                }
+                DeferHostLoginOutcome::AlreadyCurrentHost { cleared_pending } => {
+                    let msg = if cleared_pending {
+                        format!("{target_id} 已是当前主控登录（已取消待切换预约）")
+                    } else {
+                        format!("{target_id} 已是当前主控登录")
+                    };
+                    if json_out {
+                        println!(
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "clearedPending": cleared_pending,
+                                "deferred": false,
+                                "id": target_id,
+                                "currentHost": target_id,
+                                "message": msg,
+                            })
+                        );
+                    } else {
+                        println!("{msg}。");
+                    }
+                    return Ok(0);
+                }
+                DeferHostLoginOutcome::Deferred {
+                    previous_host,
+                    current_host_display,
+                } => {
+                    let msg = format!(
+                        "已预约主控切换至 {target_id}（下次启动 agy 生效；当前主控仍为 {current_host_display}）"
+                    );
+                    if json_out {
+                        println!(
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "deferred": true,
+                                "pendingHostLogin": target_id,
+                                "currentHost": previous_host,
+                                "runningAgy": bare.iter().map(running_agy_to_json).collect::<Vec<_>>(),
+                                "message": msg,
+                            })
+                        );
+                    } else {
+                        println!("{msg}");
+                        println!(
+                            "提示：如需立即强制写入 ~/.gemini，运行 `delegate agy login {target_id} --force`；取消预约运行 `delegate agy login --cancel-pending`。"
+                        );
+                    }
+                    return Ok(0);
+                }
+            }
+        }
+    }
+
     let mut did_oauth = false;
 
-    if !slot_exists || reauth || auth_failed_reauth {
+    if needs_oauth {
         let agy_bin = resolve_agy_bin(value(&kv, "--agy-bin"))?;
         let label_opt = value(&kv, "--label");
         let mut login_args: Vec<String> = kv
@@ -10930,33 +11518,38 @@ fn cmd_login(args: &[String]) -> Res<i32> {
         return Ok(1);
     }
 
-    let now = iso();
-    let mut saved_back_files = 0usize;
-    let mut saved_back_id: Option<String> = None;
-    if let Some(owner_id) = save_back_owner {
-        // Do not clobber a slot we just freshly re-authenticated via OAuth with stale live creds.
-        if !(did_oauth && owner_id == *target_id) {
-            let owner_slot = slot_dir(&root, &owner_id);
-            let owner_email = s(&state["accounts"][&owner_id], "email").to_string();
-            saved_back_files = save_live_to_slot_checked(&home_dir, &owner_slot, &owner_email)?;
-            if saved_back_files > 0 {
-                let next_gen = slot_login_gen(&state, &owner_id).saturating_add(1);
-                if let Some(obj) = state["accounts"][&owner_id].as_object_mut() {
-                    obj.insert("lastSyncedAt".into(), json!(now));
-                    obj.insert("loginGen".into(), json!(next_gen));
-                    if obj.get("email").and_then(Value::as_str).unwrap_or("").is_empty()
-                        && !current_live_email.is_empty()
-                    {
-                        obj.insert("email".into(), json!(current_live_email));
-                    }
-                }
-                save_state(&root, &state)?;
-            }
-            saved_back_id = Some(owner_id);
+    // If targeting the current host slot (without --reauth/--force) while a pending switch exists,
+    // treat it as cancelling the pending switch without unnecessarily rewriting ~/.gemini.
+    if !did_oauth
+        && !force
+        && save_back_owner.as_deref() == Some(target_id.as_str())
+        && pending_host_login_path(&root).exists()
+    {
+        let cleared_pending = clear_pending_host_login(&root)?;
+        let msg = format!("{target_id} 已是当前主控登录（已取消待切换预约）");
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "clearedPending": cleared_pending,
+                    "deferred": false,
+                    "id": target_id,
+                    "currentHost": target_id,
+                    "message": msg,
+                })
+            );
+        } else {
+            println!("{msg}。");
         }
+        return Ok(0);
     }
 
-    let installed = install_slot_to_home(&target_slot, &home_dir)?;
+    let install =
+        save_back_and_install_host_login(&root, &home_dir, &mut state, target_id, did_oauth)?;
+    let saved_back_id = install.saved_back_id;
+    let saved_back_files = install.saved_back_files;
+    let installed = install.installed;
 
     let target_email = s(&state["accounts"][target_id], "email").to_string();
     let target_masked = if target_email.is_empty() {
@@ -11638,6 +12231,17 @@ fn classify_entry(entry: &Path) -> String {
     }
 }
 
+fn build_agy_entry_wrapper(wrapper_exec_target: &str) -> String {
+    format!(
+        "#!/bin/sh\n\
+         # Managed by delegate (direct exec, no agy-swap)\n\
+         if [ -z \"${{DELEGATE_AGY_HOME_OVERLAY:-}}\" ] && [ -z \"${{DELEGATE_AGY_REAL_HOME:-}}\" ] && [ -z \"${{DELEGATE_AGENT:-}}\" ] && [ -f \"${{XDG_CONFIG_HOME:-$HOME/.config}}/delegate/agy-accounts/pending-host-login.json\" ]; then\n\
+         \x20 if [ -x \"$HOME/.gemini/config/skills/delegate/bin/delegate\" ]; then \"$HOME/.gemini/config/skills/delegate/bin/delegate\" agy login --apply-pending || true; elif command -v delegate >/dev/null 2>&1; then delegate agy login --apply-pending || true; fi\n\
+         fi\n\
+         exec {wrapper_exec_target} \"$@\"\n"
+    )
+}
+
 fn cmd_restore_entry(args: &[String]) -> Res<i32> {
     let usage = "delegate agy account restore-entry [--dry-run] [--force] [--mode wrapper|symlink] [--entry PATH] [--real-bin PATH] [--json]";
     let (pos, flags, kv) = parse_simple(
@@ -11684,9 +12288,7 @@ fn cmd_restore_entry(args: &[String]) -> Res<i32> {
     } else {
         shell_quote(&real_bin.to_string_lossy())
     };
-    let wrapper_content = format!(
-        "#!/bin/sh\n# Managed by delegate (direct exec, no agy-swap)\nexec {wrapper_exec_target} \"$@\"\n"
-    );
+    let wrapper_content = build_agy_entry_wrapper(&wrapper_exec_target);
 
     if dry_run {
         if json_out {
@@ -12402,16 +13004,16 @@ fn cmd_pick(args: &[String]) -> Res<i32> {
 
 fn print_account_help() {
     println!(
-        "Usage: delegate agy login [<id>] [--reauth] [--force] [--label TEXT] [--agy-bin PATH] [--json] [-- <agy-args>...]\n\
+        "Usage: delegate agy login [<id>] [--reauth] [--force] [--cancel-pending] [--apply-pending] [--label TEXT] [--agy-bin PATH] [--json] [-- <agy-args>...]\n\
          \x20      delegate agy account <subcommand> [options]\n\
          \x20      delegate agy quota-rate ack [<id>|--all] [--json]\n\n\
          Manage local Antigravity CLI (agy) accounts (~/.config/delegate/agy-accounts/).\n\
          Local ~/.gemini login (`agy login`) and delegate account selection (`agy account use`) are completely separate.\n\
          Real quota uses `agy -p /usage </dev/null` only (no internal HTTP APIs).\n\n\
          Subcommands:\n\
-         \x20 login [<id>] [--reauth] [--force] [--label TEXT] [--agy-bin PATH] [--json]\n\
+         \x20 login [<id>] [--reauth] [--force] [--cancel-pending] [--apply-pending] [--label TEXT] [--agy-bin PATH] [--json]\n\
          \x20                                      Switch local ~/.gemini login (without <id>, list slots & highlight local/delegate);\n\
-         \x20                                      runs isolated OAuth first if <id> is missing or --reauth is set; refuses while bare agy runs unless --force\n\
+         \x20                                      while bare agy runs without --force, schedules pending switch for next agy launch (--cancel-pending / --apply-pending)\n\
          \x20 account list [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]\n\
          \x20                                      List saved account slots, delegate selection, local login, 5h/7d usage, quota & model catalogs\n\
          \x20 account status [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]\n\
@@ -17243,6 +17845,205 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
                 "stderr tail with earlier 404 + trailing {tag} must fail-closed"
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pending_host_login_defer_apply_cancel_force_and_wrapper_guard() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-agy-pending-host-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let root = base.join("agy-accounts");
+        let home_dir = base.join("home");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(home_dir.join(".gemini")).unwrap();
+
+        // Seed two valid slots: alpha and beta, with beta currently live in ~/.gemini.
+        let seed_slot = |id: &str, email: &str, token: &str| {
+            let sdir = slot_dir(&root, id);
+            ensure_dir_mode(&sdir, 0o700).unwrap();
+            let oauth = json!({
+                "access_token": format!("acc-{token}"),
+                "refresh_token": format!("ref-{token}"),
+                "expiry_date": 1_800_000_000_000i64,
+            });
+            write_secret_0600(
+                &sdir.join("oauth_creds.json"),
+                oauth.to_string().as_bytes(),
+                true,
+            )
+            .unwrap();
+            let ga = json!({ "active": email, "old": [] });
+            write_secret_0600(
+                &sdir.join("google_accounts.json"),
+                ga.to_string().as_bytes(),
+                true,
+            )
+            .unwrap();
+        };
+        seed_slot("alpha", "alpha@example.test", "alpha-1");
+        seed_slot("beta", "beta@example.test", "beta-1");
+        let state = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "active": "alpha",
+            "accounts": {
+                "alpha": { "email": "alpha@example.test", "loginGen": 1 },
+                "beta": { "email": "beta@example.test", "loginGen": 1 },
+            }
+        });
+        save_state(&root, &state).unwrap();
+        install_slot_to_home(&slot_dir(&root, "beta"), &home_dir).unwrap();
+
+        // Update live beta token expiry to verify save-back during --apply-pending.
+        let newer_beta = json!({
+            "access_token": "acc-beta-refreshed",
+            "refresh_token": "ref-beta-1",
+            "expiry_date": 1_900_000_000_000i64,
+        });
+        write_secret_0600(
+            &home_dir.join(".gemini/oauth_creds.json"),
+            newer_beta.to_string().as_bytes(),
+            false,
+        )
+        .unwrap();
+
+        // 1. Defer switch to alpha when bare agy is running.
+        match defer_host_login_in(&root, &home_dir, "alpha").unwrap() {
+            DeferHostLoginOutcome::Deferred {
+                previous_host,
+                current_host_display,
+            } => {
+                assert_eq!(previous_host, "beta");
+                assert_eq!(current_host_display, "beta");
+            }
+            _ => panic!("expected Deferred outcome"),
+        }
+        let pending_path = pending_host_login_path(&root);
+        assert!(pending_path.is_file());
+        let mode = fs::metadata(&pending_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let pending = load_pending_host_login(&root).unwrap();
+        assert_eq!(pending.target, "alpha");
+        assert_eq!(pending.previous_host, "beta");
+        assert!(!pending.requested_at.is_empty());
+        assert_eq!(
+            effective_pending_host_login(&root, Some("beta")).as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(effective_pending_host_login(&root, Some("alpha")), None);
+        assert_eq!(
+            format_live_login_line(&json!({
+                "liveSlot": "beta",
+                "pendingHostLogin": "alpha"
+            })),
+            "主控登录（~/.gemini）：beta（已预约下次启动切换至 alpha）"
+        );
+        // Live ~/.gemini remains on beta.
+        assert_eq!(
+            live_email(&home_dir).as_deref(),
+            Some("beta@example.test")
+        );
+
+        // 2. --apply-pending keeps pending untouched while a bare agy is still running.
+        let bare = vec![RunningAgy {
+            pid: 4242,
+            delegate_run: None,
+            run_name: None,
+            repo: None,
+            tier: None,
+            mode: None,
+            role: None,
+            round: None,
+            account: Some("beta".to_string()),
+            cmdline: "agy".to_string(),
+            started_epoch: Some(1_700_000_000),
+            is_overlay: false,
+        }];
+        match apply_pending_host_login_in_with(&root, &home_dir, &json!({}), || bare.clone())
+            .unwrap()
+        {
+            ApplyPendingOutcome::KeptDueToBareAgy { target, bare: b } => {
+                assert_eq!(target, "alpha");
+                assert_eq!(b.len(), 1);
+            }
+            _ => panic!("expected KeptDueToBareAgy"),
+        }
+        assert!(pending_path.is_file());
+        assert_eq!(
+            live_email(&home_dir).as_deref(),
+            Some("beta@example.test")
+        );
+
+        // 3. --apply-pending when no bare agy runs: saves back beta, installs alpha, clears pending.
+        match apply_pending_host_login_in_with(&root, &home_dir, &json!({}), Vec::new).unwrap() {
+            ApplyPendingOutcome::Applied { target, install } => {
+                assert_eq!(target, "alpha");
+                assert_eq!(install.saved_back_id.as_deref(), Some("beta"));
+                assert!(install.saved_back_files > 0);
+                assert!(install.installed > 0);
+            }
+            _ => panic!("expected Applied"),
+        }
+        assert!(!pending_path.exists());
+        assert_eq!(
+            live_email(&home_dir).as_deref(),
+            Some("alpha@example.test")
+        );
+        let saved_beta: Value =
+            serde_json::from_str(&read(slot_dir(&root, "beta").join("oauth_creds.json"))).unwrap();
+        assert_eq!(saved_beta["access_token"], "acc-beta-refreshed");
+
+        // 4. Defer beta, then calling defer on current live slot (alpha) clears pending.
+        assert!(matches!(
+            defer_host_login_in(&root, &home_dir, "beta").unwrap(),
+            DeferHostLoginOutcome::Deferred { .. }
+        ));
+        assert!(pending_path.is_file());
+        match defer_host_login_in(&root, &home_dir, "alpha").unwrap() {
+            DeferHostLoginOutcome::AlreadyCurrentHost { cleared_pending } => {
+                assert!(cleared_pending);
+            }
+            _ => panic!("expected AlreadyCurrentHost clearing pending"),
+        }
+        assert!(!pending_path.exists());
+
+        // 5. Immediate / --force install clears any existing pending file.
+        save_pending_host_login(&root, "beta", "alpha").unwrap();
+        assert!(pending_path.is_file());
+        let mut cur_state = load_state(&root);
+        save_back_and_install_host_login(&root, &home_dir, &mut cur_state, "beta", false).unwrap();
+        assert!(!pending_path.exists());
+        assert_eq!(live_email(&home_dir).as_deref(), Some("beta@example.test"));
+
+        // 6. --apply-pending cleans up if target slot was removed, without erroring.
+        save_pending_host_login(&root, "ghost", "beta").unwrap();
+        match apply_pending_host_login_in_with(&root, &home_dir, &json!({}), Vec::new).unwrap() {
+            ApplyPendingOutcome::ClearedWarning { reason, .. } => {
+                assert_eq!(reason, "target_unavailable");
+            }
+            _ => panic!("expected ClearedWarning for missing target slot"),
+        }
+        assert!(!pending_path.exists());
+
+        // 7. restore-entry wrapper contains zero-overhead stat guard and Managed-by comment.
+        let wrapper = build_agy_entry_wrapper("\"$HOME/.local/libexec/agy\"");
+        assert!(wrapper.contains("# Managed by delegate"), "{wrapper}");
+        assert!(
+            wrapper.contains(
+                "[ -f \"${XDG_CONFIG_HOME:-$HOME/.config}/delegate/agy-accounts/pending-host-login.json\" ]"
+            ),
+            "{wrapper}"
+        );
+        assert!(wrapper.contains("DELEGATE_AGY_HOME_OVERLAY"), "{wrapper}");
+        assert!(wrapper.contains("DELEGATE_AGENT"), "{wrapper}");
+        assert!(wrapper.contains("agy login --apply-pending || true"), "{wrapper}");
+        assert!(
+            wrapper.contains("exec \"$HOME/.local/libexec/agy\" \"$@\""),
+            "{wrapper}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

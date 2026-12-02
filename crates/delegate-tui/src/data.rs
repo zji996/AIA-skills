@@ -405,6 +405,20 @@ pub fn parse_switch_agy_host_login_output(
 ) -> Result<String, String> {
     if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            if v.get("deferred").and_then(Value::as_bool) == Some(true) {
+                let target = v
+                    .get("pendingHostLogin")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id);
+                return Ok(format!("已预约主控切换至 {target}（下次启动 agy 生效）"));
+            }
+            if v.get("clearedPending").and_then(Value::as_bool) == Some(true)
+                && v.get("installedFiles").is_none()
+            {
+                return Ok("已取消待切换主控预约".to_string());
+            }
             return Ok(format!("主控登录已切至 {id}（~/.gemini）"));
         }
         let err_code = v.get("error").and_then(Value::as_str).unwrap_or("");
@@ -4766,6 +4780,12 @@ pub fn parse_agy_accounts_value(v: &Value) -> AgyAccountsState {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let pending_host_login = v
+        .get("pendingHostLogin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let live_email = v
         .get("liveEmail")
         .and_then(Value::as_str)
@@ -4890,6 +4910,7 @@ pub fn parse_agy_accounts_value(v: &Value) -> AgyAccountsState {
         root,
         active,
         live_slot,
+        pending_host_login,
         live_email,
         live_drifted,
         running_agy,
@@ -5429,6 +5450,25 @@ mod snapshot_tests {
             "主控登录已切至 danny（~/.gemini）"
         );
 
+        let deferred_json = r#"{"ok":true,"deferred":true,"pendingHostLogin":"guimondbuchinsky","currentHost":"danny","runningAgy":[{"pid":1234}],"message":"已预约主控切换至 guimondbuchinsky（下次启动 agy 生效；当前主控仍为 danny）"}"#;
+        assert_eq!(
+            parse_switch_agy_host_login_output(
+                "guimondbuchinsky",
+                deferred_json,
+                "",
+                true,
+                Some(0)
+            )
+            .unwrap(),
+            "已预约主控切换至 guimondbuchinsky（下次启动 agy 生效）"
+        );
+
+        let cleared_json = r#"{"ok":true,"clearedPending":true,"deferred":false,"id":"danny","currentHost":"danny","message":"danny 已是当前主控登录（已取消待切换预约）"}"#;
+        assert_eq!(
+            parse_switch_agy_host_login_output("danny", cleared_json, "", true, Some(0)).unwrap(),
+            "已取消待切换主控预约"
+        );
+
         let bare_json = r#"{"ok":false,"error":"bare_agy_running","message":"本机 agy 正在运行：pid 1234（01:00 启动）。","runningAgy":[{"pid":1234}]}"#;
         let bare_err =
             parse_switch_agy_host_login_output("danny", bare_json, "", false, Some(1)).unwrap_err();
@@ -5449,6 +5489,7 @@ mod snapshot_tests {
         let raw = r#"{
             "active": "alpha",
             "liveSlot": "danny",
+            "pendingHostLogin": "alpha",
             "liveEmail": "danny@example.test",
             "runningAgy": [
                 {"pid": 100, "run": "r-1", "account": "alpha", "cmdline": "agy -p"},
@@ -5461,11 +5502,22 @@ mod snapshot_tests {
         }"#;
         let st = parse_agy_accounts_json(raw);
         assert_eq!(st.live_slot.as_deref(), Some("danny"));
+        assert_eq!(st.pending_host_login_slot(), Some("alpha"));
+        assert!(st.is_pending_host_login("alpha"));
+        assert!(!st.is_pending_host_login("danny"));
         assert_eq!(st.host_login_slot(), Some("danny"));
         assert_eq!(st.host_login_display(), "danny");
         assert!(st.is_host_login("danny"));
         assert!(!st.is_host_login("alpha"));
         assert_eq!(st.bare_running_agy_count(), 1);
+        let mut revealed = std::collections::HashSet::new();
+        revealed.insert("danny".to_string());
+        revealed.insert("alpha".to_string());
+        assert_eq!(st.host_login_summary_for(&revealed), "danny→待切alpha");
+
+        // pendingHostLogin equal to liveSlot normalizes to None.
+        let same_raw = r#"{"liveSlot":"danny","pendingHostLogin":"danny","accounts":[]}"#;
+        assert_eq!(parse_agy_accounts_json(same_raw).pending_host_login_slot(), None);
 
         // Fallback to case-insensitive liveEmail match when liveSlot is absent.
         let fallback_raw = r#"{

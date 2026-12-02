@@ -547,7 +547,15 @@ pub fn complete_words_with_colab(
                     cur,
                     accounts_root,
                     false,
-                    &["--reauth", "--force", "--label", "--agy-bin", "--json"],
+                    &[
+                        "--reauth",
+                        "--force",
+                        "--cancel-pending",
+                        "--apply-pending",
+                        "--label",
+                        "--agy-bin",
+                        "--json",
+                    ],
                     &["--label", "--agy-bin", "--login-arg"],
                 ),
                 "quota-rate" => {

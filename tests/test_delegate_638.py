@@ -863,12 +863,41 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
         self.assertEqual(backup.read_text(), orig_wrapper)
         self.assertNotIn("agy-swap --sync-session", entry.read_text())
         self.assertIn('exec "$HOME/.local/libexec/agy" "$@"', entry.read_text())
+        self.assertIn(
+            '[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/delegate/agy-accounts/pending-host-login.json" ]',
+            entry.read_text(),
+        )
+        self.assertIn("agy login --apply-pending || true", entry.read_text())
 
         run_out = subprocess.run(
             [str(entry), "hello"], env=self.env, capture_output=True, text=True, timeout=10
         )
         self.assertEqual(run_out.returncode, 0, run_out.stderr)
         self.assertEqual(run_out.stdout.strip(), "REAL-AGY:hello")
+
+        # 2b. wrapper automatically applies pending-host-login.json on launch when no bare agy runs
+        self.seed_agy_swap()
+        self.assertEqual(self.run_cli("agy", "account", "import-agy-swap").returncode, 0)
+        pending_file = self.home / ".config/delegate/agy-accounts/pending-host-login.json"
+        pending_file.write_text(
+            json.dumps({"target": "beta", "requestedAt": "2026-12-03T00:00:00Z", "previousHost": "alpha"}),
+            encoding="utf-8",
+        )
+        wrapper_env = {**self.env, "PATH": f"{Path(fixtures.DELEGATE).parent}:{self.env.get('PATH', '')}"}
+        wrapper_env.pop("DELEGATE_AGENT", None)
+        wrapper_env.pop("DELEGATE_AGY_HOME_OVERLAY", None)
+        wrapper_env.pop("DELEGATE_AGY_REAL_HOME", None)
+        run_pending = subprocess.run(
+            [str(entry), "after-switch"], env=wrapper_env, capture_output=True, text=True, timeout=10
+        )
+        self.assertEqual(run_pending.returncode, 0, run_pending.stderr)
+        self.assertEqual(run_pending.stdout.strip(), "REAL-AGY:after-switch")
+        self.assertIn("主控登录已自动切换至 beta", run_pending.stderr)
+        self.assertFalse(pending_file.exists())
+        self.assertEqual(
+            json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
+            "beta@example.test",
+        )
 
         # 3. symlink mode replaces entry with direct symlink and preserves original backup
         res2 = self.run_cli("agy", "account", "restore-entry", "--mode", "symlink", "--json")
@@ -982,24 +1011,89 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             )
             fixtures.wait_until(bare_ready.is_file, "bare fake agy started")
 
-            blocked = self.run_cli("agy", "login", "alpha")
-            self.assertEqual(blocked.returncode, 1)
-            self.assertRegex(
-                blocked.stderr.strip(),
-                rf"^本机 agy 正在运行：pid {bare_proc.pid}（\d\d:\d\d 启动）。它刷新令牌时会把登录写回原账号，请先退出它；确需继续用 --force。$",
-            )
-            # Local ~/.gemini unchanged when blocked
+            # Non-forced login while bare agy is running now defers via pending-host-login.json (exit 0)
+            deferred = self.run_cli("agy", "login", "alpha", "--json")
+            self.assertEqual(deferred.returncode, 0, deferred.stderr)
+            dj = json.loads(deferred.stdout)
+            self.assertTrue(dj["ok"])
+            self.assertTrue(dj["deferred"])
+            self.assertEqual(dj["pendingHostLogin"], "alpha")
+            self.assertEqual(dj["currentHost"], "beta")
+            self.assertIn("已预约主控切换至 alpha", dj["message"])
+
+            pending_file = self.home / ".config/delegate/agy-accounts/pending-host-login.json"
+            self.assertTrue(pending_file.is_file())
+            self.assertEqual(stat.S_IMODE(pending_file.stat().st_mode), 0o600)
+            # Local ~/.gemini unchanged while deferred
             self.assertEqual(
                 json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
                 "beta@example.test",
             )
 
-            # --force overrides the bare agy guard
+            # status / list expose pendingHostLogin
+            st_json = json.loads(self.run_cli("agy", "account", "status", "--json").stdout)
+            self.assertEqual(st_json["pendingHostLogin"], "alpha")
+            st_txt = self.run_cli("agy", "account", "status").stdout
+            self.assertIn("主控登录（~/.gemini）：beta（已预约下次启动切换至 alpha）", st_txt)
+
+            # --apply-pending while bare agy is STILL running keeps pending file and exits 0
+            kept = self.run_cli("agy", "login", "--apply-pending", "--json")
+            self.assertEqual(kept.returncode, 0, kept.stderr)
+            kj = json.loads(kept.stdout)
+            self.assertTrue(kj["ok"])
+            self.assertFalse(kj["applied"])
+            self.assertTrue(kj["keptPending"])
+            self.assertTrue(pending_file.is_file())
+            self.assertEqual(
+                json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
+                "beta@example.test",
+            )
+
+            # Login to current live slot (beta) cancels pending
+            cancelled = self.run_cli("agy", "login", "beta", "--json")
+            self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+            cj = json.loads(cancelled.stdout)
+            self.assertTrue(cj["ok"])
+            self.assertTrue(cj["clearedPending"])
+            self.assertFalse(cj["deferred"])
+            self.assertFalse(pending_file.exists())
+
+            # Re-book alpha, then --cancel-pending clears it
+            self.assertEqual(self.run_cli("agy", "login", "alpha", "--json").returncode, 0)
+            self.assertTrue(pending_file.is_file())
+            cp = self.run_cli("agy", "login", "--cancel-pending", "--json")
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertTrue(json.loads(cp.stdout)["clearedPending"])
+            self.assertFalse(pending_file.exists())
+
+            # Re-book alpha, then --force overrides the bare agy guard and clears pending
+            self.assertEqual(self.run_cli("agy", "login", "alpha", "--json").returncode, 0)
+            self.assertTrue(pending_file.is_file())
             forced = self.run_cli("agy", "login", "alpha", "--force")
             self.assertEqual(forced.returncode, 0, forced.stderr)
+            self.assertFalse(pending_file.exists())
             self.assertEqual(
                 json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
                 "alpha@example.test",
+            )
+
+            # Book beta while bare agy runs, stop bare agy, then --apply-pending applies it
+            self.assertEqual(self.run_cli("agy", "login", "beta", "--json").returncode, 0)
+            self.assertTrue(pending_file.is_file())
+            os.killpg(bare_proc.pid, signal.SIGTERM)
+            bare_proc.wait(timeout=5)
+            bare_proc = None
+
+            applied = self.run_cli("agy", "login", "--apply-pending", "--json")
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            aj = json.loads(applied.stdout)
+            self.assertTrue(aj["ok"])
+            self.assertTrue(aj["applied"])
+            self.assertEqual(aj["id"], "beta")
+            self.assertFalse(pending_file.exists())
+            self.assertEqual(
+                json.loads((self.home / ".gemini/google_accounts.json").read_text())["active"],
+                "beta@example.test",
             )
         finally:
             for p in (bare_proc, overlay_proc):

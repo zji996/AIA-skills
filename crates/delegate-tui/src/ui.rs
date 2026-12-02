@@ -6997,7 +6997,7 @@ fn render_host_login_switch_modal(
     force_suggested: bool,
     delegate_desc: &str,
 ) {
-    let w = area.width.saturating_sub(6).clamp(46, 80);
+    let w = area.width.saturating_sub(6).clamp(46, 84);
     let iw = w.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = Vec::new();
     let target_desc = if target_email.is_empty() {
@@ -7027,11 +7027,9 @@ fn render_host_login_switch_modal(
     ]));
     lines.push(Line::raw(""));
 
-    if bare_running_count > 0 {
-        let warn = format!(
-            "⚠ 当前有 {bare_running_count} 个本机主控 agy 进程在跑，普通切换会被拒绝以防令牌覆写；按 f 强制切换（--force），或先退出主控后重试。"
-        );
-        for l in wrap_text(&warn, iw) {
+    let bottom_hint = if bare_running_count > 0 {
+        let head = format!("当前有 {bare_running_count} 个本机主控 agy 进程在跑：");
+        for l in wrap_text(&head, iw) {
             lines.push(Line::from(Span::styled(
                 l,
                 Style::default()
@@ -7039,6 +7037,29 @@ fn render_host_login_switch_modal(
                     .add_modifier(Modifier::BOLD),
             )));
         }
+        let rec_style = Style::default()
+            .fg(STATUS_RUNNING)
+            .add_modifier(Modifier::BOLD);
+        for seg in [
+            "• Enter / y（推荐，安全）：写入待切换预约，当前主控不受影响，".to_string(),
+            format!("  下次启动 agy 自动切换至 {target_id}；"),
+        ] {
+            for l in wrap_text(&seg, iw) {
+                lines.push(Line::from(Span::styled(l, rec_style)));
+            }
+        }
+        for seg in [
+            "• f（强制 --force）：立即写入 ~/.gemini",
+            "  （正在跑的裸 agy 刷新令牌时可能写回原号）。",
+        ] {
+            for l in wrap_text(seg, iw) {
+                lines.push(Line::from(Span::styled(
+                    l,
+                    Style::default().fg(STATUS_PENDING),
+                )));
+            }
+        }
+        " Enter/y 预约下次启动生效 · f 立即强制切换(--force) · Esc/n 取消 "
     } else if force_suggested {
         let warn = "⚠ 当前 ~/.gemini 凭据未纳入号池，普通切换会被拒绝以防覆盖；请先导入槽位，或按 f 强制切换（--force）。";
         for l in wrap_text(warn, iw) {
@@ -7049,12 +7070,14 @@ fn render_host_login_switch_modal(
                     .add_modifier(Modifier::BOLD),
             )));
         }
+        " Enter/y 立即切换 · f 强制(--force) · Esc/n 取消 "
     } else {
         let ok_note = "确认后先将原主控凭据存回对应槽位，再将目标账号写入 ~/.gemini。";
         for l in wrap_text(ok_note, iw) {
             lines.push(Line::from(Span::styled(l, muted())));
         }
-    }
+        " Enter/y 立即切换 · Esc/n 取消 "
+    };
 
     let h = ((lines.len() + 2) as u16).min(area.height.saturating_sub(2));
     let modal = centered_rect(area, w, h);
@@ -7067,10 +7090,7 @@ fn render_host_login_switch_modal(
         Line::from(Span::styled(" 确认切换主控登录（~/.gemini） ", title_style)),
         true,
     )
-    .title_bottom(Line::from(Span::styled(
-        " Enter/y 普通切换 · f 强制(--force) · Esc/n 取消 ",
-        muted(),
-    )));
+    .title_bottom(Line::from(Span::styled(bottom_hint, muted())));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     frame.render_widget(Paragraph::new(lines), inner);
