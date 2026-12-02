@@ -2090,6 +2090,22 @@ pub fn mask_account_name(name: &str) -> String {
     }
 }
 
+/// Mask an email address for display (e.g. `alice@example.test` -> `al***@example.test`).
+pub fn mask_email(email: &str) -> String {
+    let trimmed = email.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        if !domain.is_empty() {
+            let prefix: String = local.chars().take(2).collect();
+            return format!("{prefix}***@{domain}");
+        }
+    }
+    let prefix: String = trimmed.chars().take(2).collect();
+    format!("{prefix}***")
+}
+
 pub fn thinking_short_zh(level: &str) -> Option<&'static str> {
     match level.trim().to_ascii_lowercase().as_str() {
         "off" => Some("关"),
@@ -2129,7 +2145,7 @@ impl AgyAccountItem {
             self.email.as_str(),
             self.label.as_str(),
             self.source.as_str(),
-            if self.active { "活跃 active" } else { "备用" },
+            if self.active { "固定 active" } else { "闲置" },
         ]
         .iter()
         .any(|h| h.to_lowercase().contains(query_lower))
@@ -2236,6 +2252,7 @@ impl QuotaRateShiftItem {
 pub struct AgyAccountsState {
     pub root: String,
     pub active: Option<String>,
+    pub live_slot: Option<String>,
     pub live_email: String,
     pub live_drifted: bool,
     pub running_agy: Vec<RunningAgyProc>,
@@ -2253,6 +2270,64 @@ impl AgyAccountsState {
             .iter()
             .filter(|p| p.account.as_deref() == Some(account_id))
             .count()
+    }
+
+    /// Host interactive `~/.gemini` login slot id: prefer `live_slot`, fallback to
+    /// case-insensitive `live_email` match against configured `accounts`.
+    pub fn host_login_slot(&self) -> Option<&str> {
+        if let Some(slot) = self
+            .live_slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(slot);
+        }
+        let email = self.live_email.trim();
+        if email.is_empty() {
+            return None;
+        }
+        self.accounts
+            .iter()
+            .find(|a| !a.email.trim().is_empty() && a.email.trim().eq_ignore_ascii_case(email))
+            .map(|a| a.id.as_str())
+    }
+
+    /// Unmasked host login display: matched slot id, or masked `live_email`, or `"未登录"`.
+    pub fn host_login_display(&self) -> String {
+        if let Some(slot) = self.host_login_slot() {
+            return slot.to_string();
+        }
+        let email = self.live_email.trim();
+        if !email.is_empty() {
+            return mask_email(email);
+        }
+        "未登录".to_string()
+    }
+
+    /// Privacy-aware host login display: masks slot id unless explicitly revealed via `i`.
+    pub fn host_login_display_for(&self, revealed: &std::collections::HashSet<String>) -> String {
+        if let Some(slot) = self.host_login_slot() {
+            return if revealed.contains(slot) {
+                slot.to_string()
+            } else {
+                mask_account_name(slot)
+            };
+        }
+        let email = self.live_email.trim();
+        if !email.is_empty() {
+            return mask_email(email);
+        }
+        "未登录".to_string()
+    }
+
+    pub fn is_host_login(&self, id: &str) -> bool {
+        self.host_login_slot() == Some(id)
+    }
+
+    /// Count of running bare (non-delegate overlay) host `agy` processes (`run.is_none()`).
+    pub fn bare_running_agy_count(&self) -> usize {
+        self.running_agy.iter().filter(|p| p.run.is_none()).count()
     }
 }
 

@@ -78,15 +78,45 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             current_active,
             is_already_active,
             running_count,
-        } => render_account_switch_modal(
-            frame,
-            area,
+        } => {
+            let current_host = app.snapshot.agy_accounts.host_login_display();
+            render_account_switch_modal(
+                frame,
+                area,
+                id,
+                email,
+                current_active.as_deref(),
+                &current_host,
+                *is_already_active,
+                *running_count,
+            );
+        }
+        Overlay::ConfirmHostLoginSwitch {
             id,
             email,
-            current_active.as_deref(),
-            *is_already_active,
-            *running_count,
-        ),
+            bare_running_count,
+            current_host,
+            force_suggested,
+        } => {
+            let agy = &app.snapshot.agy_accounts;
+            let delegate_desc = if agy.auto_switch.enabled {
+                "auto".to_string()
+            } else if let Some(active) = agy.active.as_deref().filter(|s| !s.is_empty()) {
+                format!("固定 {active}")
+            } else {
+                "未设".to_string()
+            };
+            render_host_login_switch_modal(
+                frame,
+                area,
+                id,
+                email,
+                *bare_running_count,
+                current_host,
+                *force_suggested,
+                &delegate_desc,
+            );
+        }
         Overlay::ConfirmColabStop {
             session_name,
             gpu,
@@ -2123,10 +2153,10 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             }
             ViewTab::Quota => {
                 let (unacked_cnt, acked_cnt) = app.selected_quota_shift_counts();
-                if area.width >= NARROW_BREAKPOINT {
-                    let mut s = " 1-4 切页  jk 选账号  u 手动切号  i 显隐全称  Space 展开模型  Q 刷新额度".to_string();
+                if area.width >= 136 {
+                    let mut s = " 1-4 切页  jk 选  a 委派auto  u 委派固定  m 切主控  i 全称  Space 模型  Q 刷额度".to_string();
                     if unacked_cnt > 0 {
-                        s.push_str("  a 确认费率");
+                        s.push_str("  c 确认费率");
                     }
                     if acked_cnt > 0 || app.quota_acked_shifts_expanded {
                         if app.quota_acked_shifts_expanded {
@@ -2137,15 +2167,25 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                     }
                     s.push_str("  L/. 切仓  y 复制  Tab 切栏  ? 帮助  q 退出");
                     s
-                } else {
-                    let mut s = " 1-4切页 jk选 u切号 i全称 Space模型 Q刷额度".to_string();
+                } else if area.width >= NARROW_BREAKPOINT {
+                    let mut s = " 1-4切页 jk选 a 委派auto u 委派固定 m 切主控 i 全称 Space模型 Q刷额度".to_string();
                     if unacked_cnt > 0 {
-                        s.push_str(" a确认");
+                        s.push_str(" c 确认费率");
                     }
                     if acked_cnt > 0 || app.quota_acked_shifts_expanded {
                         s.push_str(" e已确认");
                     }
-                    s.push_str(" L/.仓 Tab栏 ?助 q退");
+                    s.push_str(" L/.仓 y复制 ?帮助 q退出");
+                    s
+                } else {
+                    let mut s = " 1-4页 jk选 a委派auto u委派固定 m切主控 i全称 Q刷额度".to_string();
+                    if unacked_cnt > 0 {
+                        s.push_str(" c确认费率");
+                    }
+                    if acked_cnt > 0 || app.quota_acked_shifts_expanded {
+                        s.push_str(" e已确认");
+                    }
+                    s.push_str(" ?助 q退");
                     s
                 }
             }
@@ -2320,7 +2360,7 @@ fn render_command_modal(
 
 fn render_help_modal(frame: &mut Frame, area: Rect) {
     let w = area.width.saturating_sub(6).clamp(44, 80);
-    let h = 21u16.min(area.height.saturating_sub(2));
+    let h = 22u16.min(area.height.saturating_sub(2));
     let modal = centered_rect(area, w, h);
     frame.render_widget(Clear, modal);
 
@@ -2344,7 +2384,8 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         ("u / o / x", "工作页筛选：仅看在跑 / 仅看等你 / 仅看已否"),
         ("d / t / w / i", "运行子行 Diff / 跳运行子行 / 回父工作项 / 窄屏工作卡"),
         ("a / c / s / p", "运行子行：apply / clean / stop / reply（候选行 p 挑草稿）"),
-        ("u / i / a / e", "额度页：手动切号 / 显隐全称 / 确认费率变化 / 展收已确认"),
+        ("a / u / m / c", "额度页：委派auto / 委派固定 / 切主控登录 / 确认费率变化"),
+        ("i / e (额度页)", "显隐账号全称 / 展收已确认费率变化"),
         ("f / l", "事件页：开关跟随最新 / 显隐槽位事件"),
         ("R / X", "刷新 Colab（非工作页）/ 停止活跃 Colab（带二次确认）"),
         ("? / q / Ctrl-C", "帮助 / 关闭浮层或退出"),
@@ -6860,66 +6901,60 @@ fn render_account_switch_modal(
     target_id: &str,
     target_email: &str,
     current_active: Option<&str>,
+    current_host: &str,
     is_already_active: bool,
     running_count: usize,
 ) {
-    let w = area.width.saturating_sub(6).clamp(40, 76);
-    let h = if running_count > 0 { 11u16 } else { 9u16 }.min(area.height.saturating_sub(2));
-    let modal = centered_rect(area, w, h);
-    frame.render_widget(Clear, modal);
-
-    let title_style = Style::default()
-        .fg(STATUS_PENDING)
-        .add_modifier(Modifier::BOLD);
-    let block = rounded_block(
-        Line::from(Span::styled(" 确认切换 agy 账号 ", title_style)),
-        true,
-    )
-    .title_bottom(Line::from(Span::styled(
-        " Enter/y 确认切换 · Esc/n 取消 ",
-        muted(),
-    )));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-
-    let iw = inner.width as usize;
+    let w = area.width.saturating_sub(6).clamp(44, 78);
+    let iw = w.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = Vec::new();
     let target_desc = if target_id == "auto" {
-        "auto（多号并发负载均衡，不改本机默认登录）".to_string()
+        "auto（多号并发负载均衡）".to_string()
     } else if target_email.is_empty() {
-        target_id.to_string()
+        format!("固定 {target_id}")
     } else {
-        format!("{target_id} ({target_email})")
+        format!("固定 {target_id} ({target_email})")
+    };
+    let cur_delegate = match current_active {
+        Some("auto") => "auto".to_string(),
+        Some(id) if !id.is_empty() => format!("固定 {id}"),
+        _ => "无".to_string(),
     };
     lines.push(Line::from(vec![
-        Span::styled("目标账号: ", muted()),
+        Span::styled("目标委派: ", muted()),
         Span::styled(truncate(&target_desc, iw.saturating_sub(10)), bold_primary()),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("当前活跃: ", muted()),
-        Span::styled(current_active.unwrap_or("无").to_string(), primary()),
+        Span::styled("当前委派: ", muted()),
+        Span::styled(cur_delegate, primary()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("当前主控: ", muted()),
+        Span::styled(
+            truncate(&format!("{current_host}（~/.gemini，本次不改动）"), iw.saturating_sub(10)),
+            Style::default().fg(STATUS_QUEUED),
+        ),
     ]));
     lines.push(Line::raw(""));
 
-    // Always manual switch (never auto-rotates); saves refresh token before atomic credential swap.
     let note = if target_id == "auto" {
         if is_already_active {
-            "当前已处于 auto 多号并发负载均衡模式（不改本机默认登录）。"
+            format!("仅修改委派选号（不影响当前主控登录 {current_host}）：当前已处于 auto 多号并发负载均衡。")
         } else {
-            "确认后切换委派选号为 auto 多号并发负载均衡（不改本机默认登录）。"
+            format!("仅修改委派选号（不影响当前主控登录 {current_host}）：确认后后台委派切换为 auto 多号并发负载均衡。")
         }
     } else if is_already_active {
-        "该账号已是当前活跃账号；确认后回存当前令牌。"
+        format!("仅修改委派选号（不影响当前主控登录 {current_host}）：当前委派已固定在该账号。")
     } else {
-        "确认后回存当前账号令牌，并切换本地 agy 凭据。"
+        format!("仅修改委派选号（不影响当前主控登录 {current_host}）：确认后后台新派任务将固定使用 {target_id}。")
     };
-    for l in wrap_text(note, iw) {
+    for l in wrap_text(&note, iw) {
         lines.push(Line::from(Span::styled(l, primary())));
     }
     if running_count > 0 {
         lines.push(Line::raw(""));
         let note_running = format!(
-            "当前有 {running_count} 个在跑 agy 进程：在跑的进程与已开始的会话继续用原账号，新 run 用新账号。"
+            "当前有 {running_count} 个在跑 agy 进程：在跑的进程与已开始的会话继续用原账号，新 run 用新委派选号。"
         );
         for l in wrap_text(&note_running, iw) {
             lines.push(Line::from(Span::styled(
@@ -6930,6 +6965,114 @@ fn render_account_switch_modal(
             )));
         }
     }
+
+    let h = ((lines.len() + 2) as u16).min(area.height.saturating_sub(2));
+    let modal = centered_rect(area, w, h);
+    frame.render_widget(Clear, modal);
+
+    let title_style = Style::default()
+        .fg(STATUS_PENDING)
+        .add_modifier(Modifier::BOLD);
+    let block = rounded_block(
+        Line::from(Span::styled(" 确认切换委派账号（不影响主控） ", title_style)),
+        true,
+    )
+    .title_bottom(Line::from(Span::styled(
+        " Enter/y 确认切换 · Esc/n 取消 ",
+        muted(),
+    )));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_host_login_switch_modal(
+    frame: &mut Frame,
+    area: Rect,
+    target_id: &str,
+    target_email: &str,
+    bare_running_count: usize,
+    current_host: &str,
+    force_suggested: bool,
+    delegate_desc: &str,
+) {
+    let w = area.width.saturating_sub(6).clamp(46, 80);
+    let iw = w.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let target_desc = if target_email.is_empty() {
+        target_id.to_string()
+    } else {
+        format!("{target_id} ({target_email})")
+    };
+    let scope_note = format!(
+        "仅切换本机交互式 agy 主控账号（~/.gemini），不改动委派池（当前委派：{delegate_desc}）"
+    );
+    for l in wrap_text(&scope_note, iw) {
+        lines.push(Line::from(Span::styled(l, primary())));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled("当前主控: ", muted()),
+        Span::styled(truncate(current_host, iw.saturating_sub(10)), primary()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("目标主控: ", muted()),
+        Span::styled(
+            truncate(&target_desc, iw.saturating_sub(10)),
+            Style::default()
+                .fg(STATUS_QUEUED)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::raw(""));
+
+    if bare_running_count > 0 {
+        let warn = format!(
+            "⚠ 当前有 {bare_running_count} 个本机主控 agy 进程在跑，普通切换会被拒绝以防令牌覆写；按 f 强制切换（--force），或先退出主控后重试。"
+        );
+        for l in wrap_text(&warn, iw) {
+            lines.push(Line::from(Span::styled(
+                l,
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    } else if force_suggested {
+        let warn = "⚠ 当前 ~/.gemini 凭据未纳入号池，普通切换会被拒绝以防覆盖；请先导入槽位，或按 f 强制切换（--force）。";
+        for l in wrap_text(warn, iw) {
+            lines.push(Line::from(Span::styled(
+                l,
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    } else {
+        let ok_note = "确认后先将原主控凭据存回对应槽位，再将目标账号写入 ~/.gemini。";
+        for l in wrap_text(ok_note, iw) {
+            lines.push(Line::from(Span::styled(l, muted())));
+        }
+    }
+
+    let h = ((lines.len() + 2) as u16).min(area.height.saturating_sub(2));
+    let modal = centered_rect(area, w, h);
+    frame.render_widget(Clear, modal);
+
+    let title_style = Style::default()
+        .fg(STATUS_QUEUED)
+        .add_modifier(Modifier::BOLD);
+    let block = rounded_block(
+        Line::from(Span::styled(" 确认切换主控登录（~/.gemini） ", title_style)),
+        true,
+    )
+    .title_bottom(Line::from(Span::styled(
+        " Enter/y 普通切换 · f 强制(--force) · Esc/n 取消 ",
+        muted(),
+    )));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

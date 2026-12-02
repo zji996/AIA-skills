@@ -304,7 +304,7 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
         # `account use beta` changes accounts.json active/mode ONLY; real ~/.gemini stays on alpha.
         sw_human = self.run_cli("agy", "account", "use", "beta")
         self.assertEqual(sw_human.returncode, 0, sw_human.stderr)
-        self.assertIn("本机登录未改动：alpha；要改用 `delegate agy login beta`", sw_human.stdout)
+        self.assertIn("主控登录（~/.gemini）未改动：alpha；要改用 `delegate agy login beta`", sw_human.stdout)
 
         state = json.loads((self.home / ".config/delegate/agy-accounts/accounts.json").read_text())
         self.assertEqual(state["active"], "beta")
@@ -316,13 +316,13 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
         st = self.run_cli("agy", "account", "status")
         self.assertEqual(st.returncode, 0, st.stderr)
         self.assertIn("委派选号：beta（固定）", st.stdout)
-        self.assertIn("本机登录：alpha", st.stdout)
+        self.assertIn("主控登录（~/.gemini）：alpha", st.stdout)
         self.assertNotIn("warning: live credentials differ", st.stdout)
 
         # `account use auto` also leaves real ~/.gemini untouched.
         sw_auto = self.run_cli("agy", "account", "use", "auto")
         self.assertEqual(sw_auto.returncode, 0, sw_auto.stderr)
-        self.assertIn("本机登录未改动：alpha；要改用 `delegate agy login <id>`", sw_auto.stdout)
+        self.assertIn("主控登录（~/.gemini）未改动：alpha；要改用 `delegate agy login <id>`", sw_auto.stdout)
         self.assertEqual((self.home / ".gemini/oauth_creds.json").read_text(encoding="utf-8"), live_oauth_before)
 
     def test_login_switches_live_home_saves_back_original_owner_and_clears_stale_scope(self):
@@ -470,7 +470,7 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             sw_human = self.run_cli("agy", "account", "use", "alpha")
             self.assertEqual(sw_human.returncode, 0, sw_human.stderr)
             self.assertIn("委派选号已切换为 alpha", sw_human.stdout)
-            self.assertIn("本机登录未改动：alpha；要改用 `delegate agy login alpha`", sw_human.stdout)
+            self.assertIn("主控登录（~/.gemini）未改动：alpha；要改用 `delegate agy login alpha`", sw_human.stdout)
             self.assertIn("original account", sw_human.stdout)
             self.assertIn(str(same_proc.pid), sw_human.stdout)
             self.assertIn("20261124-030000-testrun", sw_human.stdout)
@@ -1028,7 +1028,7 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
         self.assertIn("al***@example.test", listing.stdout)
         self.assertIn("be***@example.test", listing.stdout)
         self.assertNotIn("alpha@example.test", listing.stdout)
-        self.assertIn("本机当前登录", listing.stdout)
+        self.assertIn("主控登录", listing.stdout)
         self.assertIn("委派选中", listing.stdout)
         self.assertIn("用法：delegate agy login <id>", listing.stdout)
 

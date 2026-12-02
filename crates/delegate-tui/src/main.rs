@@ -239,6 +239,10 @@ enum WorkerCmd {
     SwitchAgyAccount {
         id: String,
     },
+    SwitchAgyHostLogin {
+        id: String,
+        force: bool,
+    },
     AckQuotaRateShift {
         account: Option<String>,
     },
@@ -265,6 +269,10 @@ enum WorkerEvent {
         result: Result<String, String>,
     },
     AgyAccountSwitched {
+        id: String,
+        result: Result<String, String>,
+    },
+    AgyHostLoginSwitched {
         id: String,
         result: Result<String, String>,
     },
@@ -820,6 +828,15 @@ fn spawn_worker(
                     let result = client.switch_agy_account(&id);
                     if tx_ev
                         .send(WorkerEvent::AgyAccountSwitched { id, result })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WorkerCmd::SwitchAgyHostLogin { id, force } => {
+                    let result = client.switch_agy_host_login(&id, force);
+                    if tx_ev
+                        .send(WorkerEvent::AgyHostLoginSwitched { id, result })
                         .is_err()
                     {
                         break;
@@ -1489,6 +1506,28 @@ fn main() {
                         last_refresh = Instant::now();
                     }
                 }
+                WorkerEvent::AgyHostLoginSwitched { id, result } => {
+                    app.switching_account = None;
+                    match result {
+                        Ok(msg) => {
+                            app.account_switch_error = None;
+                            app.set_toast(msg);
+                        }
+                        Err(err) => {
+                            let first_line = err.lines().next().unwrap_or("切换失败").to_string();
+                            app.account_switch_error = Some(err);
+                            app.set_toast(format!("切换主控登录 {id} 失败：{first_line}"));
+                        }
+                    }
+                    if !refresh_in_flight {
+                        refresh_in_flight = true;
+                        let _ = tx_worker.send(WorkerCmd::Refresh {
+                            force: true,
+                            has_active_runs: current_has_active_runs,
+                        });
+                        last_refresh = Instant::now();
+                    }
+                }
                 WorkerEvent::QuotaRateShiftAcked { result } => {
                     match result {
                         Ok(msg) => app.set_toast(msg),
@@ -1659,8 +1698,16 @@ fn main() {
                                 app.dirty = true;
                             }
                             AppAction::SwitchAgyAccount(id) => {
-                                app.set_toast(format!("正在切换到 agy 账号 {id}…"));
+                                app.set_toast(format!("正在切换委派账号至 {id}…"));
                                 let _ = tx_worker.send(WorkerCmd::SwitchAgyAccount { id });
+                            }
+                            AppAction::SwitchAgyHostLogin { id, force } => {
+                                if force {
+                                    app.set_toast(format!("正在强制切换主控登录至 {id}…"));
+                                } else {
+                                    app.set_toast(format!("正在切换主控登录至 {id}…"));
+                                }
+                                let _ = tx_worker.send(WorkerCmd::SwitchAgyHostLogin { id, force });
                             }
                             AppAction::AckQuotaRateShift(account) => {
                                 match account.as_deref() {

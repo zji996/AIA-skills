@@ -1035,20 +1035,34 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
     let is_auto_mode = agy.auto_switch.enabled;
-    let title_str = if is_auto_mode && !agy.accounts.is_empty() {
+    let host_lbl = agy.host_login_display_for(&app.revealed_accounts);
+    let del_lbl = if is_auto_mode {
+        "auto 负载均衡".to_string()
+    } else if let Some(active) = agy.active.as_deref().filter(|s| !s.is_empty()) {
+        let disp = if app.is_account_revealed(active) {
+            active.to_string()
+        } else {
+            mask_account_name(active)
+        };
+        format!("固定 {disp}")
+    } else {
+        "未设".to_string()
+    };
+    let title_str = if !agy.accounts.is_empty() {
         let full = format!(
-            " 额度与消耗 · auto 负载均衡 (近24h {} · 近7d {} · {upd}) ",
+            " 额度 · 委派: {del_lbl} · 主控: {host_lbl} (24h {} · 7d {} · {upd}) ",
             format_tokens_short(total_24h),
             format_tokens_short(total_7d)
         );
         if display_width(&full) <= inner_w {
             full
         } else {
-            format!(
-                " 额度 · auto 负载均衡 (24h {} · 7d {} · {upd}) ",
-                format_tokens_short(total_24h),
-                format_tokens_short(total_7d)
-            )
+            let mid = format!(" 额度 · 委派: {del_lbl} · 主控: {host_lbl} ({upd}) ");
+            if display_width(&mid) <= inner_w {
+                mid
+            } else {
+                format!(" 额度 · 委派:{del_lbl} · 主控:{host_lbl} ")
+            }
         }
     } else {
         format!(
@@ -1125,8 +1139,8 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             sorted.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
         }
         // Overview quota card expands only the primary account (most active / highest quota in auto mode,
-        // or the active slot in fixed mode); other accounts fold into 1 compact line
-        // (`同池: ...` in auto mode, `备用: ...` in fixed mode), keeping full multi-account gauges on `3 额度`.
+        // or the fixed delegation slot in fixed mode); other accounts fold into 1 compact line
+        // (`同池: ...` in auto mode, `其余: ...` in fixed mode), keeping full multi-account gauges on `3 额度`.
         if let Some(&acct) = sorted.first() {
             let acct_procs = agy.running_count_for(&acct.id);
             let role = if is_auto_mode {
@@ -1137,12 +1151,12 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
                 }
             } else if acct.active {
                 if agy.running_agy.is_empty() {
-                    "活跃".to_string()
+                    "固定".to_string()
                 } else {
-                    format!("活跃·{}进程", agy.running_agy.len())
+                    format!("固定·{}进程", agy.running_agy.len())
                 }
             } else {
-                "备用".to_string()
+                "闲置".to_string()
             };
             let prefix = if is_auto_mode {
                 if acct_procs > 0 { "●" } else { "·" }
@@ -1152,13 +1166,9 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
                 "·"
             };
             let name = acct.display_name(app.is_account_revealed(&acct.id));
+            let is_host = agy.is_host_login(&acct.id);
             let u24: u64 = acct.usage.hourly_24h.iter().sum();
             let spark = inline_spark_text(&acct.usage.hourly_24h, 10);
-            let head = format!(
-                "{prefix} {name} ({role})  24h {}  {spark}  近1h {}",
-                format_tokens_short(u24),
-                format_tokens_short(acct.usage.one_hour.total)
-            );
             let head_style = if (is_auto_mode && acct_procs > 0) || (!is_auto_mode && acct.active) {
                 Style::default()
                     .fg(STATUS_RUNNING)
@@ -1166,7 +1176,38 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 bold_primary()
             };
-            lines.push(Line::from(Span::styled(truncate(&head, inner_w), head_style)));
+            if is_host {
+                let left = format!("{prefix} {name} ");
+                let badge = "[主控]";
+                let right = format!(
+                    " ({role})  24h {}  {spark}  近1h {}",
+                    format_tokens_short(u24),
+                    format_tokens_short(acct.usage.one_hour.total)
+                );
+                let left_w = display_width(&left);
+                let badge_w = display_width(badge);
+                let mut head_spans = vec![Span::styled(truncate(&left, inner_w), head_style)];
+                if left_w + badge_w <= inner_w {
+                    head_spans.push(Span::styled(
+                        badge,
+                        Style::default()
+                            .fg(STATUS_QUEUED)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    let rem = inner_w.saturating_sub(left_w + badge_w);
+                    if rem > 0 {
+                        head_spans.push(Span::styled(truncate(&right, rem), head_style));
+                    }
+                }
+                lines.push(Line::from(head_spans));
+            } else {
+                let head = format!(
+                    "{prefix} {name} ({role})  24h {}  {spark}  近1h {}",
+                    format_tokens_short(u24),
+                    format_tokens_short(acct.usage.one_hour.total)
+                );
+                lines.push(Line::from(Span::styled(truncate(&head, inner_w), head_style)));
+            }
 
             if let Some(q) = &acct.quota {
                 if q.is_auth_failed() {
@@ -1288,8 +1329,9 @@ fn build_backup_accounts_compact_line(
     backups: &[&AgyAccountItem],
     inner_w: usize,
 ) -> Line<'static> {
-    let is_auto_mode = app.snapshot.agy_accounts.auto_switch.enabled;
-    let lead = if is_auto_mode { "同池: " } else { "备用: " };
+    let agy = &app.snapshot.agy_accounts;
+    let is_auto_mode = agy.auto_switch.enabled;
+    let lead = if is_auto_mode { "同池: " } else { "其余: " };
     let mut spans: Vec<Span<'static>> = vec![Span::styled(lead, muted())];
     let mut used = display_width(lead);
     for (idx, acct) in backups.iter().enumerate() {
@@ -1306,7 +1348,9 @@ fn build_backup_accounts_compact_line(
             .split([' ', '(', '@'])
             .next()
             .unwrap_or(&disp);
-        let procs = app.snapshot.agy_accounts.running_count_for(&acct.id);
+        let is_host = agy.is_host_login(&acct.id);
+        let host_sfx = if is_host { " [主控]" } else { "" };
+        let procs = agy.running_count_for(&acct.id);
         let proc_sfx = if is_auto_mode && procs > 0 {
             format!("·跑{procs}")
         } else {
@@ -1314,9 +1358,9 @@ fn build_backup_accounts_compact_line(
         };
         let (chip, color) = if let Some(q) = &acct.quota {
             if q.is_auth_failed() {
-                (format!("{} ⚠掉登录", acct.id), STATUS_FAILED)
+                (format!("{}{host_sfx} ⚠掉登录", acct.id), STATUS_FAILED)
             } else if q.identity_mismatch {
-                (format!("{short_id} ⚠"), STATUS_PENDING)
+                (format!("{short_id}{host_sfx} ⚠"), STATUS_PENDING)
             } else if q.ok && !q.entries.is_empty() {
                 let entry = q
                     .entries
@@ -1329,14 +1373,14 @@ fn build_backup_accounts_compact_line(
                     .unwrap();
                 let pct = (entry.remaining_pct_x100 + 50) / 100;
                 (
-                    format!("{short_id} {pct}%{proc_sfx}"),
+                    format!("{short_id}{host_sfx} {pct}%{proc_sfx}"),
                     quota_bar_color(entry.remaining_pct_x100),
                 )
             } else {
-                (format!("{short_id} --{proc_sfx}"), Color::DarkGray)
+                (format!("{short_id}{host_sfx} --{proc_sfx}"), Color::DarkGray)
             }
         } else {
-            (format!("{short_id} --{proc_sfx}"), Color::DarkGray)
+            (format!("{short_id}{host_sfx} --{proc_sfx}"), Color::DarkGray)
         };
         let rem = inner_w.saturating_sub(used);
         if rem < 3 {
@@ -2083,9 +2127,22 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     let an = &app.snapshot.analytics;
     let agy = &app.snapshot.agy_accounts;
     let is_auto_mode = agy.auto_switch.enabled;
-    let quota_hdr = if is_auto_mode && !agy.accounts.is_empty() {
+    let host_lbl = agy.host_login_display_for(&app.revealed_accounts);
+    let del_lbl = if is_auto_mode {
+        "auto 负载均衡".to_string()
+    } else if let Some(active) = agy.active.as_deref().filter(|s| !s.is_empty()) {
+        let disp = if app.is_account_revealed(active) {
+            active.to_string()
+        } else {
+            mask_account_name(active)
+        };
+        format!("固定 {disp}")
+    } else {
+        "未设".to_string()
+    };
+    let quota_hdr = if !agy.accounts.is_empty() {
         format!(
-            "▸ 额度与消耗 · auto 负载均衡 (近24h {} · 近7d {})",
+            "▸ 额度 · 委派: {del_lbl} · 主控: {host_lbl} (24h {} · 7d {})",
             format_tokens_short(an.hourly_24h_total.iter().sum()),
             format_tokens_short(an.by_purpose.total())
         )
@@ -2121,12 +2178,17 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
                     ("·", " (池内)".to_string(), primary())
                 }
             } else if acct.active {
-                ("★", String::new(), primary())
+                ("★", " (固定)".to_string(), primary())
             } else {
-                ("·", String::new(), primary())
+                ("·", " (闲置)".to_string(), primary())
             };
             let name = acct.display_name(app.is_account_revealed(&acct.id));
-            let mut summary = format!("  {mark} {name}{role_sfx}");
+            let host_sfx = if agy.is_host_login(&acct.id) {
+                " [主控]"
+            } else {
+                ""
+            };
+            let mut summary = format!("  {mark} {name}{host_sfx}{role_sfx}");
             if let Some(q) = &acct.quota {
                 if q.is_auth_failed() {
                     summary.push_str("  ⚠ 登录已失效");

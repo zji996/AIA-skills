@@ -2,7 +2,8 @@
 //! `4 额度` — Merged accounts + quota pools + 24h Sparkline + 7d horizontal Token distribution
 //! (purpose + ALL models with viewport folding) + 7d horizontal delivery efficiency bars.
 //!
-//! Manual account switching is bound exclusively to `u` (with confirm modal); `Enter` only shifts
+//! Manual account switching is bound to `a` (delegation auto), `u` (delegation fixed),
+//! and `m` (host `~/.gemini` login), each with a confirm modal; `Enter` only shifts
 //! focus to detail and NEVER switches accounts.
 
 use crate::app::{App, FocusPane, Overlay};
@@ -193,6 +194,78 @@ fn earliest_depletion_cell(acct: &AgyAccountItem) -> (String, Style) {
     }
 }
 
+fn format_account_col_spans(
+    disp_name: &str,
+    fallback_id: &str,
+    is_host: bool,
+    id_w: usize,
+    name_style: Style,
+) -> Vec<Span<'static>> {
+    if !is_host {
+        return vec![Span::styled(
+            pad_right(&truncate(disp_name, id_w), id_w),
+            name_style,
+        )];
+    }
+    let badge = "[主控]";
+    let badge_w = display_width(badge);
+    let badge_style = Style::default()
+        .fg(STATUS_QUEUED)
+        .add_modifier(Modifier::BOLD);
+    if id_w <= badge_w {
+        return vec![Span::styled(
+            pad_right(&truncate(badge, id_w), id_w),
+            badge_style,
+        )];
+    }
+    if id_w == badge_w + 1 {
+        let one = truncate(fallback_id, 1);
+        let used = display_width(&one) + badge_w;
+        let pad = " ".repeat(id_w.saturating_sub(used));
+        return vec![
+            Span::styled(one, name_style),
+            Span::styled(badge.to_string(), badge_style),
+            Span::raw(pad),
+        ];
+    }
+    let name_budget = id_w.saturating_sub(badge_w + 1);
+    let candidate = if display_width(disp_name) <= name_budget {
+        disp_name
+    } else if disp_name.contains(" (") {
+        fallback_id
+    } else {
+        disp_name
+    };
+    let clipped = truncate(candidate, name_budget);
+    let used = display_width(&clipped) + 1 + badge_w;
+    let pad = " ".repeat(id_w.saturating_sub(used));
+    let mut out = vec![
+        Span::styled(clipped, name_style),
+        Span::raw(" "),
+        Span::styled(badge.to_string(), badge_style),
+    ];
+    if !pad.is_empty() {
+        out.push(Span::raw(pad));
+    }
+    out
+}
+
+fn format_delegation_title_label(app: &App) -> String {
+    let agy = &app.snapshot.agy_accounts;
+    if agy.auto_switch.enabled {
+        "auto".to_string()
+    } else if let Some(active) = agy.active.as_deref().filter(|s| !s.is_empty()) {
+        let disp = if app.is_account_revealed(active) {
+            active.to_string()
+        } else {
+            mask_account_name(active)
+        };
+        format!("固定{disp}")
+    } else {
+        "未设".to_string()
+    }
+}
+
 fn render_quota_accounts_pane(
     frame: &mut Frame,
     app: &mut App,
@@ -200,28 +273,15 @@ fn render_quota_accounts_pane(
     show_procs: bool,
 ) {
     let focused = app.focus == FocusPane::List && matches!(app.overlay, Overlay::None);
-    let slot_count = app
-        .filtered_accounts
-        .iter()
-        .filter(|r| matches!(r, AccountRow::Slot(_)))
-        .count();
-    let has_auto = app
-        .filtered_accounts
-        .iter()
-        .any(|r| matches!(r, AccountRow::Auto));
-    let count_lbl = if has_auto {
-        format!("{slot_count} + auto")
-    } else {
-        format!("{slot_count}")
-    };
+    let del_lbl = format_delegation_title_label(app);
+    let host_lbl = app
+        .snapshot
+        .agy_accounts
+        .host_login_display_for(&app.revealed_accounts);
     let title_text = if app.filter.is_empty() {
-        if area.width >= 56 {
-            format!(" agy 账号槽位 ({count_lbl} · 按 u 切号/选 auto) ")
-        } else {
-            format!(" agy 账号 ({count_lbl} · 按 u 切号) ")
-        }
+        format!(" 账号与额度 · 委派:{del_lbl} · 主控:{host_lbl} ")
     } else {
-        format!(" agy 账号 ({count_lbl}) · 过滤 ")
+        format!(" 账号与额度 · 委派:{del_lbl} · 主控:{host_lbl} · 过滤 ")
     };
     let title = Line::from(Span::styled(
         truncate(&title_text, area.width.saturating_sub(2) as usize),
@@ -426,28 +486,30 @@ fn render_quota_accounts_pane(
             }
         } else if acct.active {
             (
-                pad_right("★ 活跃", status_w),
+                pad_right("★ 固定", status_w),
                 Style::default()
                     .fg(STATUS_RUNNING)
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            (pad_right("  备用", status_w), muted())
+            (pad_right("  闲置", status_w), muted())
         };
         let disp_name = acct.display_name(app.is_account_revealed(&acct.id));
-        let mut spans = vec![
-            stripe,
-            Span::styled(badge_txt, badge_style),
-            Span::raw(" "),
-            Span::styled(
-                pad_right(&truncate(&disp_name, id_w), id_w),
-                if selected || (!is_auto_mode && acct.active) || (is_auto_mode && acct_procs > 0) {
-                    bold_primary()
-                } else {
-                    primary()
-                },
-            ),
-        ];
+        let is_host = app.snapshot.agy_accounts.is_host_login(&acct.id);
+        let name_style =
+            if selected || (!is_auto_mode && acct.active) || (is_auto_mode && acct_procs > 0) {
+                bold_primary()
+            } else {
+                primary()
+            };
+        let mut spans = vec![stripe, Span::styled(badge_txt, badge_style), Span::raw(" ")];
+        spans.extend(format_account_col_spans(
+            &disp_name,
+            &acct.id,
+            is_host,
+            id_w,
+            name_style,
+        ));
         if show_pct {
             let wk = find_account_pool_pct(acct, "gemini", "weekly")
                 .map(|p| format!("{p}%"))
@@ -688,7 +750,7 @@ fn format_tui_pool_running_summary(agy: &AgyAccountsState) -> String {
     let healthy_n = agy.accounts.iter().filter(|a| !a.is_auth_failed()).count();
     let n = agy.running_agy.len();
     if n == 0 {
-        return format!("{healthy_n} 号在池 · 当前空闲");
+        return format!("池内 {healthy_n} 个可用 · 当前并发 0");
     }
     let active = agy.active.as_deref().unwrap_or("");
     let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -707,16 +769,16 @@ fn format_tui_pool_running_summary(agy: &AgyAccountsState) -> String {
         .into_iter()
         .map(|(id, k)| format!("{id} {k}"))
         .collect();
-    format!("{healthy_n} 号在池 · 在跑 {n}：{}", items.join(", "))
+    format!("池内 {healthy_n} 个可用 · 当前并发 {n}：{}", items.join(", "))
 }
 
 fn format_tui_auto_mode_line(agy: &AgyAccountsState) -> String {
     let pool_desc = format_tui_pool_running_summary(agy);
     if agy.auto_switch.enabled {
-        format!("模式：auto 多号并发负载均衡（{pool_desc}）")
+        format!("委派层：auto 多号并发负载均衡（{pool_desc}）")
     } else {
         let slot = agy.active.as_deref().filter(|s| !s.is_empty()).unwrap_or("无");
-        format!("模式：固定 {slot}（未启用 auto，按 u 切换为负载均衡 · {pool_desc}）")
+        format!("委派层：固定 {slot}（未启用 auto，按 a 一键启用 auto · {pool_desc}）")
     }
 }
 
@@ -737,12 +799,54 @@ fn format_tui_auto_tier_line(asw: &AgyAutoSwitchInfo) -> String {
     )
 }
 
-fn format_tui_manual_default_line(agy: &AgyAccountsState) -> String {
-    let slot = agy.active.as_deref().filter(|s| !s.is_empty()).unwrap_or("无");
-    if agy.auto_switch.enabled {
-        format!("手动 agy 默认号：{slot}（与 auto 委派无关）")
+fn format_tui_host_login_line(agy: &AgyAccountsState) -> String {
+    let host = agy.host_login_display();
+    format!("主控层（~/.gemini）：{host}（独立于委派池；选中具体账号按 m 切换主控登录）")
+}
+
+fn format_account_delegation_role_line(app: &App, acct: &AgyAccountItem) -> String {
+    let agy = &app.snapshot.agy_accounts;
+    let is_auto_mode = agy.auto_switch.enabled;
+    let acct_procs = agy.running_count_for(&acct.id);
+    let proc_n = agy.running_agy.len();
+    if acct.is_auth_failed() {
+        "委派：⚠ 登录已失效（已暂停选号）".to_string()
+    } else if is_auto_mode {
+        format!("委派：auto 池内（本号在跑 {acct_procs} / 总 {proc_n}，按 u 固定委派）")
+    } else if acct.active {
+        format!("委派：当前固定使用（在跑 {acct_procs} / 总 {proc_n}，按 u 固定委派 / 按 a 切 auto）")
     } else {
-        format!("手动 agy 默认号：{slot}")
+        let cur_active = agy
+            .active
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|id| {
+                if app.is_account_revealed(id) {
+                    id.to_string()
+                } else {
+                    mask_account_name(id)
+                }
+            })
+            .unwrap_or_else(|| "无".to_string());
+        format!("委派：闲置（当前固定 {cur_active}，按 u 固定委派 / 按 a 切 auto）")
+    }
+}
+
+fn format_account_host_role_line(app: &App, acct: &AgyAccountItem) -> (String, Style) {
+    let agy = &app.snapshot.agy_accounts;
+    if agy.is_host_login(&acct.id) {
+        (
+            "主控：当前主控登录（~/.gemini）".to_string(),
+            Style::default()
+                .fg(STATUS_QUEUED)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        let host_disp = agy.host_login_display_for(&app.revealed_accounts);
+        (
+            format!("主控：否（当前为 {host_disp}，按 m 切为主控）"),
+            muted(),
+        )
     }
 }
 
@@ -812,7 +916,11 @@ fn build_quota_rate_shift_lines(
 fn render_quota_auto_detail_pane(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let agy = &app.snapshot.agy_accounts;
     let asw = &agy.auto_switch;
-    let status_lbl = if asw.enabled { "已启用" } else { "未启用（按 u 切换为 auto）" };
+    let status_lbl = if asw.enabled {
+        "已启用"
+    } else {
+        "未启用（按 a 一键启用 auto）"
+    };
     let title = format!(" {} auto 多号负载均衡 · {status_lbl} ", if asw.enabled { "★" } else { "·" });
     let block = rounded_block(
         Line::from(Span::styled(
@@ -874,7 +982,12 @@ fn render_quota_auto_detail_pane(frame: &mut Frame, app: &App, area: Rect, focus
             push_indented_wrapped(&mut out, "  ", &format!("理由：{reason_txt}"), iw, muted());
         }
     }
-    push_wrapped(&mut out, &format_tui_manual_default_line(agy), iw, muted());
+    push_wrapped(
+        &mut out,
+        &format_tui_host_login_line(agy),
+        iw,
+        Style::default().fg(STATUS_QUEUED),
+    );
     frame.render_widget(Paragraph::new(out), inner);
 }
 
@@ -947,27 +1060,37 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
     let mut y = inner.y;
     let bottom = inner.y + inner.height;
 
-    // Header meta line
+    // Two orthogonal layer rows + compact meta line
+    let del_role_txt = format_account_delegation_role_line(app, &acct);
+    if y < bottom {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&del_role_txt, iw),
+                primary(),
+            ))),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+    let (host_role_txt, host_role_style) = format_account_host_role_line(app, &acct);
+    if y < bottom {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&host_role_txt, iw),
+                host_role_style,
+            ))),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
     let used_at = format_iso_compact(&acct.last_used_at, &app.snapshot.today_ymd);
-    let proc_n = app.snapshot.agy_accounts.running_agy.len();
     let label_part = if revealed && !acct.label.is_empty() {
         format!("标签 {} · ", acct.label)
     } else {
         String::new()
     };
-    let asw = &app.snapshot.agy_accounts.auto_switch;
-    let manual_default_part = if is_auto_mode && acct.active {
-        " · 本机手动默认"
-    } else {
-        ""
-    };
-    let auto_switch_part = if asw.enabled {
-        format!(" · 本号在跑 {acct_procs}（总 {proc_n}）· auto 负载均衡{manual_default_part}")
-    } else {
-        format!(" · 在跑 agy 进程 {proc_n} 个 · 自动选号：关")
-    };
     let meta_txt = format!(
-        "{label_part}最后使用 {used_at} · 凭据 {} 份{auto_switch_part}（按 u 切号）",
+        "{label_part}最后使用 {used_at} · 凭据 {} 份",
         acct.file_count
     );
     if y < bottom {
@@ -1454,7 +1577,12 @@ fn render_quota_narrow_detail(
                 push_indented_wrapped(&mut out, "  ", &format!("理由：{reason_txt}"), inner_w, muted());
             }
         }
-        push_wrapped(&mut out, &format_tui_manual_default_line(agy), inner_w, muted());
+        push_wrapped(
+            &mut out,
+            &format_tui_host_login_line(agy),
+            inner_w,
+            Style::default().fg(STATUS_QUEUED),
+        );
     } else if let Some(acct) = app.selected_account_item().cloned() {
         let name = acct.display_name(app.is_account_revealed(&acct.id));
         let acct_procs = agy.running_count_for(&acct.id);
@@ -1467,9 +1595,9 @@ fn render_quota_narrow_detail(
                 ("· 池内".to_string(), STATUS_QUEUED)
             }
         } else if acct.active {
-            ("★ 活跃".to_string(), STATUS_RUNNING)
+            ("★ 固定".to_string(), STATUS_RUNNING)
         } else {
-            ("· 备用".to_string(), STATUS_QUEUED)
+            ("· 闲置".to_string(), STATUS_QUEUED)
         };
         let upd = if app.quota_refreshing {
             "刷新中…".to_string()
@@ -1489,12 +1617,27 @@ fn render_quota_narrow_detail(
             ),
             Span::raw(" "),
             Span::styled(name, bold_primary()),
-            Span::styled(format!(" · {upd}"), muted()),
         ];
-        if acct.active && is_auto_mode {
-            hdr_spans.push(Span::styled(" · 本机手动默认", muted()));
+        if agy.is_host_login(&acct.id) {
+            hdr_spans.push(Span::raw(" "));
+            hdr_spans.push(Span::styled(
+                "[主控]",
+                Style::default()
+                    .fg(STATUS_QUEUED)
+                    .add_modifier(Modifier::BOLD),
+            ));
         }
+        hdr_spans.push(Span::styled(format!(" · {upd}"), muted()));
         out.push(Line::from(hdr_spans));
+        let del_role = format_account_delegation_role_line(app, &acct);
+        push_wrapped(&mut out, &del_role.replacen("委派：", "委派层：", 1), inner_w, primary());
+        let (host_role, host_style) = format_account_host_role_line(app, &acct);
+        push_wrapped(
+            &mut out,
+            &host_role.replacen("主控：", "主控层（~/.gemini）：", 1),
+            inner_w,
+            host_style,
+        );
         out.extend(build_quota_rate_shift_lines(
             agy,
             Some(&acct.id),

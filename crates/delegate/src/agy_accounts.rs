@@ -10002,7 +10002,7 @@ fn format_live_login_line(snap: &Value) -> String {
             }
         }
     };
-    format!("本机登录：{label}")
+    format!("主控登录（~/.gemini）：{label}")
 }
 
 fn format_live_login_label(state: &Value, home_dir: &Path) -> String {
@@ -10172,7 +10172,7 @@ fn cmd_list(args: &[String]) -> Res<i32> {
             format!(" [{label}]")
         };
         if !live_slot.is_empty() && live_slot == id {
-            label_part.push_str(" [本机登录]");
+            label_part.push_str(" [主控登录]");
         }
         let t5 = n(&item["usage"]["fiveHour"], "total");
         let t7 = n(&item["usage"]["sevenDay"], "total");
@@ -10778,7 +10778,7 @@ fn cmd_login(args: &[String]) -> Res<i32> {
                 .map(|id| format!("{id}（固定）"))
                 .unwrap_or_else(|| "无".to_string())
         };
-        println!("本机登录：{live_desc}");
+        println!("主控登录（~/.gemini）：{live_desc}");
         println!("委派选号：{del_desc}");
         if rows.is_empty() {
             println!("号池暂无账号。");
@@ -10789,7 +10789,7 @@ fn cmd_login(args: &[String]) -> Res<i32> {
                 let masked = s(r, "maskedEmail");
                 let mut tags = Vec::new();
                 if b(r, "isLive") {
-                    tags.push("本机当前登录");
+                    tags.push("主控登录");
                 }
                 if b(r, "isDelegateSelected") {
                     tags.push("委派选中");
@@ -10994,7 +10994,7 @@ fn cmd_login(args: &[String]) -> Res<i32> {
             _ => String::new(),
         };
         println!(
-            "本机 agy 已登录为 {target_id}（{target_masked}，已写入 {installed} 份凭据）{saved_note}。"
+            "主控登录（~/.gemini）已切为 {target_id}（{target_masked}，已写入 {installed} 份凭据）{saved_note}。"
         );
         let del_desc = if is_auto {
             "auto".to_string()
@@ -11081,7 +11081,7 @@ fn cmd_use(args: &[String]) -> Res<i32> {
             );
         } else {
             println!("委派选号已切换为 auto（新会话按额度池自动选号，默认启用多号并发负载均衡）。");
-            println!("本机登录未改动：{live_label}；要改用 `delegate agy login <id>`");
+            println!("主控登录（~/.gemini）未改动：{live_label}；要改用 `delegate agy login <id>`");
             if !running.is_empty() {
                 println!(
                     "note: {} running agy process(es) and existing sessions will continue on their original account.",
@@ -11152,7 +11152,7 @@ fn cmd_use(args: &[String]) -> Res<i32> {
         );
     } else {
         println!("委派选号已切换为 {target_id}（固定，{target_email}）。");
-        println!("本机登录未改动：{live_label}；要改用 `delegate agy login {target_id}`");
+        println!("主控登录（~/.gemini）未改动：{live_label}；要改用 `delegate agy login {target_id}`");
         if !running.is_empty() {
             println!(
                 "note: {} running agy process(es) and existing sessions will continue on their original account; new runs will use {target_id}.",
@@ -12241,12 +12241,12 @@ fn format_pick_pool_eval_cell(pool_obj: &Value) -> String {
 }
 
 fn format_pick_header_line(is_auto: bool, status_lbl: &str, active: &str, cache_info: &str) -> String {
-    let default_slot_part = if is_auto {
-        format!("手动 agy 默认号：{active}（auto 委派独立均衡）")
+    let slot_part = if is_auto {
+        format!("委派回退槽：{active}（auto 委派独立均衡，不影响主控登录）")
     } else {
-        format!("手动默认号：{active}")
+        format!("委派固定槽：{active}")
     };
-    format!("模式：{status_lbl} · {default_slot_part} · 缓存：{cache_info}")
+    format!("模式：{status_lbl} · {slot_part} · 缓存：{cache_info}")
 }
 
 fn cmd_pick(args: &[String]) -> Res<i32> {
@@ -14261,14 +14261,20 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
     fn pick_header_and_snapshot_avoid_live_slot_jargon_and_expose_gap_pct() {
         let auto_hdr = format_pick_header_line(true, "auto（多号并发负载均衡）", "alpha", "2m前");
         assert!(
-            auto_hdr.contains("手动 agy 默认号：alpha（auto 委派独立均衡）"),
+            auto_hdr.contains("委派回退槽：alpha（auto 委派独立均衡，不影响主控登录）"),
             "auto_hdr={auto_hdr}"
         );
-        assert!(!auto_hdr.contains("实盘"), "auto_hdr={auto_hdr}");
+        assert!(
+            !auto_hdr.contains("实盘") && !auto_hdr.contains("手动 agy 默认号"),
+            "auto_hdr={auto_hdr}"
+        );
 
         let fixed_hdr = format_pick_header_line(false, "固定号（alpha）", "alpha", "2m前");
-        assert!(fixed_hdr.contains("手动默认号：alpha"), "fixed_hdr={fixed_hdr}");
-        assert!(!fixed_hdr.contains("实盘"), "fixed_hdr={fixed_hdr}");
+        assert!(fixed_hdr.contains("委派固定槽：alpha"), "fixed_hdr={fixed_hdr}");
+        assert!(
+            !fixed_hdr.contains("实盘") && !fixed_hdr.contains("手动默认号"),
+            "fixed_hdr={fixed_hdr}"
+        );
 
         let snap = snapshot_json_opts(RunningAgyScanMode::Skip, None);
         assert_eq!(
@@ -15704,7 +15710,7 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             format_delegation_selection_line(&snap),
             "委派选号：auto · Gemini → orbit · Claude/GPT → orbit（在跑 3 个：orbit ×2，alpha ×1）"
         );
-        assert_eq!(format_live_login_line(&snap), "本机登录：nova");
+        assert_eq!(format_live_login_line(&snap), "主控登录（~/.gemini）：nova");
 
         let snap_fixed = json!({
             "mode": "fixed",
@@ -15718,10 +15724,13 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
             format_delegation_selection_line(&snap_fixed),
             "委派选号：orbit（固定） · 在跑 0 个"
         );
-        assert_eq!(format_live_login_line(&snap_fixed), "本机登录：jz***@example.test");
+        assert_eq!(
+            format_live_login_line(&snap_fixed),
+            "主控登录（~/.gemini）：jz***@example.test"
+        );
 
         let snap_none = json!({"mode": "fixed", "active": null, "liveSlot": null, "liveEmail": ""});
-        assert_eq!(format_live_login_line(&snap_none), "本机登录：无");
+        assert_eq!(format_live_login_line(&snap_none), "主控登录（~/.gemini）：无");
     }
 
     #[test]

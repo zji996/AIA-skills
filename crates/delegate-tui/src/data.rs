@@ -262,6 +262,27 @@ impl DelegateClient {
         parse_switch_agy_account_output(id, &stdout, &stderr, output.status.success(), output.status.code())
     }
 
+    pub fn switch_agy_host_login(&self, id: &str, force: bool) -> Result<String, String> {
+        let mut args: Vec<&str> = vec!["agy", "login", id];
+        if force {
+            args.push("--force");
+        }
+        args.push("--json");
+        let output = Command::new(&self.bin)
+            .args(&args)
+            .output()
+            .map_err(|e| format!("无法执行 agy login: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        parse_switch_agy_host_login_output(
+            id,
+            &stdout,
+            &stderr,
+            output.status.success(),
+            output.status.code(),
+        )
+    }
+
     pub fn ack_quota_rate_shift(&self, account: Option<&str>) -> Result<String, String> {
         let mut args: Vec<&str> = vec!["agy", "quota-rate", "ack"];
         if let Some(acct) = account {
@@ -369,6 +390,80 @@ pub fn parse_switch_agy_account_output(
         let err = single_line(stderr);
         if err.is_empty() {
             Err(format!("切换失败（退出码 {:?}）", exit_code))
+        } else {
+            Err(err)
+        }
+    }
+}
+
+pub fn parse_switch_agy_host_login_output(
+    id: &str,
+    stdout: &str,
+    stderr: &str,
+    success: bool,
+    exit_code: Option<i32>,
+) -> Result<String, String> {
+    if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
+        if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(format!("主控登录已切至 {id}（~/.gemini）"));
+        }
+        let err_code = v.get("error").and_then(Value::as_str).unwrap_or("");
+        let msg = v.get("message").and_then(Value::as_str).unwrap_or("").trim();
+        match err_code {
+            "bare_agy_running" => {
+                let cnt = v
+                    .get("runningAgy")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if !msg.is_empty() {
+                    return Err(format!("{msg}（弹窗按 f 可强制切换）"));
+                }
+                if cnt > 0 {
+                    return Err(format!(
+                        "当前有 {cnt} 个本机主控 agy 进程在跑，已拒绝切换防令牌覆写；请先退出主控，或在弹窗按 f 强制切换（--force）"
+                    ));
+                }
+                return Err(
+                    "检测到本机主控 agy 进程在跑，已拒绝切换防令牌覆写；请先退出主控，或在弹窗按 f 强制切换（--force）"
+                        .to_string(),
+                );
+            }
+            "untracked_live_credentials" => {
+                let live_email = v
+                    .get("liveEmail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !live_email.is_empty() {
+                    return Err(format!(
+                        "当前 ~/.gemini 主控凭据（{}）未纳入号池，已拒绝覆盖；请先导入槽位，或在弹窗按 f 强制切换（--force）",
+                        mask_email(live_email)
+                    ));
+                }
+                return Err(
+                    "当前 ~/.gemini 主控凭据未纳入号池，已拒绝覆盖；请先导入槽位，或在弹窗按 f 强制切换（--force）"
+                        .to_string(),
+                );
+            }
+            _ => {
+                let out = if !msg.is_empty() {
+                    msg.to_string()
+                } else if !err_code.is_empty() {
+                    err_code.to_string()
+                } else {
+                    "切换主控登录失败".to_string()
+                };
+                return Err(out);
+            }
+        }
+    }
+    if success {
+        Ok(format!("主控登录已切至 {id}（~/.gemini）"))
+    } else {
+        let err = single_line(stderr);
+        if err.is_empty() {
+            Err(format!("切换主控登录失败（退出码 {exit_code:?}）"))
         } else {
             Err(err)
         }
@@ -4665,6 +4760,12 @@ pub fn parse_agy_accounts_value(v: &Value) -> AgyAccountsState {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let live_slot = v
+        .get("liveSlot")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let live_email = v
         .get("liveEmail")
         .and_then(Value::as_str)
@@ -4788,6 +4889,7 @@ pub fn parse_agy_accounts_value(v: &Value) -> AgyAccountsState {
     AgyAccountsState {
         root,
         active,
+        live_slot,
         live_email,
         live_drifted,
         running_agy,
@@ -5317,6 +5419,76 @@ mod snapshot_tests {
             parse_switch_agy_account_output("beta", err_json, "", false, Some(1)).unwrap_err(),
             "live account is untracked"
         );
+    }
+
+    #[test]
+    fn parse_switch_agy_host_login_output_handles_ok_bare_agy_and_untracked() {
+        let ok_json = r#"{"ok":true,"id":"danny","email":"danny@example.test","maskedEmail":"da***@example.test","installedFiles":3}"#;
+        assert_eq!(
+            parse_switch_agy_host_login_output("danny", ok_json, "", true, Some(0)).unwrap(),
+            "主控登录已切至 danny（~/.gemini）"
+        );
+
+        let bare_json = r#"{"ok":false,"error":"bare_agy_running","message":"本机 agy 正在运行：pid 1234（01:00 启动）。","runningAgy":[{"pid":1234}]}"#;
+        let bare_err =
+            parse_switch_agy_host_login_output("danny", bare_json, "", false, Some(1)).unwrap_err();
+        assert!(bare_err.contains("pid 1234") && bare_err.contains("按 f"), "{bare_err}");
+
+        let untracked_json = r#"{"ok":false,"error":"untracked_live_credentials","message":"untracked","liveEmail":"jzhou@example.test"}"#;
+        let untracked_err =
+            parse_switch_agy_host_login_output("danny", untracked_json, "", false, Some(1))
+                .unwrap_err();
+        assert!(
+            untracked_err.contains("jz***@example.test") && untracked_err.contains("未纳入号池"),
+            "{untracked_err}"
+        );
+    }
+
+    #[test]
+    fn parse_agy_accounts_value_parses_live_slot_and_host_helpers() {
+        let raw = r#"{
+            "active": "alpha",
+            "liveSlot": "danny",
+            "liveEmail": "danny@example.test",
+            "runningAgy": [
+                {"pid": 100, "run": "r-1", "account": "alpha", "cmdline": "agy -p"},
+                {"pid": 200, "account": "danny", "cmdline": "agy"}
+            ],
+            "accounts": [
+                {"id": "alpha", "email": "alpha@example.test", "active": true},
+                {"id": "danny", "email": "danny@example.test", "active": false}
+            ]
+        }"#;
+        let st = parse_agy_accounts_json(raw);
+        assert_eq!(st.live_slot.as_deref(), Some("danny"));
+        assert_eq!(st.host_login_slot(), Some("danny"));
+        assert_eq!(st.host_login_display(), "danny");
+        assert!(st.is_host_login("danny"));
+        assert!(!st.is_host_login("alpha"));
+        assert_eq!(st.bare_running_agy_count(), 1);
+
+        // Fallback to case-insensitive liveEmail match when liveSlot is absent.
+        let fallback_raw = r#"{
+            "active": "alpha",
+            "liveEmail": "DANNY@example.test",
+            "accounts": [
+                {"id": "alpha", "email": "alpha@example.test", "active": true},
+                {"id": "danny", "email": "danny@example.test", "active": false}
+            ]
+        }"#;
+        let st_fb = parse_agy_accounts_json(fallback_raw);
+        assert_eq!(st_fb.live_slot, None);
+        assert_eq!(st_fb.host_login_slot(), Some("danny"));
+        assert_eq!(st_fb.host_login_display(), "danny");
+
+        // Untracked email falls back to masked email; empty falls back to 未登录.
+        let untracked_raw = r#"{"liveEmail": "mystery@example.test", "accounts": []}"#;
+        let st_un = parse_agy_accounts_json(untracked_raw);
+        assert_eq!(st_un.host_login_slot(), None);
+        assert_eq!(st_un.host_login_display(), "my***@example.test");
+
+        let empty_st = parse_agy_accounts_json(r#"{"accounts": []}"#);
+        assert_eq!(empty_st.host_login_display(), "未登录");
     }
 
     #[test]

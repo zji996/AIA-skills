@@ -717,8 +717,11 @@ fn snapshot_accounts_tab_active_marker_and_inplace_confirm_modal() {
     assert_eq!(app.tab, ViewTab::Quota);
     let screen = render_to_string(&mut app, 140, 34);
     assert!(screen.contains("3 额度"), "{screen}");
-    assert!(screen.contains("agy 账号槽位 (2"), "{screen}");
-    assert!(screen.contains("★ 活跃"), "{screen}");
+    assert!(screen.contains("账号与额度 · 委派:固定ali… · 主控:ali…"), "{screen}");
+    assert!(screen.contains("★ 固定"), "{screen}");
+    assert!(screen.contains("闲置"), "{screen}");
+    assert!(screen.contains("[主控]"), "{screen}");
+    assert!(!screen.contains("备用") && !screen.contains("实盘") && !screen.contains("本机手动默认"), "{screen}");
     // Default masked display: 3-char prefix + `…`, no email column, one-line proc without cmdline
     assert!(screen.contains("ali…"), "{screen}");
     assert!(screen.contains("bob"), "{screen}");
@@ -738,7 +741,7 @@ fn snapshot_accounts_tab_active_marker_and_inplace_confirm_modal() {
     // Press 'u' to open in-place confirmation modal
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
     let modal_screen = render_to_string(&mut app, 130, 30);
-    assert!(modal_screen.contains("确认切换 agy 账号"), "{modal_screen}");
+    assert!(modal_screen.contains("确认切换委派账号（不影响主控）"), "{modal_screen}");
     assert!(modal_screen.contains("bob (bob@example.test)"), "{modal_screen}");
     assert!(modal_screen.contains("1 个在跑 agy 进程"), "{modal_screen}");
     assert!(modal_screen.contains("继续用原账号"), "{modal_screen}");
@@ -1133,7 +1136,7 @@ fn snapshot_overview_and_accounts_real_quota_charts_120x40_and_80x24() {
     let ov_wide = render_to_string(&mut app, 150, 44);
     assert_lines_fit_width(&ov_wide, 150);
     assert!(ov_wide.contains("1 总览"), "{ov_wide}");
-    assert!(ov_wide.contains("额度与消耗"), "{ov_wide}");
+    assert!(ov_wide.contains("委派: 固定 alp… · 主控: alp…"), "{ov_wide}");
     assert!(ov_wide.contains("3 分钟前更新"), "{ov_wide}");
     assert!(ov_wide.contains("Gemini 5h"), "{ov_wide}");
     assert!(ov_wide.contains("Gemini 本周"), "{ov_wide}");
@@ -1188,8 +1191,8 @@ fn snapshot_overview_and_accounts_real_quota_charts_120x40_and_80x24() {
     // 4. Quota tab 80x30 (narrow stacked layout, zero misalignment)
     let acct_narrow = render_to_string(&mut app, 80, 30);
     assert_lines_fit_width(&acct_narrow, 80);
-    assert!(acct_narrow.contains("agy 账号槽位 (2") || acct_narrow.contains("agy 账号 (2"), "{acct_narrow}");
-    assert!(acct_narrow.contains("alp… · 3 分钟前更新"), "{acct_narrow}");
+    assert!(acct_narrow.contains("账号与额度 · 委派:固定alp… · 主控:alp…"), "{acct_narrow}");
+    assert!(acct_narrow.contains("alp… [主控] · 3 分钟前更新"), "{acct_narrow}");
     assert!(!acct_narrow.contains("alpha@example.test"), "email hidden by default: {acct_narrow}");
     assert!(acct_narrow.contains("5 小时"), "{acct_narrow}");
     for bad in forbidden {
@@ -1510,7 +1513,8 @@ fn accounts_default_masked_and_toggle_full_with_i_while_y_copies_full_id() {
     assert_eq!(app.tab, ViewTab::Overview);
     let ov = render_to_string(&mut app, 140, 40);
     assert!(ov.contains("nov…"), "{ov}");
-    assert!(ov.contains("备用: orb"), "{ov}");
+    assert!(ov.contains("其余: orb"), "{ov}");
+    assert!(!ov.contains("备用"), "overview must not use legacy 备用 label:\n{ov}");
     assert!(!ov.contains("nova-primary"), "full account name leaked on overview:\n{ov}");
     assert!(!ov.contains("orbit-backup"), "full account name leaked on overview:\n{ov}");
     assert!(!ov.contains("Orbit Tester"), "label leaked on overview:\n{ov}");
@@ -3220,7 +3224,7 @@ fn runs_detail_and_quota_tab_render_auto_switch_and_handoff_lines() {
         "auto detail pane should show pool reason:\n{quota_rendered}"
     );
     assert!(
-        quota_rendered.contains("模式：auto 多号并发负载均衡（2 号在池 · 当前空闲）"),
+        quota_rendered.contains("委派层：auto 多号并发负载均衡（池内 2 个可用 · 当前并发 0）"),
         "auto detail pane should show mode & concurrency summary:\n{quota_rendered}"
     );
     assert!(
@@ -3232,25 +3236,36 @@ fn runs_detail_and_quota_tab_render_auto_switch_and_handoff_lines() {
         "auto detail pane should show tier thresholds:\n{quota_rendered}"
     );
     assert!(
-        quota_rendered.contains("手动 agy 默认号：alpha（与 auto 委派无关）"),
-        "auto detail pane should show manual default slot at bottom:\n{quota_rendered}"
+        quota_rendered.contains("主控层（~/.gemini）：")
+            && quota_rendered.contains("独立于委派池；选中具体账号按 m 切换主控登录"),
+        "auto detail pane should show host login layer at bottom:\n{quota_rendered}"
     );
     assert!(
         !quota_rendered.contains("实盘")
             && !quota_rendered.contains("当前指针")
+            && !quota_rendered.contains("手动 agy 默认号")
+            && !quota_rendered.contains("本机手动默认")
             && !quota_rendered.contains("备用"),
-        "auto mode quota tab must not show 实盘/当前指针/备用:\n{quota_rendered}"
+        "auto mode quota tab must not show legacy jargon:\n{quota_rendered}"
     );
 
-    // Pressing `u` on the `auto` row opens confirm modal and confirming emits SwitchAgyAccount("auto").
+    // Pressing `u` or `a` on the `auto` row when already in auto mode toasts without opening modal.
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert_eq!(app.overlay, delegate_tui::app::Overlay::None);
+    assert_eq!(
+        app.toast.as_ref().map(|(m, _)| m.as_str()),
+        Some("委派当前已是 auto 负载均衡")
+    );
+    // Moving to a slot and pressing `u` opens the delegation-only confirm modal.
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
     let modal = render_to_string(&mut app, 130, 30);
-    assert!(modal.contains("auto（多号并发负载均衡，不改本机默认登录）"), "{modal}");
+    assert!(modal.contains("确认切换委派账号（不影响主控）"), "{modal}");
     assert!(!modal.contains("实盘"), "{modal}");
     let act = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     assert_eq!(
         act,
-        delegate_tui::app::AppAction::SwitchAgyAccount("auto".to_string())
+        delegate_tui::app::AppAction::SwitchAgyAccount("alpha".to_string())
     );
 }
 
@@ -3578,8 +3593,8 @@ fn quota_tab_and_pulse_render_rate_shift_fact_line_without_alert() {
         "quota tab fact line must not include warning icon:\n{wide}"
     );
     assert!(
-        wide.contains("a 确认费率"),
-        "footer should advertise ack key when selected row has unacked shift:\n{wide}"
+        wide.contains("c 确认费率"),
+        "footer should advertise ack key `c` when selected row has unacked shift:\n{wide}"
     );
 
     let narrow = render_to_string(&mut app, 80, 30);
@@ -3588,11 +3603,11 @@ fn quota_tab_and_pulse_render_rate_shift_fact_line_without_alert() {
         narrow.contains("费率变化：acct-alpha Gemini 周额度 3.04M→2.00M/1%"),
         "narrow quota tab should show clean fact line:\n{narrow}"
     );
-    assert!(narrow.contains("a确认"), "narrow footer should advertise ack key:\n{narrow}");
+    assert!(narrow.contains("c确认费率"), "narrow footer should advertise ack key:\n{narrow}");
 
-    // Pressing `a` on selected account emits AckQuotaRateShift for that account.
+    // Pressing `c` on selected account emits AckQuotaRateShift for that account.
     assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
         AppAction::AckQuotaRateShift(Some("acct-alpha".to_string()))
     );
 
@@ -3631,7 +3646,7 @@ fn quota_tab_and_pulse_render_rate_shift_fact_line_without_alert() {
     app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
         AppAction::AckQuotaRateShift(None)
     );
 
@@ -5551,8 +5566,8 @@ fn overview_4_quadrant_cross_repo_zero_contradiction_quota_titles_and_events_hin
         "running card must display real target repo names from worktreeSource:\n{ov120}"
     );
     assert!(
-        ov120.contains("备用: bet 7% · gam 21%"),
-        "backup accounts should fold into compact summary line on Overview:\n{ov120}"
+        ov120.contains("其余: bet 7% · gam 21%"),
+        "other accounts should fold into compact summary line on Overview:\n{ov120}"
     );
 
     // 2. Quota tab (`3 额度`) at 120x38: right-pane titles fit with zero ellipsis truncation
@@ -7370,9 +7385,16 @@ fn auto_mode_load_balance_clarity_in_overview_quota_and_narrow() {
         assert!(q.contains("池内"), "list {w}x{h} should show 池内 for idle healthy alpha:\n{q}");
         assert!(q.contains("⚠ 失效"), "list {w}x{h} should show ⚠ 失效 for delta:\n{q}");
         assert!(
-            q.contains("模式：auto 多号并发负载均衡（3 号在池 · 在跑 3：beta 2, gamma 1）"),
+            q.contains("委派层：auto 多号并发负载均衡（池内 3 个可用 · 当前并发 3：beta")
+                && q.contains("gamma 1）"),
             "auto detail {w}x{h} missing mode/concurrency line:\n{q}"
         );
+        if w >= 160 {
+            assert!(
+                q.contains("委派层：auto 多号并发负载均衡（池内 3 个可用 · 当前并发 3：beta 2, gamma 1）"),
+                "auto detail {w}x{h} should fit full mode/concurrency line:\n{q}"
+            );
+        }
         assert!(
             q.contains("策略：优先绿档且在跑最少号；同并发绿档 5h 差≥20% 选余量更高号")
                 && q.contains("粘原号"),
@@ -7393,12 +7415,16 @@ fn auto_mode_load_balance_clarity_in_overview_quota_and_narrow() {
             "auto detail {w}x{h} missing pool prediction:\n{q}"
         );
         assert!(
-            q.contains("手动 agy 默认号：alpha（与 auto 委派无关）"),
-            "auto detail {w}x{h} missing bottom manual default note:\n{q}"
+            q.contains("主控层（~/.gemini）：未登录（独立于委派池；选中具体账号按 m 切换"),
+            "auto detail {w}x{h} missing bottom host login note:\n{q}"
         );
         assert!(
-            !q.contains("实盘") && !q.contains("当前指针") && !q.contains("备用"),
-            "quota {w}x{h} in auto mode must not show 实盘/当前指针/备用:\n{q}"
+            !q.contains("实盘")
+                && !q.contains("当前指针")
+                && !q.contains("手动 agy 默认号")
+                && !q.contains("本机手动默认")
+                && !q.contains("备用"),
+            "quota {w}x{h} in auto mode must not show legacy jargon:\n{q}"
         );
     }
 
@@ -7410,23 +7436,32 @@ fn auto_mode_load_balance_clarity_in_overview_quota_and_narrow() {
         "narrow 80x24 auto detail should explain load-balance & next pick:\n{q80_auto}"
     );
     assert!(
-        !q80_auto.contains("实盘") && !q80_auto.contains("当前指针"),
-        "narrow 80x24 auto detail must not show 实盘/当前指针:\n{q80_auto}"
+        !q80_auto.contains("实盘")
+            && !q80_auto.contains("当前指针")
+            && !q80_auto.contains("本机手动默认"),
+        "narrow 80x24 auto detail must not show legacy jargon:\n{q80_auto}"
     );
 
-    // Move selection to top (`alpha`, active=true, idle) -> title must not contain 实盘, meta notes 本机手动默认.
+    // Move selection to top (`alpha`, active=true, idle, not host login) -> shows both orthogonal layers cleanly.
     app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
     let q_alpha_160 = render_to_string(&mut app, 160, 45);
     assert_lines_fit_width(&q_alpha_160, 160);
     assert!(
-        q_alpha_160.contains("本机手动默认") && !q_alpha_160.contains("实盘"),
-        "alpha detail should mention 本机手动默认 quietly without 实盘:\n{q_alpha_160}"
+        q_alpha_160.contains("委派：auto 池内")
+            && q_alpha_160.contains("主控：否（当前为 未登录，按 m 切为主控）")
+            && !q_alpha_160.contains("本机手动默认")
+            && !q_alpha_160.contains("实盘"),
+        "alpha detail should show orthogonal delegation and host login layers:\n{q_alpha_160}"
     );
     let q_alpha_80 = render_to_string(&mut app, 80, 24);
     assert_lines_fit_width(&q_alpha_80, 80);
     assert!(
-        q_alpha_80.contains("· 池内") && !q_alpha_80.contains("实盘"),
-        "narrow alpha detail should show · 池内 without 实盘:\n{q_alpha_80}"
+        q_alpha_80.contains("· 池内")
+            && q_alpha_80.contains("委派层：")
+            && q_alpha_80.contains("主控层（~/.gemini）：")
+            && !q_alpha_80.contains("实盘")
+            && !q_alpha_80.contains("本机手动默认"),
+        "narrow alpha detail should show · 池内 and two-layer labels:\n{q_alpha_80}"
     );
 
     // Move selection down to `beta` (running 2) -> narrow badge shows `● 在跑2`.
@@ -7436,5 +7471,249 @@ fn auto_mode_load_balance_clarity_in_overview_quota_and_narrow() {
     assert!(
         q_beta_80.contains("● 在跑2") && !q_beta_80.contains("实盘") && !q_beta_80.contains("备用"),
         "narrow beta detail should show ● 在跑2:\n{q_beta_80}"
+    );
+}
+
+#[test]
+fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
+    use delegate_tui::app::{AppAction, Overlay, ViewTab};
+    use delegate_tui::data::parse_snapshot_json;
+
+    // 1. Fixed delegation (`active: "alpha"`) while host login is `liveSlot: "danny"` (orthogonal!)
+    //    plus 1 bare host agy process (`run` omitted) and 1 delegate overlay process (`run: "r-1"`).
+    let raw_fixed = r#"{
+        "generatedAt": "2026-12-03T01:00:00Z",
+        "repos": [{"repo": "/home/dev/repo-alpha", "runs": []}],
+        "agyAccounts": {
+            "active": "alpha",
+            "mode": "fixed",
+            "selected": "alpha",
+            "liveSlot": "danny",
+            "liveEmail": "danny@example.test",
+            "liveDrifted": false,
+            "quotaAgeSeconds": 60,
+            "runningAgy": [
+                {"pid": 2001, "account": "alpha", "run": "r-1", "role": "write", "cmdline": "agy -p"},
+                {"pid": 2002, "account": "danny", "cmdline": "/usr/local/bin/agy --agent lead"}
+            ],
+            "autoSwitch": {
+                "enabled": false,
+                "mode": "fixed",
+                "fiveHourMinPct": 20,
+                "weeklyMinPct": 10,
+                "refreshMinutes": 15,
+                "perRunReservePct": 5,
+                "loadBalanceFiveHourGapPct": 15,
+                "poolCurrent": {"gemini": "alpha", "claude_gpt": "alpha"},
+                "poolSummary": {}
+            },
+            "rateShifts": [{
+                "account": "alpha",
+                "pool": "gemini",
+                "poolLabel": "Gemini",
+                "window": "weekly",
+                "windowLabel": "周额度",
+                "baselineRate": 3000000.0,
+                "currentRate": 1500000.0,
+                "ratio": 2.0,
+                "acked": false
+            }],
+            "accounts": [
+                {
+                    "id": "alpha",
+                    "email": "alpha@example.test",
+                    "active": true,
+                    "fileCount": 5,
+                    "quota": {
+                        "ok": true,
+                        "ageSeconds": 30,
+                        "entries": [
+                            {"pool": "Gemini", "window": "fiveHour", "remainingPct": 85.0, "resetInSeconds": 10000},
+                            {"pool": "Gemini", "window": "weekly", "remainingPct": 80.0, "resetInSeconds": 300000}
+                        ]
+                    }
+                },
+                {
+                    "id": "danny",
+                    "email": "danny@example.test",
+                    "active": false,
+                    "fileCount": 5,
+                    "quota": {
+                        "ok": true,
+                        "ageSeconds": 30,
+                        "entries": [
+                            {"pool": "Gemini", "window": "fiveHour", "remainingPct": 92.0, "resetInSeconds": 10000},
+                            {"pool": "Gemini", "window": "weekly", "remainingPct": 88.0, "resetInSeconds": 300000}
+                        ]
+                    }
+                }
+            ]
+        },
+        "work": [],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": [],
+        "candidates": []
+    }"#;
+
+    let snap = parse_snapshot_json(raw_fixed, Some(Path::new("/home/dev")), None).unwrap();
+    assert_eq!(snap.agy_accounts.live_slot.as_deref(), Some("danny"));
+    assert_eq!(snap.agy_accounts.host_login_slot(), Some("danny"));
+    assert!(snap.agy_accounts.is_host_login("danny"));
+    assert!(!snap.agy_accounts.is_host_login("alpha"));
+    assert_eq!(snap.agy_accounts.bare_running_agy_count(), 1);
+
+    let mut app = App::new(
+        snap,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/repo-alpha"),
+        5,
+    );
+    app.revealed_accounts.insert("alpha".to_string());
+    app.revealed_accounts.insert("danny".to_string());
+
+    // Overview wide + narrow: shows orthogonal delegation (`固定 alpha`) and host (`danny`), plus `danny [主控]`.
+    for (w, h) in [(160u16, 45u16), (120, 38), (80, 24)] {
+        let ov = render_to_string(&mut app, w, h);
+        assert_lines_fit_width(&ov, w as usize);
+        assert!(
+            ov.contains("委派: 固定 alpha · 主控: danny"),
+            "overview {w}x{h} missing two-layer title:\n{ov}"
+        );
+        assert!(
+            ov.contains("danny [主控]") || ov.contains("danny (danny@example.test) [主控]"),
+            "overview {w}x{h} missing [主控] badge on danny:\n{ov}"
+        );
+        assert!(
+            !ov.contains("实盘")
+                && !ov.contains("本机手动默认")
+                && !ov.contains("手动 agy 默认号")
+                && !ov.contains("备用"),
+            "overview {w}x{h} must not contain legacy terms:\n{ov}"
+        );
+    }
+
+    // Quota tab (`3 额度`): left title + rows + right details across widths.
+    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    assert_eq!(app.tab, ViewTab::Quota);
+    for (w, h) in [(160u16, 45u16), (120, 38), (80, 24)] {
+        let q = render_to_string(&mut app, w, h);
+        assert_lines_fit_width(&q, w as usize);
+        assert!(
+            q.contains("账号与额度 · 委派:固定alpha · 主控:danny"),
+            "quota {w}x{h} missing two-layer pane title:\n{q}"
+        );
+        assert!(q.contains("★ 固定"), "quota {w}x{h} missing ★ 固定:\n{q}");
+        assert!(q.contains("闲置"), "quota {w}x{h} missing 闲置:\n{q}");
+        assert!(q.contains("danny [主控]"), "quota {w}x{h} missing danny [主控]:\n{q}");
+        assert!(
+            q.contains("a 委派auto") || q.contains("a委派auto"),
+            "quota {w}x{h} footer missing a 委派auto:\n{q}"
+        );
+        assert!(
+            q.contains("u 委派固定") || q.contains("u委派固定"),
+            "quota {w}x{h} footer missing u 委派固定:\n{q}"
+        );
+        assert!(
+            q.contains("m 切主控") || q.contains("m切主控"),
+            "quota {w}x{h} footer missing m 切主控:\n{q}"
+        );
+        assert!(
+            q.contains("c 确认费率") || q.contains("c确认费率"),
+            "quota {w}x{h} footer missing c 确认费率:\n{q}"
+        );
+        assert!(
+            !q.contains("实盘")
+                && !q.contains("本机手动默认")
+                && !q.contains("手动 agy 默认号")
+                && !q.contains("备用"),
+            "quota {w}x{h} must not contain legacy terms:\n{q}"
+        );
+    }
+
+    // Help modal lists updated quota keys.
+    app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    let help = render_to_string(&mut app, 120, 38);
+    assert!(
+        help.contains("a / u / m / c") && help.contains("委派auto / 委派固定 / 切主控登录 / 确认费率变化"),
+        "help modal missing updated quota keys:\n{help}"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Currently selected row is `alpha` (active=true, not host login).
+    // 1) Pressing `a` from `alpha` row directly opens auto delegation confirm modal!
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    let auto_modal = render_to_string(&mut app, 130, 30);
+    assert!(auto_modal.contains("确认切换委派账号（不影响主控）"), "{auto_modal}");
+    assert!(auto_modal.contains("不影响当前主控登录 danny"), "{auto_modal}");
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        AppAction::SwitchAgyAccount("auto".to_string())
+    );
+    app.switching_account = None;
+
+    // 2) Pressing `c` on `alpha` confirms rate shift for `alpha`.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
+        AppAction::AckQuotaRateShift(Some("alpha".to_string()))
+    );
+
+    // 3) Pressing `m` on `alpha` opens ConfirmHostLoginSwitch with bare agy warning!
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.overlay,
+        Overlay::ConfirmHostLoginSwitch {
+            ref id,
+            bare_running_count: 1,
+            force_suggested: true,
+            ..
+        } if id == "alpha"
+    ));
+    let host_modal = render_to_string(&mut app, 130, 30);
+    assert!(host_modal.contains("确认切换主控登录（~/.gemini）"), "{host_modal}");
+    assert!(host_modal.contains("仅切换本机交互式 agy 主控账号（~/.gemini）"), "{host_modal}");
+    assert!(host_modal.contains("当前有 1 个本机主控 agy 进程在跑"), "{host_modal}");
+    assert!(
+        host_modal.contains("按 f 强制") && host_modal.contains("--force"),
+        "{host_modal}"
+    );
+    // Confirming with `f` emits forced SwitchAgyHostLogin.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
+        AppAction::SwitchAgyHostLogin {
+            id: "alpha".to_string(),
+            force: true,
+        }
+    );
+    app.switching_account = None;
+
+    // Reopen `m` and confirm with `y` -> normal (force: false) SwitchAgyHostLogin.
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        AppAction::SwitchAgyHostLogin {
+            id: "alpha".to_string(),
+            force: false,
+        }
+    );
+    app.switching_account = None;
+
+    // 4) Move down to `danny` (already host login): `m` toasts instead of opening modal.
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(
+        app.toast.as_ref().map(|(m, _)| m.as_str()),
+        Some("danny 已是当前主控登录")
+    );
+
+    // 5) Move down to `auto` row: `m` rejects with clear toast.
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(
+        app.toast.as_ref().map(|(m, _)| m.as_str()),
+        Some("主控登录不支持 auto，请先选中具体账号再按 m")
     );
 }

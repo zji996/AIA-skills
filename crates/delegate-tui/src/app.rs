@@ -243,6 +243,13 @@ pub enum Overlay {
         is_already_active: bool,
         running_count: usize,
     },
+    ConfirmHostLoginSwitch {
+        id: String,
+        email: String,
+        bare_running_count: usize,
+        current_host: String,
+        force_suggested: bool,
+    },
     ConfirmColabStop {
         session_name: Option<String>,
         gpu: String,
@@ -267,6 +274,7 @@ pub enum AppAction {
     CopyClipboard(String),
     OpenPager(String),
     SwitchAgyAccount(String),
+    SwitchAgyHostLogin { id: String, force: bool },
     AckQuotaRateShift(Option<String>),
     RefreshQuota,
     RefreshColab,
@@ -2663,6 +2671,37 @@ impl App {
         }
     }
 
+    pub fn open_auto_switch_confirm(&mut self) -> bool {
+        if self.switching_account.is_some() {
+            self.set_toast("正在切换账号，请稍候…");
+            return false;
+        }
+        if self.snapshot.agy_accounts.auto_switch.enabled {
+            self.set_toast("委派当前已是 auto 负载均衡");
+            return false;
+        }
+        let available_slots = self
+            .snapshot
+            .agy_accounts
+            .accounts
+            .iter()
+            .filter(|a| !a.is_auth_failed())
+            .count();
+        if available_slots < 2 {
+            self.set_toast("开启 auto 负载均衡需要至少 2 个可用槽位");
+            return false;
+        }
+        self.overlay = Overlay::ConfirmAccountSwitch {
+            id: "auto".to_string(),
+            email: String::new(),
+            current_active: self.snapshot.agy_accounts.active.clone(),
+            is_already_active: false,
+            running_count: self.snapshot.agy_accounts.running_agy.len(),
+        };
+        self.dirty = true;
+        true
+    }
+
     pub fn open_account_switch_confirm(&mut self) -> bool {
         if self.switching_account.is_some() {
             self.set_toast("正在切换账号，请稍候…");
@@ -2675,17 +2714,7 @@ impl App {
             self.snapshot.agy_accounts.active.clone()
         };
         match self.selected_account_row() {
-            Some(AccountRow::Auto) => {
-                self.overlay = Overlay::ConfirmAccountSwitch {
-                    id: "auto".to_string(),
-                    email: String::new(),
-                    current_active: current_label,
-                    is_already_active: is_auto_now,
-                    running_count: self.snapshot.agy_accounts.running_agy.len(),
-                };
-                self.dirty = true;
-                true
-            }
+            Some(AccountRow::Auto) => self.open_auto_switch_confirm(),
             Some(AccountRow::Slot(idx)) => {
                 let Some(acct) = self.snapshot.agy_accounts.accounts.get(idx).cloned() else {
                     self.set_toast("当前没有可切换的 agy 账号");
@@ -2697,6 +2726,48 @@ impl App {
                     current_active: current_label,
                     is_already_active: acct.active && !is_auto_now,
                     running_count: self.snapshot.agy_accounts.running_agy.len(),
+                };
+                self.dirty = true;
+                true
+            }
+            None => {
+                self.set_toast("当前没有可切换的 agy 账号");
+                false
+            }
+        }
+    }
+
+    pub fn open_host_login_switch_confirm(&mut self) -> bool {
+        if self.switching_account.is_some() {
+            self.set_toast("正在切换账号，请稍候…");
+            return false;
+        }
+        match self.selected_account_row() {
+            Some(AccountRow::Auto) => {
+                self.set_toast("主控登录不支持 auto，请先选中具体账号再按 m");
+                false
+            }
+            Some(AccountRow::Slot(idx)) => {
+                let Some(acct) = self.snapshot.agy_accounts.accounts.get(idx).cloned() else {
+                    self.set_toast("当前没有可切换的 agy 账号");
+                    return false;
+                };
+                let agy = &self.snapshot.agy_accounts;
+                if agy.is_host_login(&acct.id) && !agy.live_drifted {
+                    self.set_toast(format!("{} 已是当前主控登录", acct.id));
+                    return false;
+                }
+                let bare_running_count = agy.bare_running_agy_count();
+                let current_host = agy.host_login_display();
+                let untracked_live =
+                    agy.host_login_slot().is_none() && !agy.live_email.trim().is_empty();
+                let force_suggested = bare_running_count > 0 || untracked_live;
+                self.overlay = Overlay::ConfirmHostLoginSwitch {
+                    id: acct.id,
+                    email: acct.email,
+                    bare_running_count,
+                    current_host,
+                    force_suggested,
                 };
                 self.dirty = true;
                 true
@@ -3053,6 +3124,37 @@ impl App {
                     _ => AppAction::None,
                 }
             }
+            Overlay::ConfirmHostLoginSwitch { id, .. } => {
+                let target_id = id.clone();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
+                        self.overlay = Overlay::None;
+                        self.dirty = true;
+                        AppAction::Redraw
+                    }
+                    KeyCode::Enter | KeyCode::Char('y') => {
+                        self.overlay = Overlay::None;
+                        self.switching_account = Some(target_id.clone());
+                        self.account_switch_error = None;
+                        self.dirty = true;
+                        AppAction::SwitchAgyHostLogin {
+                            id: target_id,
+                            force: false,
+                        }
+                    }
+                    KeyCode::Char('f') => {
+                        self.overlay = Overlay::None;
+                        self.switching_account = Some(target_id.clone());
+                        self.account_switch_error = None;
+                        self.dirty = true;
+                        AppAction::SwitchAgyHostLogin {
+                            id: target_id,
+                            force: true,
+                        }
+                    }
+                    _ => AppAction::None,
+                }
+            }
             Overlay::ConfirmColabStop { session_name, .. } => {
                 let target = session_name.clone();
                 match key.code {
@@ -3386,12 +3488,23 @@ impl App {
                     self.dirty = true;
                     AppAction::Redraw
                 }
-                // `u` is the sole manual account-switch confirmation trigger.
+                // `a` switches delegation mode to `auto` load balancing from any row.
+                KeyCode::Char('a') => {
+                    self.open_auto_switch_confirm();
+                    AppAction::Redraw
+                }
+                // `u` switches delegation account (fixes selected slot; on `auto` row behaves like `a`).
                 KeyCode::Char('u') => {
                     self.open_account_switch_confirm();
                     AppAction::Redraw
                 }
-                KeyCode::Char('a') => match self.selected_account_row() {
+                // `m` switches host interactive `~/.gemini` login (`delegate agy login <id>`).
+                KeyCode::Char('m') => {
+                    self.open_host_login_switch_confirm();
+                    AppAction::Redraw
+                }
+                // `c` confirms quota rate shifts (selected account, or all when on `auto` row).
+                KeyCode::Char('c') => match self.selected_account_row() {
                     Some(AccountRow::Auto) => {
                         if self.snapshot.agy_accounts.rate_shifts.iter().any(|s| !s.acked) {
                             AppAction::AckQuotaRateShift(None)
@@ -3417,7 +3530,7 @@ impl App {
                                 .iter()
                                 .any(|s| !s.acked)
                             {
-                                self.set_toast("该账号无未确认的费率变化（选 auto 按 a 可全部确认）");
+                                self.set_toast("该账号无未确认的费率变化（选 auto 按 c 可全部确认）");
                                 AppAction::Redraw
                             } else {
                                 self.set_toast("当前无未确认的费率变化");
@@ -5025,5 +5138,212 @@ pub fn build_work_next_command(delegate_bin: &Path, cwd: &Path, w: &WorkItem) ->
         cmd
     } else {
         format_repo_cmd(cwd, Path::new(&w.repo), &cmd)
+    }
+}
+
+#[cfg(test)]
+mod quota_two_layer_key_tests {
+    use super::*;
+
+    fn mk_account(id: &str, email: &str, active: bool, auth_failed: bool) -> AgyAccountItem {
+        let quota = auth_failed.then(|| AccountRealQuota {
+            ok: false,
+            auth_failed_epoch: 1_796_184_000,
+            error: Some("401 Unauthorized".to_string()),
+            ..AccountRealQuota::default()
+        });
+        AgyAccountItem {
+            id: id.to_string(),
+            email: email.to_string(),
+            label: String::new(),
+            active,
+            added_at: String::new(),
+            last_used_at: String::new(),
+            last_synced_at: String::new(),
+            token_expires_at: String::new(),
+            file_count: 4,
+            files: Vec::new(),
+            source: String::new(),
+            usage: AccountUsageStats::default(),
+            quota,
+            quota_note: None,
+            quota_estimate: None,
+        }
+    }
+
+    fn mk_quota_app(
+        auto_enabled: bool,
+        live_slot: Option<&str>,
+        accounts: Vec<AgyAccountItem>,
+        running_agy: Vec<RunningAgyProc>,
+        rate_shifts: Vec<QuotaRateShiftItem>,
+    ) -> App {
+        let active = accounts.iter().find(|a| a.active).map(|a| a.id.clone());
+        let snap = AppSnapshot {
+            agy_accounts: AgyAccountsState {
+                active,
+                live_slot: live_slot.map(str::to_string),
+                accounts,
+                running_agy,
+                auto_switch: AgyAutoSwitchInfo {
+                    enabled: auto_enabled,
+                    ..AgyAutoSwitchInfo::default()
+                },
+                rate_shifts,
+                ..AgyAccountsState::default()
+            },
+            ..AppSnapshot::default()
+        };
+        let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
+        app.tab = ViewTab::Quota;
+        app
+    }
+
+    #[test]
+    fn key_a_guards_already_auto_and_fewer_than_two_available_slots() {
+        // 1. Fewer than 2 healthy slots (1 healthy + 1 auth_failed) -> toast, no modal.
+        let mut app_one = mk_quota_app(
+            false,
+            Some("alpha"),
+            vec![
+                mk_account("alpha", "alpha@example.test", true, false),
+                mk_account("broken", "broken@example.test", false, true),
+            ],
+            vec![],
+            vec![],
+        );
+        app_one.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app_one.overlay, Overlay::None);
+        assert_eq!(
+            app_one.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("开启 auto 负载均衡需要至少 2 个可用槽位")
+        );
+
+        // 2. Already in auto mode -> toast, no modal.
+        let mut app_auto = mk_quota_app(
+            true,
+            Some("danny"),
+            vec![
+                mk_account("alpha", "alpha@example.test", true, false),
+                mk_account("danny", "danny@example.test", false, false),
+            ],
+            vec![],
+            vec![],
+        );
+        app_auto.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app_auto.overlay, Overlay::None);
+        assert_eq!(
+            app_auto.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("委派当前已是 auto 负载均衡")
+        );
+
+        // 3. Fixed mode with >= 2 healthy slots -> opens ConfirmAccountSwitch("auto") from any row.
+        let mut app_fixed = mk_quota_app(
+            false,
+            Some("danny"),
+            vec![
+                mk_account("alpha", "alpha@example.test", true, false),
+                mk_account("danny", "danny@example.test", false, false),
+            ],
+            vec![],
+            vec![],
+        );
+        app_fixed.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // on `danny`
+        app_fixed.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(matches!(
+            app_fixed.overlay,
+            Overlay::ConfirmAccountSwitch { ref id, .. } if id == "auto"
+        ));
+        assert_eq!(
+            app_fixed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::SwitchAgyAccount("auto".to_string())
+        );
+    }
+
+    #[test]
+    fn key_m_and_c_handle_host_switch_force_and_rate_shift_ack() {
+        let bare_proc = RunningAgyProc {
+            pid: 9001,
+            run: None,
+            run_name: None,
+            repo: None,
+            tier: None,
+            mode: None,
+            role: None,
+            round: None,
+            account: Some("danny".to_string()),
+            cmdline: "agy".to_string(),
+        };
+        let shift = QuotaRateShiftItem {
+            account: "alpha".to_string(),
+            pool: "gemini".to_string(),
+            pool_label: "Gemini".to_string(),
+            window: "weekly".to_string(),
+            window_label: "周额度".to_string(),
+            baseline_rate: 2_000_000,
+            current_rate: 1_000_000,
+            acked: false,
+            ..QuotaRateShiftItem::default()
+        };
+        let mut app = mk_quota_app(
+            false,
+            Some("danny"),
+            vec![
+                mk_account("alpha", "alpha@example.test", true, false),
+                mk_account("danny", "danny@example.test", false, false),
+            ],
+            vec![bare_proc],
+            vec![shift],
+        );
+
+        // Selected row is `alpha`: `c` acks `alpha`'s rate shift.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
+            AppAction::AckQuotaRateShift(Some("alpha".to_string()))
+        );
+
+        // `m` on `alpha` opens host login modal with bare_running_count=1 and force_suggested=true.
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.overlay,
+            Overlay::ConfirmHostLoginSwitch {
+                ref id,
+                bare_running_count: 1,
+                ref current_host,
+                force_suggested: true,
+                ..
+            } if id == "alpha" && current_host == "danny"
+        ));
+        // `f` emits force=true.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
+            AppAction::SwitchAgyHostLogin {
+                id: "alpha".to_string(),
+                force: true,
+            }
+        );
+        app.switching_account = None;
+
+        // `m` on `danny` (already host) -> toast.
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("danny 已是当前主控登录")
+        );
+
+        // `m` on `auto` row -> toast; `c` on `auto` row -> ack all.
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("主控登录不支持 auto，请先选中具体账号再按 m")
+        );
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
+            AppAction::AckQuotaRateShift(None)
+        );
     }
 }

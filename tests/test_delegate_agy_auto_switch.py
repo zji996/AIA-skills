@@ -286,7 +286,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         self.assertIn("  auto", list_fixed)
         st_fixed = self._run_raw("agy", "account", "status").stdout
         self.assertTrue(st_fixed.splitlines()[0].startswith("委派选号：alpha（固定）"), st_fixed)
-        self.assertIn("本机登录：alpha", st_fixed)
+        self.assertIn("主控登录（~/.gemini）：alpha", st_fixed)
 
         # 2. Switch to `use auto` -> keeps live ~/.gemini on alpha, marks `* auto` in list/status!
         live_tok_path = self.fake_home / ".gemini/antigravity-cli/antigravity-oauth-token"
@@ -299,7 +299,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
             list_auto.splitlines()[0].startswith("委派选号：auto · Gemini → beta · Claude/GPT → alpha"),
             list_auto,
         )
-        self.assertIn("本机登录：alpha", list_auto)
+        self.assertIn("主控登录（~/.gemini）：alpha", list_auto)
         self.assertIn("* auto", list_auto)
         self.assertIn("Gemini→beta(绿)", list_auto)
         st_auto = self._run_raw("agy", "account", "status").stdout
@@ -307,7 +307,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
             st_auto.splitlines()[0].startswith("委派选号：auto · Gemini → beta · Claude/GPT → alpha"),
             st_auto,
         )
-        self.assertIn("本机登录：alpha", st_auto)
+        self.assertIn("主控登录（~/.gemini）：alpha", st_auto)
 
         # JSON pick for Gemini alias `neon` in auto mode -> picks beta (without calling /usage or creating runs)
         r_json = self._run_raw("agy", "account", "pick", "--model", "neon", "--json")
@@ -1001,7 +1001,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         )
         self.assertEqual(
             lines[1],
-            "本机登录：alpha",
+            "主控登录（~/.gemini）：alpha",
             st.stdout,
         )
         self.assertIn("alpha 的实时额度（agy -p /usage，", st.stdout)
@@ -1016,7 +1016,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         )
         self.assertEqual(
             list_lines[1],
-            "本机登录：alpha",
+            "主控登录（~/.gemini）：alpha",
             lst.stdout,
         )
 
