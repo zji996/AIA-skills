@@ -366,10 +366,17 @@ class Delegate636Tests(unittest.TestCase):
 
         card_json = json.loads(self.cli("card", r["run"], "--json", cwd=repo, human=True).stdout)
         risks = card_json["risks"]
-        self.assertEqual(len(risks), 1, f"expected only 1 premerge lock risk, got: {json.dumps(risks, ensure_ascii=False, indent=2)}")
-        self.assertEqual(risks[0]["rule"], "concurrency_unsafe")
-        self.assertEqual(risks[0]["file"], "crates/delegate/src/premerge.rs")
-        self.assertIn("acquire_shell", risks[0]["reason"])
+        rules = {item["rule"]: item for item in risks}
+        self.assertEqual(
+            len(risks),
+            2,
+            f"expected concurrency_unsafe + default size_budget on new 2385-line premerge.rs, got: {json.dumps(risks, ensure_ascii=False, indent=2)}",
+        )
+        self.assertIn("concurrency_unsafe", rules)
+        self.assertEqual(rules["concurrency_unsafe"]["file"], "crates/delegate/src/premerge.rs")
+        self.assertIn("acquire_shell", rules["concurrency_unsafe"]["reason"])
+        self.assertIn("size_budget", rules)
+        self.assertEqual(rules["size_budget"]["file"], "crates/delegate/src/premerge.rs")
 
 
 if __name__ == "__main__":
