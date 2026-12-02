@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `delegate-tui`：拆薄 `crates/delegate-tui/src/ui.rs`（8,027 行降至 1,328 行）为 `ui_work.rs`、`ui_events.rs`、`ui_modals.rs`、`ui_compute.rs` 并将额度格式化 helper 归入 `ui_quota.rs`，外提 `app.rs` / `data.rs` 内联单测至 `app_tests.rs` / `data_tests.rs`（零视觉与行为变化），同时补齐根目录 `.iteration-speed.json` 的 `size` 生产代码量基线与 10% 余量配置。
+- `delegate`：拆薄 `crates/delegate/src/work.rs`（17.7k 行）与 `crates/delegate/src/agy_accounts.rs`（18.0k 行）两大巨石文件为高内聚目录模块 `src/work/`（15 个非测试子模块均 `< 1,500` 行 + 外提 `tests.rs`）与 `src/agy_accounts/`（12 个非测试子模块均 `< 1,700` 行 + 外提 `tests.rs`），完整保持 `crate::work::*` 与 `crate::agy_accounts::*` 对外导出及 CLI/JSON 契约不变，并同步修正 `completion.rs` 中因 W495 新增 `--cancel-pending`/`--apply-pending` 导致的陈旧补全单测断言。
 
 - `delegate`：新增主控登录非强制「预约下次启动 `agy` 生效」机制并贯通 `delegate-tui` 展示与取消交互——有本机裸 `agy` 运行时 `delegate agy login <id>`（非 `--force` / 非 `--reauth` / 目标槽位有效且无未纳管凭据）不再直接报错，改为原子写入 `0600` 权限的 `pending-host-login.json` 并返回 `ok: true, deferred: true`；支持 `--cancel-pending`、对当前主控槽位执行 `agy login` 或立即/`--force` 切换自动清理预约，以及 `--apply-pending` 在无其余裸 `agy` 运行时安全回写并自动切换、`restore-entry` 生成的 POSIX wrapper 增加零开销 `[ -f ...pending-host-login.json ]` 守卫（委派 overlay 免疫）；`agy account list`/`status` 暴露 `pendingHostLogin`，`delegate-tui` 在总览/额度标题显示 `主控:<live>→待切<pending>`、目标行显示黄色 `[待切主控]` 徽章、详情主控行提示选当前主控按 `m` 取消预约，并将有主控在跑时的 `m` 确认弹窗升级为 `Enter/y 预约下次启动生效 · f 立即强制切换(--force) · Esc/n 取消`。
 

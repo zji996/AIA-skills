@@ -912,7 +912,15 @@ mod tests {
         );
         assert_eq!(
             complete_words(&svec(&["agy", "login", "--"]), &root),
-            svec(&["--reauth", "--force", "--label", "--agy-bin", "--json"])
+            svec(&[
+                "--reauth",
+                "--force",
+                "--cancel-pending",
+                "--apply-pending",
+                "--label",
+                "--agy-bin",
+                "--json"
+            ])
         );
         // `agy account use <TAB>` adds `auto`.
         assert_eq!(
