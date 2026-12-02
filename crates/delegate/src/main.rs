@@ -63,6 +63,7 @@ mod scout_first;
 mod source_build;
 mod source_watch;
 mod speed;
+mod step_gate;
 mod supervise;
 mod tables;
 mod transient;
@@ -4693,6 +4694,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
         "lines" => lines::command(rest),
         "escapes" => escapes::command(rest),
         "speed" => speed::command(rest),
+        "step" => step_gate::step_command(rest),
+        "steps" => step_gate::steps_command(rest),
+        "gate" => step_gate::gate_command(rest),
         "eta" => eta::command(rest),
         "hook" => hook::command(rest),
         "hosts" => hosts::hosts_command(rest),

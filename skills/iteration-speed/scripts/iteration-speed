@@ -186,16 +186,51 @@ detect() {
     if [ "${#files[@]}" -eq 0 ]; then printf '%s\n' '未发现支持的生态清单。'; fi
 }
 
+state_dir() {
+    if [ -n "${ITERATION_SPEED_STATE_DIR:-}" ]; then
+        printf '%s' "$ITERATION_SPEED_STATE_DIR"
+    else
+        printf '%s/iteration-speed' "${XDG_STATE_HOME:-$HOME/.local/state}"
+    fi
+}
+
 history_path() {
     local root name
     root=$(git rev-parse --show-toplevel 2>/dev/null) || root=$PWD
     name=$(basename "$root" | LC_ALL=C tr -c '[:alnum:]._\n-' '_')
-    printf '%s/iteration-speed/%s.tsv' "${XDG_STATE_HOME:-$HOME/.local/state}" "$name"
+    printf '%s/%s.tsv' "$(state_dir)" "$name"
 }
 
 # Shared by every clone and worktree; records carry the repository's root-commit identity.
 steps_path() {
-    printf '%s/iteration-speed/steps.jsonl' "${XDG_STATE_HOME:-$HOME/.local/state}"
+    printf '%s/steps.jsonl' "$(state_dir)"
+}
+
+find_native_bin() {
+    local action=$1 candidate
+    if [ "${ITERATION_SPEED_NO_NATIVE:-0}" = "1" ]; then
+        return 1
+    fi
+    local candidates=()
+    if [ -n "${ITERATION_SPEED_NATIVE_BIN:-}" ]; then
+        candidates+=("$ITERATION_SPEED_NATIVE_BIN")
+    elif [ -n "${DELEGATE_BIN:-}" ]; then
+        candidates+=("$DELEGATE_BIN")
+    else
+        candidates+=(
+            "$SCRIPT_DIR/../../delegate/bin/rway"
+            "$SCRIPT_DIR/../../delegate/bin/delegate"
+        )
+        if candidate=$(command -v rway 2>/dev/null); then candidates+=("$candidate"); fi
+        if candidate=$(command -v delegate 2>/dev/null); then candidates+=("$candidate"); fi
+    fi
+    for candidate in "${candidates[@]}"; do
+        if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ] && "$candidate" "$action" --help >/dev/null 2>&1; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
 }
 
 measure() {
@@ -304,14 +339,23 @@ case $action in
     detect) [ "$#" -eq 0 ] || die 'detect accepts no arguments'; detect;;
     time) measure "$@";;
     gate)
+        if native_bin=$(find_native_bin gate); then
+            exec "$native_bin" gate "$@"
+        fi
         root=$(git rev-parse --show-toplevel 2>/dev/null) || root=$PWD
         exec python3 "$SCRIPT_DIR/gate.py" "$(history_path)" "$root" "$@"
         ;;
     step)
+        if native_bin=$(find_native_bin step); then
+            exec "$native_bin" step "$@"
+        fi
         root=$(git rev-parse --show-toplevel 2>/dev/null) || root=$PWD
         exec python3 "$SCRIPT_DIR/step.py" "$(steps_path)" "$root" "$@"
         ;;
     steps)
+        if native_bin=$(find_native_bin steps); then
+            exec "$native_bin" steps "$@"
+        fi
         [ "$#" -eq 0 ] || die 'steps accepts no arguments'
         root=$(git rev-parse --show-toplevel 2>/dev/null) || root=$PWD
         exec python3 "$SCRIPT_DIR/step.py" --report "$(steps_path)" "$root"

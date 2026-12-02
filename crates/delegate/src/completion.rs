@@ -212,6 +212,57 @@ pub fn complete_words_with_colab(
             }
             Vec::new()
         }
+        "step" => {
+            if prev[1..].iter().any(|p| p == "--") {
+                return Vec::new();
+            }
+            if cur.is_empty() || cur.starts_with('-') {
+                let single_use = ["--name", "--force", "--repo", "--json"];
+                return filter_prefix(
+                    [
+                        "--name",
+                        "--include",
+                        "--exclude",
+                        "--key",
+                        "--force",
+                        "--repo",
+                        "--json",
+                    ]
+                    .iter()
+                    .filter(|f| !single_use.contains(f) || !prev[1..].iter().any(|p| p == *f))
+                    .map(|s| (*s).to_string()),
+                    cur,
+                );
+            }
+            Vec::new()
+        }
+        "steps" => {
+            if cur.is_empty() || cur.starts_with('-') {
+                return filter_prefix(
+                    ["--repo", "--json"]
+                        .iter()
+                        .filter(|f| !prev[1..].iter().any(|p| p == *f))
+                        .map(|s| (*s).to_string()),
+                    cur,
+                );
+            }
+            Vec::new()
+        }
+        "gate" => {
+            if prev[1..].iter().any(|p| p == "--") {
+                return Vec::new();
+            }
+            if cur.is_empty() || cur.starts_with('-') {
+                return filter_prefix(
+                    ["--name", "--budget", "--repo", "--json"]
+                        .iter()
+                        .filter(|f| !prev[1..].iter().any(|p| p == *f))
+                        .map(|s| (*s).to_string()),
+                    cur,
+                );
+            }
+            Vec::new()
+        }
         "work" => {
             const WORK_SUBCOMMANDS: &[&str] = &[
                 "list",

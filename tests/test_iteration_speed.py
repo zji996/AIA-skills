@@ -2,16 +2,48 @@ import csv
 import importlib.util
 import json
 import os
+import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills/iteration-speed/scripts/iteration-speed"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "skills/iteration-speed/scripts/iteration-speed"
 SPEC = importlib.util.spec_from_file_location("iteration_gate", SCRIPT.with_name("gate.py"))
 GATE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GATE)
+
+
+def source_binary():
+    override = os.environ.get("DELEGATE_BIN")
+    if override:
+        return Path(override).resolve()
+    crate = ROOT / "crates/delegate"
+    if not (crate / "Cargo.toml").is_file() or not shutil.which("cargo"):
+        return None
+    built = subprocess.run(
+        ["cargo", "build", "--locked", "--quiet", "--message-format=json-render-diagnostics"],
+        cwd=crate,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    if built.returncode:
+        raise RuntimeError("cargo build of crates/delegate failed")
+    for line in built.stdout.splitlines():
+        event = json.loads(line)
+        if (
+            event.get("reason") == "compiler-artifact"
+            and event.get("executable")
+            and event["target"]["name"] == "delegate"
+        ):
+            return Path(event["executable"]).resolve()
+    raise RuntimeError("cargo build of crates/delegate produced no delegate executable")
+
+
+NATIVE_BIN = source_binary()
 
 CARGO_OUTPUT = """    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.00s
      Running unittests src/lib.rs (target/debug/deps/runtime-123)
@@ -50,7 +82,12 @@ class IterationSpeedTests(unittest.TestCase):
         self.home.mkdir()
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("CARGO_", "RUST", "UV_", "XDG_", "ITERATION_SPEED_"))}
-        self.env.update(HOME=str(self.home), XDG_STATE_HOME=str(self.root / "state"))
+        self.env.pop("DELEGATE_BIN", None)
+        self.env.update(
+            HOME=str(self.home),
+            XDG_STATE_HOME=str(self.root / "state"),
+            ITERATION_SPEED_NO_NATIVE="1",
+        )
 
     def write(self, relative, text):
         path = self.repo / relative
@@ -346,6 +383,148 @@ class IterationSpeedTests(unittest.TestCase):
         self.assertEqual(report.returncode, 0, report.stderr)
         self.assertIn("rust\t", report.stdout)
         self.assertIn("flaky\t", report.stdout)
+
+
+@unittest.skipIf(NATIVE_BIN is None, "cargo / crates/delegate not available for native tests")
+class NativeIterationSpeedTests(IterationSpeedTests):
+    """Run all gate/step/steps tests through the native `delegate` binary plus native-only parity checks."""
+
+    def setUp(self):
+        super().setUp()
+        self.env.pop("ITERATION_SPEED_NO_NATIVE", None)
+        self.env["ITERATION_SPEED_NATIVE_BIN"] = str(NATIVE_BIN)
+
+    def run_native(self, *args):
+        return subprocess.run(
+            [str(NATIVE_BIN), *args],
+            cwd=self.repo,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    # Non-native bash subcommands are already covered in IterationSpeedTests; skip duplicates here.
+    test_detect_mixed_repo_read_only_and_workspace_chain = None
+    test_time_exit_status_output_and_history = None
+    test_workspace_inherited_alias_and_excluded_member = None
+    test_setup_print_write_preserves_settings_and_backs_up = None
+    test_setup_refuses_symlink_into_repository = None
+    test_setup_conflicting_linker_does_not_write = None
+    test_time_missing_command_does_not_write = None
+    test_gate_budget_and_regression_boundaries = None
+    test_cargo_parser_handles_split_streams_ansi_and_unknown_output = None
+
+    def test_native_gate_delegate_json_budget_precedence(self):
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.write(".iteration-speed.json", '{"gates":{"full":"1h","quick":"0.000001s"}}')
+        self.write(".delegate.json", '{"gates":{"full":"0.000001s"}}')
+        # .delegate.json overrides .iteration-speed.json for `full`.
+        res = self.run_script("gate", "--name", "full", "--", "sh", "-c", "exit 0")
+        self.assertEqual(res.returncode, 3, res.stderr)
+        # CLI --budget overrides .delegate.json.
+        res = self.run_script("gate", "--name", "full", "--budget", "1h", "--", "sh", "-c", "exit 0")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # `quick` falls back to .iteration-speed.json.
+        res = self.run_script("gate", "--name", "quick", "--", "sh", "-c", "exit 0")
+        self.assertEqual(res.returncode, 3, res.stderr)
+
+    def test_native_and_python_step_cache_interoperability(self):
+        self.write("src/lib.rs", "fn a() {}\n")
+        self.write("docs/a.md", "doc\n")
+        self.git_init()
+        counter = self.root / "runs"
+        cmd = ["step", "--name", "interop", "--exclude", "docs/", "--key", "echo k1", "--",
+               "sh", "-c", f"echo x >> {counter}"]
+
+        py_env = dict(self.env)
+        py_env.pop("ITERATION_SPEED_NATIVE_BIN", None)
+        py_env["ITERATION_SPEED_NO_NATIVE"] = "1"
+
+        # 1. Python records a pass; native immediately reuses it!
+        r1 = subprocess.run([str(SCRIPT), *cmd], cwd=self.repo, env=py_env,
+                            capture_output=True, text=True, timeout=15)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("interop exit=0", r1.stderr)
+
+        r2 = self.run_script(*cmd)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("reused", r2.stderr)
+
+        # 2. Dirty edit -> native runs & records; Python immediately reuses native's record!
+        self.write("src/lib.rs", "fn b() {}\n")
+        r3 = self.run_script(*cmd)
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertNotIn("reused", r3.stderr)
+
+        r4 = subprocess.run([str(SCRIPT), *cmd], cwd=self.repo, env=py_env,
+                            capture_output=True, text=True, timeout=15)
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertIn("reused", r4.stderr)
+        self.assertEqual(len(counter.read_text().splitlines()), 2)
+
+    def test_native_state_dir_override_json_and_cpu_usage(self):
+        self.write("src/lib.rs", "fn a() {}\n")
+        self.git_init()
+        custom_state = self.root / "custom-state"
+        self.env["ITERATION_SPEED_STATE_DIR"] = str(custom_state)
+
+        step_res = self.run_native("step", "--name", "build", "--json", "--", "sh", "-c", "echo hi")
+        self.assertEqual(step_res.returncode, 0, step_res.stderr)
+        step_json = json.loads(step_res.stdout)
+        self.assertEqual(step_json["name"], "build")
+        self.assertFalse(step_json["reused"])
+        self.assertTrue((custom_state / "steps.jsonl").is_file())
+
+        step_reused = self.run_native("step", "--name", "build", "--json", "--", "sh", "-c", "echo hi")
+        self.assertEqual(step_reused.returncode, 0, step_reused.stderr)
+        self.assertTrue(json.loads(step_reused.stdout)["reused"])
+
+        # ITERATION_SPEED_FORCE=1 forces rerun on identical inputs.
+        forced_env = dict(self.env, ITERATION_SPEED_FORCE="1")
+        step_forced = subprocess.run(
+            [str(NATIVE_BIN), "step", "--name", "build", "--json", "--", "sh", "-c", "echo hi"],
+            cwd=self.repo,
+            env=forced_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(step_forced.returncode, 0, step_forced.stderr)
+        self.assertFalse(json.loads(step_forced.stdout)["reused"])
+
+        steps_res = self.run_native("steps", "--json")
+        self.assertEqual(steps_res.returncode, 0, steps_res.stderr)
+        steps_json = json.loads(steps_res.stdout)
+        self.assertEqual([s["name"] for s in steps_json["steps"]], ["build"])
+
+        gate_res = self.run_native("gate", "--name", "unit", "--budget", "0.000001s", "--json",
+                                   "--", "sh", "-c", "echo out")
+        self.assertEqual(gate_res.returncode, 3, gate_res.stderr)
+        gate_json = json.loads(gate_res.stdout)
+        self.assertEqual(gate_json["name"], "unit")
+        self.assertEqual(gate_json["commandExit"], 0)
+        self.assertEqual(gate_json["exit"], 3)
+        self.assertTrue(gate_json["overBudget"])
+        self.assertIsInstance(gate_json["cpuMs"], (int, float))
+        self.assertGreaterEqual(gate_json["cpuMs"], 0)
+        self.assertTrue((custom_state / "fake-repo.tsv").is_file())
+
+        # `iteration-speed history` respects ITERATION_SPEED_STATE_DIR too.
+        hist = self.run_script("history")
+        self.assertEqual(hist.returncode, 0, hist.stderr)
+        self.assertIn("\tgate\tunit\t", hist.stdout)
+
+    def test_shim_falls_back_to_python_when_native_lacks_subcommand(self):
+        fake_old = self.root / "old-delegate"
+        fake_old.write_text("#!/bin/sh\nexit 2\n")
+        fake_old.chmod(fake_old.stat().st_mode | stat.S_IXUSR)
+        self.env["ITERATION_SPEED_NATIVE_BIN"] = str(fake_old)
+
+        res = self.run_script("gate", "--name", "fallback", "--", "sh", "-c", "exit 0")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Gate fallback:", res.stderr)
+        self.assertEqual(self.gate_rows()[-1][2:5], ["0", "gate", "fallback"])
 
 
 if __name__ == "__main__":

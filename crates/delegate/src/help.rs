@@ -250,6 +250,18 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
         "Calibrate wall-clock estimation parameters (t_chain, t_crit, P_eff, T_merge) per repo from events.jsonl, run rolling --backtest, and track drift.",
     ),
     (
+        "step",
+        "Run a named verification step and skip it when identical scoped git inputs and --key facts already passed (compatible with iteration-speed step).",
+    ),
+    (
+        "steps",
+        "Show each step's last result and median of the last 5 passes for this repository (compatible with iteration-speed steps).",
+    ),
+    (
+        "gate",
+        "Run a command against a duration budget (.delegate.json/.iteration-speed.json), exit 3 if over budget, warn on >30% regression, and log numeric Cargo summaries + CPU ms.",
+    ),
+    (
         "eta",
         "Zero-token, lock-free ETA projection for a run, work item, work DAG (--work), or queue DAG (--queue) with stop-clock blocker attribution.",
     ),
@@ -605,6 +617,25 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--repo PATH", "Filter to one repository path or basename."),
             ("--backtest", "Run strictly causal rolling offline backtest over past write runs (start & mid checkpoints) without modifying speed history."),
             ("--json", "Print all numeric metrics, backtest stats, and drift details as JSON."),
+        ]),
+        "step" => ("--name NAME [--include PATH]... [--exclude PATH]... [--key CMD]... [--force] [--repo PATH] [--json] -- COMMAND [ARG...]", "Record one verification step in `${ITERATION_SPEED_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/iteration-speed}/steps.jsonl` and reuse the last pass when scoped git tree inputs and --key outputs match byte-for-byte. Failures are never reused; set ITERATION_SPEED_FORCE=1 or pass --force to rerun.", &[
+            ("--name NAME", "Required step name (printable, no control characters)."),
+            ("--include PATH", "Git pathspec in scope (repeatable; defaults to `.`)."),
+            ("--exclude PATH", "Git pathspec excluded from scope (repeatable)."),
+            ("--key CMD", "Shell command whose stdout joins the cache key (repeatable; 30s timeout)."),
+            ("--force", "Always execute COMMAND even if the last pass matched."),
+            ("--repo PATH", "Target repository path for hashing and identity (default: current directory)."),
+            ("--json", "Print structured JSON summary to stdout (forwarding child stdout to stderr)."),
+        ]),
+        "steps" => ("[--repo PATH] [--json]", "List each recorded step for the current repository with its latest timestamp, exit code, duration, and median of the last 5 passes from steps.jsonl.", &[
+            ("--repo PATH", "Target repository path (default: current directory)."),
+            ("--json", "Print structured JSON output."),
+        ]),
+        "gate" => ("[--name NAME] [--budget DURATION] [--repo PATH] [--json] -- COMMAND [ARG...]", "Run COMMAND against a duration budget (precedence: --budget > .delegate.json gates.<name> > .iteration-speed.json gates.<name>), exit 3 if COMMAND succeeds over budget, warn on >30% slowdown vs recent 5-pass median, record 6-column numeric TSV history in `<state_dir>/<repo>.tsv`, and report child CPU ms on Unix.", &[
+            ("--name NAME", "Gate name (default: default; printable, no control characters)."),
+            ("--budget DURATION", "Duration budget such as 90, 500ms, 1m30s, or 10m."),
+            ("--repo PATH", "Target repository path for config and history lookup (default: current directory)."),
+            ("--json", "Print structured JSON summary (including cpuMs/userCpuMs/sysCpuMs) to stdout."),
         ]),
         "eta" => ("[<run>|<Wxx>] [--work] [--queue] [--repo PATH] [--all] [--json]", "Project remaining time (p50/p75) for a single run, a work item, the open work DAG (--work), or the continuation queue DAG (--queue) from <state_dir>/eta-model.json. Strictly lock-free and zero-token; stops the clock and names who is blocking whenever progress waits on a human, conflict, mainline block, owner, or stall warning.", &[
             ("<run>|<Wxx>", "Target one run (resolved to chain head) or one work item (with upstream critical path)."),
