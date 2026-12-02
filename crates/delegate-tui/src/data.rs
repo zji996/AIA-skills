@@ -4865,6 +4865,9 @@ fn parse_agy_auto_switch(val: Option<&Value>) -> AgyAutoSwitchInfo {
     if let Some(v) = obj.get("perRunReservePct").and_then(Value::as_f64) {
         info.per_run_reserve_pct = v.round().clamp(0.0, 100.0) as u64;
     }
+    if let Some(v) = obj.get("loadBalanceFiveHourGapPct").and_then(Value::as_f64) {
+        info.load_balance_five_hour_gap_pct = v.round().clamp(0.0, 100.0) as u64;
+    }
     if let Some(pc) = obj.get("poolCurrent").and_then(Value::as_object) {
         let mut pairs: Vec<(String, String)> = pc
             .iter()

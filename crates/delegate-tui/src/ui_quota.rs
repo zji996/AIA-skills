@@ -405,6 +405,7 @@ fn render_quota_accounts_pane(
             AccountRow::Slot(idx) => idx,
         };
         let acct = &app.snapshot.agy_accounts.accounts[acct_idx];
+        let acct_procs = app.snapshot.agy_accounts.running_count_for(&acct.id);
         let (badge_txt, badge_style) = if acct.is_auth_failed() {
             (
                 pad_right("⚠ 失效", status_w),
@@ -412,17 +413,23 @@ fn render_quota_accounts_pane(
                     .fg(STATUS_FAILED)
                     .add_modifier(Modifier::BOLD),
             )
-        } else if acct.active && !is_auto_mode {
+        } else if is_auto_mode {
+            if acct_procs > 0 {
+                (
+                    pad_right(&format!("● 跑{acct_procs}"), status_w),
+                    Style::default()
+                        .fg(STATUS_RUNNING)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                (pad_right("  池内", status_w), muted())
+            }
+        } else if acct.active {
             (
                 pad_right("★ 活跃", status_w),
                 Style::default()
                     .fg(STATUS_RUNNING)
                     .add_modifier(Modifier::BOLD),
-            )
-        } else if acct.active && is_auto_mode {
-            (
-                pad_right("  实盘", status_w),
-                Style::default().fg(STATUS_QUEUED),
             )
         } else {
             (pad_right("  备用", status_w), muted())
@@ -434,7 +441,7 @@ fn render_quota_accounts_pane(
             Span::raw(" "),
             Span::styled(
                 pad_right(&truncate(&disp_name, id_w), id_w),
-                if selected || acct.active {
+                if selected || (!is_auto_mode && acct.active) || (is_auto_mode && acct_procs > 0) {
                     bold_primary()
                 } else {
                     primary()
@@ -677,10 +684,11 @@ fn format_tui_age_compact(age_secs: u64) -> String {
     }
 }
 
-fn format_tui_running_breakdown(agy: &AgyAccountsState) -> String {
+fn format_tui_pool_running_summary(agy: &AgyAccountsState) -> String {
+    let healthy_n = agy.accounts.iter().filter(|a| !a.is_auth_failed()).count();
     let n = agy.running_agy.len();
     if n == 0 {
-        return "在跑 0 个".to_string();
+        return format!("{healthy_n} 号在池 · 当前空闲");
     }
     let active = agy.active.as_deref().unwrap_or("");
     let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -697,47 +705,44 @@ fn format_tui_running_breakdown(agy: &AgyAccountsState) -> String {
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let items: Vec<String> = pairs
         .into_iter()
-        .map(|(id, k)| format!("{id} ×{k}"))
+        .map(|(id, k)| format!("{id} {k}"))
         .collect();
-    format!("在跑 {n} 个：{}", items.join("，"))
+    format!("{healthy_n} 号在池 · 在跑 {n}：{}", items.join(", "))
 }
 
-fn tui_pool_selected_id(agy: &AgyAccountsState, pool_key: &str) -> String {
-    let asw = &agy.auto_switch;
-    if let Some(ps) = asw.pool_summary.iter().find(|p| p.pool == pool_key) {
-        if !ps.selected.is_empty() {
-            return ps.selected.clone();
-        }
-        if !ps.current.is_empty() {
-            return ps.current.clone();
-        }
-    }
-    if let Some((_, cur)) = asw.pool_current.iter().find(|(k, _)| k == pool_key) {
-        if !cur.is_empty() {
-            return cur.clone();
-        }
-    }
-    "-".to_string()
-}
-
-fn format_tui_delegation_line(agy: &AgyAccountsState) -> String {
-    let running_desc = format_tui_running_breakdown(agy);
+fn format_tui_auto_mode_line(agy: &AgyAccountsState) -> String {
+    let pool_desc = format_tui_pool_running_summary(agy);
     if agy.auto_switch.enabled {
-        let gem = tui_pool_selected_id(agy, "gemini");
-        let cg = tui_pool_selected_id(agy, "claude_gpt");
-        format!("委派选号：auto · Gemini → {gem} · Claude/GPT → {cg}（{running_desc}）")
+        format!("模式：auto 多号并发负载均衡（{pool_desc}）")
     } else {
         let slot = agy.active.as_deref().filter(|s| !s.is_empty()).unwrap_or("无");
-        format!("委派选号：固定 {slot}（{running_desc}）")
+        format!("模式：固定 {slot}（未启用 auto，按 u 切换为负载均衡 · {pool_desc}）")
     }
 }
 
-fn format_tui_live_line(agy: &AgyAccountsState) -> String {
+fn format_tui_auto_policy_line(asw: &AgyAutoSwitchInfo) -> String {
+    format!(
+        "策略：优先绿档且在跑最少号；同并发绿档 5h 差≥{}% 选余量更高号；续作粘原号",
+        asw.load_balance_five_hour_gap_pct,
+    )
+}
+
+fn format_tui_auto_tier_line(asw: &AgyAutoSwitchInfo) -> String {
+    format!(
+        "档位：绿 5h≥{}% 且 7d≥{}% · 写手预扣 {}% · 刷新 ≥{}m",
+        asw.five_hour_min_pct,
+        asw.weekly_min_pct,
+        asw.per_run_reserve_pct,
+        asw.refresh_minutes,
+    )
+}
+
+fn format_tui_manual_default_line(agy: &AgyAccountsState) -> String {
     let slot = agy.active.as_deref().filter(|s| !s.is_empty()).unwrap_or("无");
     if agy.auto_switch.enabled {
-        format!("本机实盘：{slot}（只给手动运行的 agy 用，auto 不改它）")
+        format!("手动 agy 默认号：{slot}（与 auto 委派无关）")
     } else {
-        format!("本机实盘：{slot}")
+        format!("手动 agy 默认号：{slot}")
     }
 }
 
@@ -808,7 +813,7 @@ fn render_quota_auto_detail_pane(frame: &mut Frame, app: &App, area: Rect, focus
     let agy = &app.snapshot.agy_accounts;
     let asw = &agy.auto_switch;
     let status_lbl = if asw.enabled { "已启用" } else { "未启用（按 u 切换为 auto）" };
-    let title = format!(" {} auto 自动选号 · {status_lbl} ", if asw.enabled { "★" } else { "·" });
+    let title = format!(" {} auto 多号负载均衡 · {status_lbl} ", if asw.enabled { "★" } else { "·" });
     let block = rounded_block(
         Line::from(Span::styled(
             truncate(&title, area.width.saturating_sub(2) as usize),
@@ -823,29 +828,18 @@ fn render_quota_auto_detail_pane(frame: &mut Frame, app: &App, area: Rect, focus
     }
     let iw = inner.width as usize;
     let mut out: Vec<Line<'static>> = Vec::new();
-    push_wrapped(&mut out, &format_tui_delegation_line(agy), iw, bold_primary());
-    push_wrapped(&mut out, &format_tui_live_line(agy), iw, muted());
+    push_wrapped(&mut out, &format_tui_auto_mode_line(agy), iw, bold_primary());
+    push_wrapped(&mut out, &format_tui_auto_policy_line(asw), iw, primary());
+    push_wrapped(&mut out, &format_tui_auto_tier_line(asw), iw, muted());
     out.extend(build_quota_rate_shift_lines(
         agy,
         None,
         app.quota_acked_shifts_expanded,
         iw,
     ));
-    push_wrapped(
-        &mut out,
-        &format!(
-            "阈值：5h≥{}% 7d≥{}% · 刷新 ≥{}m · 在跑写手预扣 {}%",
-            asw.five_hour_min_pct,
-            asw.weekly_min_pct,
-            asw.refresh_minutes,
-            asw.per_run_reserve_pct,
-        ),
-        iw,
-        muted(),
-    );
     if asw.pool_summary.is_empty() {
         for (pool, cur) in &asw.pool_current {
-            push_wrapped(&mut out, &format!("  {pool}：当前指针 {cur}"), iw, primary());
+            push_wrapped(&mut out, &format!("{pool}：下次新会话 → {cur}"), iw, primary());
         }
     } else {
         for ps in &asw.pool_summary {
@@ -860,19 +854,27 @@ fn render_quota_auto_detail_pane(frame: &mut Frame, app: &App, area: Rect, focus
             } else {
                 &ps.current
             };
+            let tier_lbl = if ps.tier_label.is_empty() {
+                "-"
+            } else {
+                &ps.tier_label
+            };
             let head = format!(
-                "{}：当前指针 {} → 下次新会话 {}（{}档）",
+                "{}：下次新会话 → {}（{}档）",
                 ps.label,
-                if ps.current.is_empty() { "-" } else { &ps.current },
                 if target.is_empty() { "-" } else { target },
-                if ps.tier_label.is_empty() { "-" } else { &ps.tier_label },
+                tier_lbl,
             );
             push_wrapped(&mut out, &head, iw, tier_style);
-            if !ps.reason.is_empty() {
-                push_indented_wrapped(&mut out, "  理由：", &ps.reason, iw, muted());
-            }
+            let reason_txt = if ps.reason.is_empty() {
+                format!("当前{tier_lbl}档优先")
+            } else {
+                ps.reason.clone()
+            };
+            push_indented_wrapped(&mut out, "  ", &format!("理由：{reason_txt}"), iw, muted());
         }
     }
+    push_wrapped(&mut out, &format_tui_manual_default_line(agy), iw, muted());
     frame.render_widget(Paragraph::new(out), inner);
 }
 
@@ -897,13 +899,15 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
     };
 
     let is_auto_mode = app.snapshot.agy_accounts.auto_switch.enabled;
+    let acct_procs = app.snapshot.agy_accounts.running_count_for(&acct.id);
     let revealed = app.is_account_revealed(&acct.id);
     let name = acct.display_name(revealed);
-    let prefix = if acct.active && !is_auto_mode { "★ " } else { "· " };
-    let role_tag = if acct.active && is_auto_mode {
-        "（本机实盘）"
+    let prefix = if acct.active && !is_auto_mode {
+        "★ "
+    } else if is_auto_mode && acct_procs > 0 {
+        "● "
     } else {
-        ""
+        "· "
     };
     let upd = if app.quota_refreshing {
         "刷新中…".to_string()
@@ -915,16 +919,11 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
         "未刷新".to_string()
     };
     let inner_w = area.width.saturating_sub(2) as usize;
-    let full_title = format!(" {prefix}{name}{role_tag} 额度池与 24h 走势 · {upd} ");
+    let full_title = format!(" {prefix}{name} 额度池与 24h 走势 · {upd} ");
     let title = if display_width(&full_title) <= inner_w {
         full_title
     } else {
-        let short_role = if acct.active && is_auto_mode {
-            "（实盘）"
-        } else {
-            ""
-        };
-        let compact_title = format!(" {prefix}{name}{short_role} · 24h 走势 ({upd}) ");
+        let compact_title = format!(" {prefix}{name} · 24h 走势 ({upd}) ");
         if display_width(&compact_title) <= inner_w {
             compact_title
         } else {
@@ -957,16 +956,18 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
         String::new()
     };
     let asw = &app.snapshot.agy_accounts.auto_switch;
-    let auto_switch_part = if asw.enabled {
-        format!(
-            " · 自动选号：开（5h≥{}% 7d≥{}% · {}m）",
-            asw.five_hour_min_pct, asw.weekly_min_pct, asw.refresh_minutes
-        )
+    let manual_default_part = if is_auto_mode && acct.active {
+        " · 本机手动默认"
     } else {
-        " · 自动选号：关".to_string()
+        ""
+    };
+    let auto_switch_part = if asw.enabled {
+        format!(" · 本号在跑 {acct_procs}（总 {proc_n}）· auto 负载均衡{manual_default_part}")
+    } else {
+        format!(" · 在跑 agy 进程 {proc_n} 个 · 自动选号：关")
     };
     let meta_txt = format!(
-        "{label_part}最后使用 {used_at} · 凭据 {} 份 · 在跑 agy 进程 {proc_n} 个{auto_switch_part}（按 u 手动切号）",
+        "{label_part}最后使用 {used_at} · 凭据 {} 份{auto_switch_part}（按 u 切号）",
         acct.file_count
     );
     if y < bottom {
@@ -1394,7 +1395,7 @@ fn render_quota_narrow_detail(
     let is_auto_mode = agy.auto_switch.enabled;
     if matches!(app.selected_account_row(), Some(AccountRow::Auto)) {
         let asw = &agy.auto_switch;
-        let badge = if asw.enabled { " ★ auto 已启用 " } else { " · auto 未启用 " };
+        let badge = if asw.enabled { " ★ auto 负载均衡 " } else { " · auto 未启用 " };
         out.push(Line::from(vec![
             Span::styled(
                 badge,
@@ -1402,42 +1403,73 @@ fn render_quota_narrow_detail(
                     .fg(if asw.enabled { STATUS_RUNNING } else { STATUS_QUEUED })
                     .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             ),
-            Span::raw(" "),
-            Span::styled(
-                format!(
-                    "5h≥{}% 7d≥{}% · {}m",
-                    asw.five_hour_min_pct, asw.weekly_min_pct, asw.refresh_minutes
-                ),
-                muted(),
-            ),
         ]));
-        push_wrapped(&mut out, &format_tui_delegation_line(agy), inner_w, bold_primary());
-        push_wrapped(&mut out, &format_tui_live_line(agy), inner_w, muted());
+        push_wrapped(&mut out, &format_tui_auto_mode_line(agy), inner_w, bold_primary());
+        push_wrapped(&mut out, &format_tui_auto_policy_line(asw), inner_w, primary());
+        push_wrapped(&mut out, &format_tui_auto_tier_line(asw), inner_w, muted());
         out.extend(build_quota_rate_shift_lines(
             agy,
             None,
             app.quota_acked_shifts_expanded,
             inner_w,
         ));
-        for ps in &asw.pool_summary {
-            push_wrapped(
-                &mut out,
-                &format!(
-                    "  {}：{} → {}（{}档） {}",
-                    ps.label, ps.current, ps.selected, ps.tier_label, ps.reason
-                ),
-                inner_w,
-                primary(),
-            );
+        if asw.pool_summary.is_empty() {
+            for (pool, cur) in &asw.pool_current {
+                push_wrapped(&mut out, &format!("{pool}：下次新会话 → {cur}"), inner_w, primary());
+            }
+        } else {
+            for ps in &asw.pool_summary {
+                let tier_style = match ps.tier.as_str() {
+                    "green" => Style::default().fg(STATUS_RUNNING).add_modifier(Modifier::BOLD),
+                    "yellow" => Style::default().fg(STATUS_PENDING).add_modifier(Modifier::BOLD),
+                    "red" => Style::default().fg(STATUS_FAILED).add_modifier(Modifier::BOLD),
+                    _ => primary(),
+                };
+                let target = if !ps.selected.is_empty() {
+                    &ps.selected
+                } else {
+                    &ps.current
+                };
+                let tier_lbl = if ps.tier_label.is_empty() {
+                    "-"
+                } else {
+                    &ps.tier_label
+                };
+                push_wrapped(
+                    &mut out,
+                    &format!(
+                        "{}：下次新会话 → {}（{}档）",
+                        ps.label,
+                        if target.is_empty() { "-" } else { target },
+                        tier_lbl,
+                    ),
+                    inner_w,
+                    tier_style,
+                );
+                let reason_txt = if ps.reason.is_empty() {
+                    format!("当前{tier_lbl}档优先")
+                } else {
+                    ps.reason.clone()
+                };
+                push_indented_wrapped(&mut out, "  ", &format!("理由：{reason_txt}"), inner_w, muted());
+            }
         }
+        push_wrapped(&mut out, &format_tui_manual_default_line(agy), inner_w, muted());
     } else if let Some(acct) = app.selected_account_item().cloned() {
         let name = acct.display_name(app.is_account_revealed(&acct.id));
-        let prefix = if acct.active && is_auto_mode {
-            "· 实盘"
+        let acct_procs = agy.running_count_for(&acct.id);
+        let (prefix, badge_color) = if acct.is_auth_failed() {
+            ("⚠ 失效".to_string(), STATUS_FAILED)
+        } else if is_auto_mode {
+            if acct_procs > 0 {
+                (format!("● 在跑{acct_procs}"), STATUS_RUNNING)
+            } else {
+                ("· 池内".to_string(), STATUS_QUEUED)
+            }
         } else if acct.active {
-            "★ 活跃"
+            ("★ 活跃".to_string(), STATUS_RUNNING)
         } else {
-            "· 备用"
+            ("· 备用".to_string(), STATUS_QUEUED)
         };
         let upd = if app.quota_refreshing {
             "刷新中…".to_string()
@@ -1448,17 +1480,21 @@ fn render_quota_narrow_detail(
         } else {
             "未刷新".to_string()
         };
-        out.push(Line::from(vec![
+        let mut hdr_spans = vec![
             Span::styled(
                 format!(" {prefix} "),
                 Style::default()
-                    .fg(if acct.active { STATUS_RUNNING } else { STATUS_QUEUED })
+                    .fg(badge_color)
                     .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             ),
             Span::raw(" "),
             Span::styled(name, bold_primary()),
             Span::styled(format!(" · {upd}"), muted()),
-        ]));
+        ];
+        if acct.active && is_auto_mode {
+            hdr_spans.push(Span::styled(" · 本机手动默认", muted()));
+        }
+        out.push(Line::from(hdr_spans));
         out.extend(build_quota_rate_shift_lines(
             agy,
             Some(&acct.id),

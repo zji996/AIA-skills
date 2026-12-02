@@ -1032,13 +1032,31 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         "未同步".to_string()
     };
-    let title_str = format!(
-        " 额度与消耗 (近24h {} · 近7d {} · {upd}) ",
-        format_tokens_short(total_24h),
-        format_tokens_short(total_7d)
-    );
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
+    let is_auto_mode = agy.auto_switch.enabled;
+    let title_str = if is_auto_mode && !agy.accounts.is_empty() {
+        let full = format!(
+            " 额度与消耗 · auto 负载均衡 (近24h {} · 近7d {} · {upd}) ",
+            format_tokens_short(total_24h),
+            format_tokens_short(total_7d)
+        );
+        if display_width(&full) <= inner_w {
+            full
+        } else {
+            format!(
+                " 额度 · auto 负载均衡 (24h {} · 7d {} · {upd}) ",
+                format_tokens_short(total_24h),
+                format_tokens_short(total_7d)
+            )
+        }
+    } else {
+        format!(
+            " 额度与消耗 (近24h {} · 近7d {} · {upd}) ",
+            format_tokens_short(total_24h),
+            format_tokens_short(total_7d)
+        )
+    };
     let block = rounded_block(
         Line::from(Span::styled(truncate(&title_str, inner_w.max(8)), muted())),
         false,
@@ -1067,26 +1085,55 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             muted(),
         )));
     } else {
-        let is_auto_mode = agy.auto_switch.enabled;
         let mut sorted: Vec<&AgyAccountItem> = agy.accounts.iter().collect();
-        sorted.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
-        // Overview quota card expands only the primary active account; backup accounts fold into 1 compact line
-        // (`备用: gui 7% · jzy 21%`), keeping full multi-account gauges on `3 额度`.
+        if is_auto_mode {
+            let quota_score = |a: &AgyAccountItem| -> (i64, i64) {
+                let Some(q) = a.quota.as_ref().filter(|q| q.ok && !q.identity_mismatch) else {
+                    return (-1, -1);
+                };
+                let fh = q
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.window == "fiveHour" && e.pool.to_ascii_lowercase().contains("gemini")
+                    })
+                    .or_else(|| q.entries.iter().find(|e| e.window == "fiveHour"))
+                    .map(|e| e.remaining_pct_x100 as i64)
+                    .unwrap_or(-1);
+                let wk = q
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.window != "fiveHour" && e.pool.to_ascii_lowercase().contains("gemini")
+                    })
+                    .or_else(|| q.entries.iter().find(|e| e.window != "fiveHour"))
+                    .map(|e| e.remaining_pct_x100 as i64)
+                    .unwrap_or(-1);
+                (fh, wk)
+            };
+            sorted.sort_by(|a, b| {
+                a.is_auth_failed()
+                    .cmp(&b.is_auth_failed())
+                    .then_with(|| {
+                        agy.running_count_for(&b.id)
+                            .cmp(&agy.running_count_for(&a.id))
+                    })
+                    .then_with(|| quota_score(b).cmp(&quota_score(a)))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        } else {
+            sorted.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
+        }
+        // Overview quota card expands only the primary account (most active / highest quota in auto mode,
+        // or the active slot in fixed mode); other accounts fold into 1 compact line
+        // (`同池: ...` in auto mode, `备用: ...` in fixed mode), keeping full multi-account gauges on `3 额度`.
         if let Some(&acct) = sorted.first() {
-            let acct_procs = agy
-                .running_agy
-                .iter()
-                .filter(|p| p.account.as_deref() == Some(acct.id.as_str()))
-                .count();
+            let acct_procs = agy.running_count_for(&acct.id);
             let role = if is_auto_mode {
-                if acct.active && acct_procs > 0 {
-                    format!("实盘·{acct_procs}进程")
-                } else if acct.active {
-                    "实盘".to_string()
-                } else if acct_procs > 0 {
-                    format!("在跑·{acct_procs}进程")
+                if acct_procs > 0 {
+                    format!("池内·{acct_procs}进程")
                 } else {
-                    "备用".to_string()
+                    "池内".to_string()
                 }
             } else if acct.active {
                 if agy.running_agy.is_empty() {
@@ -1097,7 +1144,13 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 "备用".to_string()
             };
-            let prefix = if acct.active && !is_auto_mode { "★" } else { "·" };
+            let prefix = if is_auto_mode {
+                if acct_procs > 0 { "●" } else { "·" }
+            } else if acct.active {
+                "★"
+            } else {
+                "·"
+            };
             let name = acct.display_name(app.is_account_revealed(&acct.id));
             let u24: u64 = acct.usage.hourly_24h.iter().sum();
             let spark = inline_spark_text(&acct.usage.hourly_24h, 10);
@@ -1106,7 +1159,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
                 format_tokens_short(u24),
                 format_tokens_short(acct.usage.one_hour.total)
             );
-            let head_style = if acct.active {
+            let head_style = if (is_auto_mode && acct_procs > 0) || (!is_auto_mode && acct.active) {
                 Style::default()
                     .fg(STATUS_RUNNING)
                     .add_modifier(Modifier::BOLD)
@@ -1235,8 +1288,10 @@ fn build_backup_accounts_compact_line(
     backups: &[&AgyAccountItem],
     inner_w: usize,
 ) -> Line<'static> {
-    let mut spans: Vec<Span<'static>> = vec![Span::styled("备用: ", muted())];
-    let mut used = display_width("备用: ");
+    let is_auto_mode = app.snapshot.agy_accounts.auto_switch.enabled;
+    let lead = if is_auto_mode { "同池: " } else { "备用: " };
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(lead, muted())];
+    let mut used = display_width(lead);
     for (idx, acct) in backups.iter().enumerate() {
         if idx > 0 {
             if used + 3 >= inner_w {
@@ -1248,9 +1303,15 @@ fn build_backup_accounts_compact_line(
         let disp = acct.display_name(app.is_account_revealed(&acct.id));
         let short_id = disp
             .trim_end_matches('…')
-            .split('@')
+            .split([' ', '(', '@'])
             .next()
             .unwrap_or(&disp);
+        let procs = app.snapshot.agy_accounts.running_count_for(&acct.id);
+        let proc_sfx = if is_auto_mode && procs > 0 {
+            format!("·跑{procs}")
+        } else {
+            String::new()
+        };
         let (chip, color) = if let Some(q) = &acct.quota {
             if q.is_auth_failed() {
                 (format!("{} ⚠掉登录", acct.id), STATUS_FAILED)
@@ -1268,14 +1329,14 @@ fn build_backup_accounts_compact_line(
                     .unwrap();
                 let pct = (entry.remaining_pct_x100 + 50) / 100;
                 (
-                    format!("{short_id} {pct}%"),
+                    format!("{short_id} {pct}%{proc_sfx}"),
                     quota_bar_color(entry.remaining_pct_x100),
                 )
             } else {
-                (format!("{short_id} --"), Color::DarkGray)
+                (format!("{short_id} --{proc_sfx}"), Color::DarkGray)
             }
         } else {
-            (format!("{short_id} --"), Color::DarkGray)
+            (format!("{short_id} --{proc_sfx}"), Color::DarkGray)
         };
         let rem = inner_w.saturating_sub(used);
         if rem < 3 {
@@ -2020,29 +2081,56 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::raw(""));
     }
     let an = &app.snapshot.analytics;
+    let agy = &app.snapshot.agy_accounts;
+    let is_auto_mode = agy.auto_switch.enabled;
+    let quota_hdr = if is_auto_mode && !agy.accounts.is_empty() {
+        format!(
+            "▸ 额度与消耗 · auto 负载均衡 (近24h {} · 近7d {})",
+            format_tokens_short(an.hourly_24h_total.iter().sum()),
+            format_tokens_short(an.by_purpose.total())
+        )
+    } else {
+        format!(
+            "▸ 额度与消耗 (近24h {} · 近7d {})",
+            format_tokens_short(an.hourly_24h_total.iter().sum()),
+            format_tokens_short(an.by_purpose.total())
+        )
+    };
     lines.push(Line::from(Span::styled(
-        truncate(
-            &format!(
-                "▸ 额度与消耗 (近24h {} · 近7d {})",
-                format_tokens_short(an.hourly_24h_total.iter().sum()),
-                format_tokens_short(an.by_purpose.total())
-            ),
-            inner_w,
-        ),
+        truncate(&quota_hdr, inner_w),
         bold_primary(),
     )));
-    if app.snapshot.agy_accounts.accounts.is_empty() {
+    if agy.accounts.is_empty() {
         lines.push(Line::from(Span::styled(
             truncate("  未配置 agy 账号 · delegate agy account add", inner_w),
             muted(),
         )));
     } else {
-        for acct in &app.snapshot.agy_accounts.accounts {
-            let mark = if acct.active { "★" } else { "·" };
+        for acct in &agy.accounts {
+            let acct_procs = agy.running_count_for(&acct.id);
+            let (mark, role_sfx, row_style) = if acct.is_auth_failed() {
+                ("⚠", String::new(), Style::default().fg(STATUS_FAILED))
+            } else if is_auto_mode {
+                if acct_procs > 0 {
+                    (
+                        "●",
+                        format!(" (池内·{acct_procs}进程)"),
+                        Style::default().fg(STATUS_RUNNING),
+                    )
+                } else {
+                    ("·", " (池内)".to_string(), primary())
+                }
+            } else if acct.active {
+                ("★", String::new(), primary())
+            } else {
+                ("·", String::new(), primary())
+            };
             let name = acct.display_name(app.is_account_revealed(&acct.id));
-            let mut summary = format!("  {mark} {name}");
+            let mut summary = format!("  {mark} {name}{role_sfx}");
             if let Some(q) = &acct.quota {
-                if q.ok && !q.identity_mismatch {
+                if q.is_auth_failed() {
+                    summary.push_str("  ⚠ 登录已失效");
+                } else if q.ok && !q.identity_mismatch {
                     if let Some(e) = q.entries.first() {
                         let ratio = (e.remaining_pct_x100 as f64 / 10000.0).clamp(0.0, 1.0);
                         let (fill, empty) = build_horiz_bar(ratio, 8);
@@ -2054,7 +2142,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
                     summary.push_str("  ⚠ 身份不符，未更新");
                 }
             }
-            lines.push(Line::from(Span::styled(truncate(&summary, inner_w), primary())));
+            lines.push(Line::from(Span::styled(truncate(&summary, inner_w), row_style)));
         }
     }
     lines.push(Line::raw(""));

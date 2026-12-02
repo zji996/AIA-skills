@@ -2161,6 +2161,7 @@ pub struct AgyAutoSwitchInfo {
     pub weekly_min_pct: u64,
     pub refresh_minutes: u64,
     pub per_run_reserve_pct: u64,
+    pub load_balance_five_hour_gap_pct: u64,
     pub pool_current: Vec<(String, String)>,
     pub pool_summary: Vec<AgyPoolSummary>,
 }
@@ -2173,6 +2174,7 @@ impl Default for AgyAutoSwitchInfo {
             weekly_min_pct: 30,
             refresh_minutes: 15,
             per_run_reserve_pct: 5,
+            load_balance_five_hour_gap_pct: 15,
             pool_current: Vec::new(),
             pool_summary: Vec::new(),
         }
@@ -2243,6 +2245,15 @@ pub struct AgyAccountsState {
     pub quota_age_seconds: Option<u64>,
     pub auto_switch: AgyAutoSwitchInfo,
     pub rate_shifts: Vec<QuotaRateShiftItem>,
+}
+
+impl AgyAccountsState {
+    pub fn running_count_for(&self, account_id: &str) -> usize {
+        self.running_agy
+            .iter()
+            .filter(|p| p.account.as_deref() == Some(account_id))
+            .count()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]

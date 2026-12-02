@@ -3211,22 +3211,42 @@ fn runs_detail_and_quota_tab_render_auto_switch_and_handoff_lines() {
         "auto row should show pool pointers and tiers:\n{quota_rendered}"
     );
     assert!(
+        quota_rendered.contains("Gemini：下次新会话 → beta（绿档）")
+            && quota_rendered.contains("Claude/GPT：下次新会话 → alpha（绿档）"),
+        "auto detail pane should show next-session target per pool without pointer jargon:\n{quota_rendered}"
+    );
+    assert!(
         quota_rendered.contains("维持当前号 beta：绿档"),
         "auto detail pane should show pool reason:\n{quota_rendered}"
     );
     assert!(
-        quota_rendered.contains("委派选号：auto · Gemini → beta · Claude/GPT → alpha"),
-        "auto detail pane should show delegation selection first:\n{quota_rendered}"
+        quota_rendered.contains("模式：auto 多号并发负载均衡（2 号在池 · 当前空闲）"),
+        "auto detail pane should show mode & concurrency summary:\n{quota_rendered}"
     );
     assert!(
-        quota_rendered.contains("本机实盘：alpha（只给手动运行的 agy 用，auto 不改它）"),
-        "auto detail pane should show live slot untouched:\n{quota_rendered}"
+        quota_rendered.contains("策略：优先绿档且在跑最少号；同并发绿档 5h 差≥15% 选余量更高号；续作粘原号"),
+        "auto detail pane should explain load-balance policy:\n{quota_rendered}"
+    );
+    assert!(
+        quota_rendered.contains("档位：绿 5h≥30% 且 7d≥30% · 写手预扣 5% · 刷新 ≥15m"),
+        "auto detail pane should show tier thresholds:\n{quota_rendered}"
+    );
+    assert!(
+        quota_rendered.contains("手动 agy 默认号：alpha（与 auto 委派无关）"),
+        "auto detail pane should show manual default slot at bottom:\n{quota_rendered}"
+    );
+    assert!(
+        !quota_rendered.contains("实盘")
+            && !quota_rendered.contains("当前指针")
+            && !quota_rendered.contains("备用"),
+        "auto mode quota tab must not show 实盘/当前指针/备用:\n{quota_rendered}"
     );
 
     // Pressing `u` on the `auto` row opens confirm modal and confirming emits SwitchAgyAccount("auto").
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
     let modal = render_to_string(&mut app, 130, 30);
-    assert!(modal.contains("auto（按池自动选号"), "{modal}");
+    assert!(modal.contains("auto（多号并发负载均衡，不改本机默认登录）"), "{modal}");
+    assert!(!modal.contains("实盘"), "{modal}");
     let act = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     assert_eq!(
         act,
@@ -7172,5 +7192,249 @@ fn colab_multi_account_concurrency_renders_in_topbar_and_quota_card_without_brea
     assert!(
         q_auth.contains("delegate colab login acc3"),
         "quota card must show exact login command for expired slot:\n{q_auth}"
+    );
+}
+
+#[test]
+fn auto_mode_load_balance_clarity_in_overview_quota_and_narrow() {
+    use delegate_tui::data::parse_snapshot_json;
+
+    let raw = r#"{
+        "generatedAt": "2026-12-02T04:00:00Z",
+        "repos": [{"repo": "/home/dev/repo-alpha", "runs": []}],
+        "agyAccounts": {
+            "active": "alpha",
+            "mode": "auto",
+            "selected": "auto",
+            "liveDrifted": false,
+            "quotaAgeSeconds": 120,
+            "runningAgy": [
+                {"pid": 1001, "account": "beta", "run": "r-b1", "role": "write", "cmdline": "agy -p"},
+                {"pid": 1002, "account": "beta", "run": "r-b2", "role": "scout", "cmdline": "agy -p"},
+                {"pid": 1003, "account": "gamma", "run": "r-g1", "role": "review", "cmdline": "agy -p"}
+            ],
+            "autoSwitch": {
+                "enabled": true,
+                "mode": "auto",
+                "fiveHourMinPct": 20,
+                "weeklyMinPct": 10,
+                "refreshMinutes": 15,
+                "perRunReservePct": 5,
+                "loadBalanceFiveHourGapPct": 20,
+                "poolCurrent": {"gemini": "beta", "claude_gpt": "gamma"},
+                "poolSummary": {
+                    "gemini": {
+                        "pool": "gemini",
+                        "label": "Gemini",
+                        "current": "beta",
+                        "selected": "alpha",
+                        "tier": "green",
+                        "tierLabel": "绿",
+                        "wouldSwitch": true,
+                        "reason": "并发负载均衡：beta 绿档（在跑 2），分流至同档 alpha（在跑 0）"
+                    },
+                    "claude_gpt": {
+                        "pool": "claude_gpt",
+                        "label": "Claude/GPT",
+                        "current": "gamma",
+                        "selected": "alpha",
+                        "tier": "green",
+                        "tierLabel": "绿",
+                        "wouldSwitch": true,
+                        "reason": "并发负载均衡：gamma 绿档（在跑 1），分流至同档 alpha（在跑 0）"
+                    }
+                }
+            },
+            "accounts": [
+                {
+                    "id": "alpha",
+                    "email": "alpha@example.test",
+                    "active": true,
+                    "fileCount": 5,
+                    "quota": {
+                        "ok": true,
+                        "fetchedEpoch": 1796184000,
+                        "ageSeconds": 60,
+                        "entries": [
+                            {"pool": "Gemini", "window": "fiveHour", "remainingPct": 95.0, "resetInSeconds": 12000},
+                            {"pool": "Gemini", "window": "weekly", "remainingPct": 88.0, "resetInSeconds": 400000}
+                        ]
+                    }
+                },
+                {
+                    "id": "beta",
+                    "email": "beta@example.test",
+                    "active": false,
+                    "fileCount": 5,
+                    "quota": {
+                        "ok": true,
+                        "fetchedEpoch": 1796184000,
+                        "ageSeconds": 60,
+                        "entries": [
+                            {"pool": "Gemini", "window": "fiveHour", "remainingPct": 60.0, "resetInSeconds": 12000},
+                            {"pool": "Gemini", "window": "weekly", "remainingPct": 70.0, "resetInSeconds": 400000}
+                        ]
+                    }
+                },
+                {
+                    "id": "gamma",
+                    "email": "gamma@example.test",
+                    "active": false,
+                    "fileCount": 5,
+                    "quota": {
+                        "ok": true,
+                        "fetchedEpoch": 1796184000,
+                        "ageSeconds": 60,
+                        "entries": [
+                            {"pool": "Gemini", "window": "fiveHour", "remainingPct": 80.0, "resetInSeconds": 12000},
+                            {"pool": "Gemini", "window": "weekly", "remainingPct": 75.0, "resetInSeconds": 400000}
+                        ]
+                    }
+                },
+                {
+                    "id": "delta",
+                    "email": "delta@example.test",
+                    "active": false,
+                    "fileCount": 5,
+                    "quota": {
+                        "ok": false,
+                        "authFailedEpoch": 1796184000,
+                        "error": "401 Unauthorized"
+                    }
+                }
+            ]
+        },
+        "work": [],
+        "events": [],
+        "lane": {},
+        "dagQueue": [],
+        "merges": [],
+        "candidates": []
+    }"#;
+
+    let snap = parse_snapshot_json(raw, Some(Path::new("/home/dev")), None).unwrap();
+    assert_eq!(snap.agy_accounts.auto_switch.load_balance_five_hour_gap_pct, 20);
+    let mut app = App::new(
+        snap,
+        PathBuf::from("delegate"),
+        PathBuf::from("/home/dev/repo-alpha"),
+        5,
+    );
+    for id in ["alpha", "beta", "gamma", "delta"] {
+        app.revealed_accounts.insert(id.to_string());
+    }
+
+    // 1. Overview (`1 总览`): wide/medium expands running slot `beta` (池内·2进程), folds others
+    // under `同池:`, shows `auto 负载均衡`, and never says `实盘` or `备用`.
+    for (w, h) in [(160u16, 45u16), (120, 38)] {
+        let ov = render_to_string(&mut app, w, h);
+        assert_lines_fit_width(&ov, w as usize);
+        assert!(
+            ov.contains("auto 负载均衡"),
+            "overview {w}x{h} must highlight auto 负载均衡:\n{ov}"
+        );
+        assert!(
+            ov.contains("beta (beta@example.test) (池内·2进程)")
+                || ov.contains("● beta (beta@example.test) (池内·2进程)"),
+            "overview {w}x{h} should expand top running account beta:\n{ov}"
+        );
+        assert!(
+            ov.contains("同池:") && ov.contains("gamma 75%·跑1"),
+            "overview {w}x{h} should label folded accounts 同池: with running indicator:\n{ov}"
+        );
+        assert!(
+            !ov.contains("实盘") && !ov.contains("备用"),
+            "overview {w}x{h} in auto mode must not show 实盘/备用:\n{ov}"
+        );
+    }
+    let ov80 = render_to_string(&mut app, 80, 24);
+    assert_lines_fit_width(&ov80, 80);
+    assert!(
+        ov80.contains("auto 负载均衡")
+            && ov80.contains("● beta (beta@example.test) (池内·2进程)")
+            && ov80.contains("· alpha (alpha@example.test) (池内)"),
+        "narrow overview 80x24 should show auto 负载均衡 and per-account pool/running state:\n{ov80}"
+    );
+    assert!(
+        !ov80.contains("★ alpha") && !ov80.contains("实盘") && !ov80.contains("备用"),
+        "narrow overview 80x24 must not mark alpha as ★ active or say 实盘/备用:\n{ov80}"
+    );
+
+    // 2. Quota tab (`3 额度`): default `auto` row + list badges + detail pane across widths.
+    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    for (w, h) in [(160u16, 45u16), (120, 38)] {
+        let q = render_to_string(&mut app, w, h);
+        assert_lines_fit_width(&q, w as usize);
+        assert!(q.contains("● 跑2"), "list {w}x{h} should show ● 跑2 for beta:\n{q}");
+        assert!(q.contains("● 跑1"), "list {w}x{h} should show ● 跑1 for gamma:\n{q}");
+        assert!(q.contains("池内"), "list {w}x{h} should show 池内 for idle healthy alpha:\n{q}");
+        assert!(q.contains("⚠ 失效"), "list {w}x{h} should show ⚠ 失效 for delta:\n{q}");
+        assert!(
+            q.contains("模式：auto 多号并发负载均衡（3 号在池 · 在跑 3：beta 2, gamma 1）"),
+            "auto detail {w}x{h} missing mode/concurrency line:\n{q}"
+        );
+        assert!(
+            q.contains("策略：优先绿档且在跑最少号；同并发绿档 5h 差≥20% 选余量更高号")
+                && q.contains("粘原号"),
+            "auto detail {w}x{h} missing policy line with parsed 20%:\n{q}"
+        );
+        if w >= 160 {
+            assert!(
+                q.contains("策略：优先绿档且在跑最少号；同并发绿档 5h 差≥20% 选余量更高号；续作粘原号"),
+                "auto detail {w}x{h} should fit full policy line:\n{q}"
+            );
+        }
+        assert!(
+            q.contains("档位：绿 5h≥20% 且 7d≥10% · 写手预扣 5% · 刷新 ≥15m"),
+            "auto detail {w}x{h} missing tier threshold line:\n{q}"
+        );
+        assert!(
+            q.contains("Gemini：下次新会话 → alpha（绿档）"),
+            "auto detail {w}x{h} missing pool prediction:\n{q}"
+        );
+        assert!(
+            q.contains("手动 agy 默认号：alpha（与 auto 委派无关）"),
+            "auto detail {w}x{h} missing bottom manual default note:\n{q}"
+        );
+        assert!(
+            !q.contains("实盘") && !q.contains("当前指针") && !q.contains("备用"),
+            "quota {w}x{h} in auto mode must not show 实盘/当前指针/备用:\n{q}"
+        );
+    }
+
+    // Narrow 80x24 auto detail & account detail checks.
+    let q80_auto = render_to_string(&mut app, 80, 24);
+    assert_lines_fit_width(&q80_auto, 80);
+    assert!(
+        q80_auto.contains("auto 负载均衡") && q80_auto.contains("下次新会话"),
+        "narrow 80x24 auto detail should explain load-balance & next pick:\n{q80_auto}"
+    );
+    assert!(
+        !q80_auto.contains("实盘") && !q80_auto.contains("当前指针"),
+        "narrow 80x24 auto detail must not show 实盘/当前指针:\n{q80_auto}"
+    );
+
+    // Move selection to top (`alpha`, active=true, idle) -> title must not contain 实盘, meta notes 本机手动默认.
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    let q_alpha_160 = render_to_string(&mut app, 160, 45);
+    assert_lines_fit_width(&q_alpha_160, 160);
+    assert!(
+        q_alpha_160.contains("本机手动默认") && !q_alpha_160.contains("实盘"),
+        "alpha detail should mention 本机手动默认 quietly without 实盘:\n{q_alpha_160}"
+    );
+    let q_alpha_80 = render_to_string(&mut app, 80, 24);
+    assert_lines_fit_width(&q_alpha_80, 80);
+    assert!(
+        q_alpha_80.contains("· 池内") && !q_alpha_80.contains("实盘"),
+        "narrow alpha detail should show · 池内 without 实盘:\n{q_alpha_80}"
+    );
+
+    // Move selection down to `beta` (running 2) -> narrow badge shows `● 在跑2`.
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    let q_beta_80 = render_to_string(&mut app, 80, 24);
+    assert_lines_fit_width(&q_beta_80, 80);
+    assert!(
+        q_beta_80.contains("● 在跑2") && !q_beta_80.contains("实盘") && !q_beta_80.contains("备用"),
+        "narrow beta detail should show ● 在跑2:\n{q_beta_80}"
     );
 }

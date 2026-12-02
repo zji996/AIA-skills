@@ -4255,6 +4255,7 @@ fn snapshot_json_opts(
     let mut auto_switch_json = auto_cfg.to_json();
     auto_switch_json["enabled"] = json!(auto_mode);
     auto_switch_json["mode"] = json!(if auto_mode { "auto" } else { "fixed" });
+    auto_switch_json["loadBalanceFiveHourGapPct"] = json!(LOAD_BALANCE_FIVE_HOUR_GAP_PCT);
     auto_switch_json["poolCurrent"] = Value::Object(pool_cur_json);
     auto_switch_json["poolSummary"] = Value::Object(pool_summary_json);
     let selected_str: Option<String> = if auto_mode {
@@ -8335,11 +8336,11 @@ pub fn select_account_for_new_session_with_totals_in(
                 };
                 let reason = if prior_missing_model {
                     format!(
-                        "未知模型池：{from} 不含 {eff_model}，并发均衡改用非 0% 槽位 {alt}（在跑 {alt_running}，不改池指针）"
+                        "未知模型池：{from} 不含 {eff_model}，并发负载均衡分流至非 0% 槽位 {alt}（在跑 {alt_running}）"
                     )
                 } else {
                     format!(
-                        "未知模型池并发负载均衡：{from}（在跑 {base_running}），改用非 0% 槽位 {alt}（在跑 {alt_running}，不改池指针）"
+                        "未知模型池并发负载均衡：{from}（在跑 {base_running}），分流至非 0% 槽位 {alt}（在跑 {alt_running}）"
                     )
                 };
                 return AutoSwitchDecision {
@@ -8363,7 +8364,7 @@ pub fn select_account_for_new_session_with_totals_in(
             }
             if prior_missing_model {
                 let from = prior_ptr.unwrap_or_else(|| base.clone());
-                let reason = format!("未知模型池：{from} 不含 {eff_model}，改用 {base}（不改池指针）");
+                let reason = format!("未知模型池：{from} 不含 {eff_model}，分流至 {base}");
                 return AutoSwitchDecision {
                     selected_id: Some(base.clone()),
                     current_before: Some(from.clone()),
@@ -8389,7 +8390,7 @@ pub fn select_account_for_new_session_with_totals_in(
                 pool: None,
                 pointer_changed: false,
                 switched: None,
-                reason: "未知模型池，沿用活跃号（不改池指针）".to_string(),
+                reason: "未知模型池，沿用当前可用号".to_string(),
             };
         }
         if let Some(alt) = non_zero_alts.first().copied() {
@@ -8400,7 +8401,7 @@ pub fn select_account_for_new_session_with_totals_in(
             };
             let alt_running = running_of(alt);
             let reason = format!(
-                "未知模型池：{from} 不可用/存在 0% 池，改用 {alt}（在跑 {alt_running}，不改池指针）"
+                "未知模型池：{from} 不可用/存在 0% 池，分流至 {alt}（在跑 {alt_running}）"
             );
             return AutoSwitchDecision {
                 selected_id: Some(alt.clone()),
@@ -8565,7 +8566,7 @@ pub fn select_account_for_new_session_with_totals_in(
                 )
             } else {
                 format!(
-                    "并发负载均衡：{} {}档（在跑 {}，{}），改用同档 {}（在跑 {}，{}）",
+                    "并发负载均衡：{} {}档（在跑 {}，{}），分流至同档 {}（在跑 {}，{}）",
                     current_id,
                     cur_eval.tier.label_zh(),
                     cur_running,
@@ -12239,6 +12240,15 @@ fn format_pick_pool_eval_cell(pool_obj: &Value) -> String {
     }
 }
 
+fn format_pick_header_line(is_auto: bool, status_lbl: &str, active: &str, cache_info: &str) -> String {
+    let default_slot_part = if is_auto {
+        format!("手动 agy 默认号：{active}（auto 委派独立均衡）")
+    } else {
+        format!("手动默认号：{active}")
+    };
+    format!("模式：{status_lbl} · {default_slot_part} · 缓存：{cache_info}")
+}
+
 fn cmd_pick(args: &[String]) -> Res<i32> {
     let usage = "delegate agy account pick [--model <alias>] [--thinking <level>] [--json]";
     let (pos, flags, kv) =
@@ -12326,7 +12336,10 @@ fn cmd_pick(args: &[String]) -> Res<i32> {
     } else {
         format!("{cache_at}（{cache_age}）")
     };
-    println!("模式：{status_lbl} · 实盘号：{active} · 缓存：{cache_info}");
+    println!(
+        "{}",
+        format_pick_header_line(is_auto, &status_lbl, active, &cache_info)
+    );
 
     if let Some(raw_m) = model_input {
         let sel = report["selected"].as_str().unwrap_or("none");
@@ -12354,7 +12367,7 @@ fn cmd_pick(args: &[String]) -> Res<i32> {
         } else {
             for acct in accounts {
                 let id = s(acct, "id");
-                let mark = if b(acct, "active") { "*" } else { " " };
+                let mark = if !is_auto && b(acct, "active") { "*" } else { " " };
                 let health_tag = if b(acct, "healthy") {
                     String::new()
                 } else {
@@ -14237,6 +14250,31 @@ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSum
         assert_eq!(dec.pool, None);
         assert!(dec.switched.is_some());
         assert!(dec.reason.contains("未知模型池并发负载均衡"), "reason={}", dec.reason);
+        assert!(
+            !dec.reason.contains("不改池指针"),
+            "unknown-pool reason should avoid pointer jargon: {}",
+            dec.reason
+        );
+    }
+
+    #[test]
+    fn pick_header_and_snapshot_avoid_live_slot_jargon_and_expose_gap_pct() {
+        let auto_hdr = format_pick_header_line(true, "auto（多号并发负载均衡）", "alpha", "2m前");
+        assert!(
+            auto_hdr.contains("手动 agy 默认号：alpha（auto 委派独立均衡）"),
+            "auto_hdr={auto_hdr}"
+        );
+        assert!(!auto_hdr.contains("实盘"), "auto_hdr={auto_hdr}");
+
+        let fixed_hdr = format_pick_header_line(false, "固定号（alpha）", "alpha", "2m前");
+        assert!(fixed_hdr.contains("手动默认号：alpha"), "fixed_hdr={fixed_hdr}");
+        assert!(!fixed_hdr.contains("实盘"), "fixed_hdr={fixed_hdr}");
+
+        let snap = snapshot_json_opts(RunningAgyScanMode::Skip, None);
+        assert_eq!(
+            snap["autoSwitch"]["loadBalanceFiveHourGapPct"].as_f64(),
+            Some(LOAD_BALANCE_FIVE_HOUR_GAP_PCT)
+        );
     }
 
     #[test]

@@ -6885,7 +6885,7 @@ fn render_account_switch_modal(
     let iw = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     let target_desc = if target_id == "auto" {
-        "auto（按池自动选号，不改 ~/.gemini 实盘凭据）".to_string()
+        "auto（多号并发负载均衡，不改本机默认登录）".to_string()
     } else if target_email.is_empty() {
         target_id.to_string()
     } else {
@@ -6902,7 +6902,13 @@ fn render_account_switch_modal(
     lines.push(Line::raw(""));
 
     // Always manual switch (never auto-rotates); saves refresh token before atomic credential swap.
-    let note = if is_already_active {
+    let note = if target_id == "auto" {
+        if is_already_active {
+            "当前已处于 auto 多号并发负载均衡模式（不改本机默认登录）。"
+        } else {
+            "确认后切换委派选号为 auto 多号并发负载均衡（不改本机默认登录）。"
+        }
+    } else if is_already_active {
         "该账号已是当前活跃账号；确认后回存当前令牌。"
     } else {
         "确认后回存当前账号令牌，并切换本地 agy 凭据。"
