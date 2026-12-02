@@ -4359,7 +4359,14 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 let mut keep = if pulse::is_run_active_running_state(status) {
                     running += 1;
                     true
-                } else if pulse::is_run_queued_state(status) {
+                } else if is_status_queued_run(
+                    status,
+                    st,
+                    is_applied,
+                    is_cleaned,
+                    is_replied,
+                    is_work_closed,
+                ) {
                     queued += 1;
                     true
                 } else if eligible_for_overlay && active_claim.is_some() {
@@ -5277,6 +5284,19 @@ fn result_command(rest: &[String]) -> Res<i32> {
     Ok(0)
 }
 
+fn is_status_queued_run(
+    status: &Value,
+    st: &str,
+    is_applied: bool,
+    is_cleaned: bool,
+    is_replied: bool,
+    is_work_closed: bool,
+) -> bool {
+    pulse::is_run_queued_state(status)
+        && !(st == "blocked_mainline"
+            && (is_applied || is_cleaned || is_replied || is_work_closed))
+}
+
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let result = main_inner(&args);
@@ -5322,5 +5342,24 @@ mod check_in_tests {
             default_check_in_with(|k| (k == "ANTIGRAVITY_CONVERSATION_ID").then(|| "   ".into())),
             None
         );
+    }
+
+    #[test]
+    fn status_queued_filter_excludes_applied_cleaned_or_replied_blocked_mainline() {
+        let bm_live = json!({"run": "r-1", "state": "blocked_mainline", "mode": "write"});
+        let bm_applied = json!({"run": "r-2", "state": "blocked_mainline", "mode": "write", "applied": true});
+        let bm_cleaned = json!({"run": "r-3", "state": "blocked_mainline", "mode": "write", "cleaned": true});
+
+        // Unapplied, uncleaned blocked_mainline stays queued in `delegate status`.
+        assert!(is_status_queued_run(&bm_live, "blocked_mainline", false, false, false, false));
+
+        // Applied via status JSON or idx_meta appliedAt leaves queued/active table.
+        assert!(!is_status_queued_run(&bm_applied, "blocked_mainline", true, false, false, false));
+        assert!(!is_status_queued_run(&bm_live, "blocked_mainline", true, false, false, false));
+
+        // Cleaned, replied/superseded, or work-closed leaves queued/active table.
+        assert!(!is_status_queued_run(&bm_cleaned, "blocked_mainline", false, true, false, false));
+        assert!(!is_status_queued_run(&bm_live, "blocked_mainline", false, false, true, false));
+        assert!(!is_status_queued_run(&bm_live, "blocked_mainline", false, false, false, true));
     }
 }

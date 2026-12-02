@@ -586,7 +586,7 @@ pub fn overlay_live_status(
 /// crashed, or missing (when premerge is enabled), OR a `blocked_mainline` run whose source
 /// HEAD has advanced past its last checked commit.
 pub fn collect_stale_repo(run: &Path, status: &Value, repos_to_wake: &mut BTreeSet<PathBuf>) {
-    if b(status, "applied") {
+    if b(status, "applied") || !s(status, "appliedAt").trim().is_empty() || b(status, "cleaned") {
         return;
     }
     let st = s(status, "state");
@@ -2552,6 +2552,9 @@ fn process_one_run(
     managed: &[String],
     repo_cfg: &Value,
 ) -> Res<bool> {
+    if run.join(".applied").exists() || run.join(".applied-cleaned").exists() {
+        return Ok(false);
+    }
     if should_yield_to_apply(run, source_canon) {
         return Ok(false);
     }
@@ -3192,6 +3195,9 @@ fn process_mainline_blocked_run(
     source_head: &str,
     repo_cfg: &Value,
 ) -> Res<bool> {
+    if run.join(".applied").exists() || run.join(".applied-cleaned").exists() {
+        return Ok(false);
+    }
     if should_yield_to_apply(run, source_canon) {
         return Ok(false);
     }

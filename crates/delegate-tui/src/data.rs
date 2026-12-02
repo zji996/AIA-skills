@@ -1428,7 +1428,10 @@ fn parse_run_item(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let applied = v.get("applied").and_then(Value::as_bool).unwrap_or(false);
+    let applied = v.get("applied").and_then(Value::as_bool).unwrap_or(false)
+        || v.get("appliedAt")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
     let cleaned = v.get("cleaned").and_then(Value::as_bool).unwrap_or(false) || state == "cleaned";
     let scout_adopted_by = v
         .get("scoutAdoptedBy")
@@ -2173,7 +2176,16 @@ fn classify_group(
     has_queue: bool,
 ) -> GroupKind {
     match state {
-        "waiting" | "queued" | "blocked_mainline" => GroupKind::Queued,
+        "waiting" | "queued" => GroupKind::Queued,
+        "blocked_mainline" => {
+            if cleaned || superseded {
+                GroupKind::Collected
+            } else if applied {
+                GroupKind::MergedUncleaned
+            } else {
+                GroupKind::Queued
+            }
+        }
         "running" | "starting" | "scouting" => {
             if has_queue {
                 GroupKind::Queued
@@ -5647,5 +5659,117 @@ mod snapshot_tests {
             alerts.is_empty(),
             "superseded parent runs must not trigger fallback alerts: {alerts:?}"
         );
+    }
+
+    #[test]
+    fn classify_group_blocked_mainline_respects_applied_cleaned_and_superseded() {
+        // Real unapplied, uncleaned blocked_mainline remains Queued.
+        assert_eq!(
+            classify_group("blocked_mainline", "write", false, false, false, false, false, false, false),
+            GroupKind::Queued
+        );
+        // Applied but uncleaned -> MergedUncleaned (converged history, not Queued).
+        assert_eq!(
+            classify_group("blocked_mainline", "write", true, false, false, false, false, false, false),
+            GroupKind::MergedUncleaned
+        );
+        // Applied and cleaned -> Collected.
+        assert_eq!(
+            classify_group("blocked_mainline", "write", true, true, false, false, false, false, false),
+            GroupKind::Collected
+        );
+        // Cleaned only -> Collected.
+        assert_eq!(
+            classify_group("blocked_mainline", "write", false, true, false, false, false, false, false),
+            GroupKind::Collected
+        );
+        // Superseded -> Collected.
+        assert_eq!(
+            classify_group("blocked_mainline", "write", false, false, false, false, true, false, false),
+            GroupKind::Collected
+        );
+    }
+
+    #[test]
+    fn blocked_mainline_applied_and_cleaned_runs_leave_queued_and_active_table() {
+        let raw = r#"{
+            "schemaVersion": 1,
+            "seq": 1,
+            "generatedEpoch": 1796052900,
+            "repos": [{
+                "path": "/tmp/demo",
+                "runs": [
+                    {
+                        "run": "r-bm-applied-cleaned",
+                        "name": "bm-applied-cleaned",
+                        "state": "blocked_mainline",
+                        "mode": "write",
+                        "applied": true,
+                        "cleaned": true,
+                        "finishedAt": "2026-11-30T10:00:00Z"
+                    },
+                    {
+                        "run": "r-bm-applied-only",
+                        "name": "bm-applied-only",
+                        "state": "blocked_mainline",
+                        "mode": "write",
+                        "applied": true,
+                        "finishedAt": "2026-11-30T10:10:00Z"
+                    },
+                    {
+                        "run": "r-bm-applied-at-archive",
+                        "name": "bm-applied-at-archive",
+                        "state": "blocked_mainline",
+                        "mode": "write",
+                        "appliedAt": "2026-11-30T10:20:00Z",
+                        "finishedAt": "2026-11-30T10:15:00Z"
+                    },
+                    {
+                        "run": "r-bm-cleaned-only",
+                        "name": "bm-cleaned-only",
+                        "state": "blocked_mainline",
+                        "mode": "write",
+                        "cleaned": true,
+                        "finishedAt": "2026-11-30T10:30:00Z"
+                    },
+                    {
+                        "run": "r-bm-live",
+                        "name": "bm-live",
+                        "state": "blocked_mainline",
+                        "mode": "write",
+                        "finishedAt": "2026-11-30T10:40:00Z"
+                    }
+                ]
+            }],
+            "work": [],
+            "events": [],
+            "lane": {},
+            "dagQueue": [],
+            "merges": [],
+            "candidates": []
+        }"#;
+        let snap = parse_snapshot_json(raw, None, None).expect("snapshot parses");
+        let by_id: HashMap<&str, &RunItem> = snap.repos[0]
+            .runs
+            .iter()
+            .map(|r| (r.run.as_str(), r))
+            .collect();
+
+        assert_eq!(by_id["r-bm-applied-cleaned"].group, GroupKind::Collected);
+        assert_eq!(by_id["r-bm-applied-cleaned"].state_badge(), "已合入");
+        assert_eq!(by_id["r-bm-applied-only"].group, GroupKind::MergedUncleaned);
+        assert_eq!(by_id["r-bm-applied-only"].state_badge(), "已合入");
+        assert_eq!(by_id["r-bm-applied-at-archive"].group, GroupKind::MergedUncleaned);
+        assert_eq!(by_id["r-bm-applied-at-archive"].state_badge(), "已合入");
+        assert_eq!(by_id["r-bm-cleaned-only"].group, GroupKind::Collected);
+
+        // Unapplied real blocked_mainline remains Queued with 主干阻 badge.
+        assert_eq!(by_id["r-bm-live"].group, GroupKind::Queued);
+        assert_eq!(by_id["r-bm-live"].state_badge(), "主干阻");
+
+        // Effective pulse queued count only includes the single active unapplied blocked_mainline.
+        let pulse = snap.effective_pulse();
+        assert_eq!(pulse.queued_runs, 1);
+        assert_eq!(pulse.controller_pending, 0);
     }
 }

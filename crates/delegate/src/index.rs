@@ -687,7 +687,10 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
             let is_actionable_terminal = !is_live
                 && !is_adopted_scout
                 && !is_work_closed
-                && (st_str == "blocked_mainline"
+                && ((st_str == "blocked_mainline"
+                    && !is_applied
+                    && !is_cleaned
+                    && !is_superseded)
                     || crate::hook_check::is_run_pending_actionable(
                         st_str,
                         mode,

@@ -29,6 +29,7 @@ struct WatchState {
     command_remote_log: Option<FileFingerprint>,
     command_stderr_log: Option<FileFingerprint>,
     command: String,
+    command_hash: String,
     // Rate-limit stall reminders so we warn once per stall interval without spinning or killing.
     idle_warned_at: Option<Instant>,
     command_warned_at: Option<Instant>,
@@ -265,6 +266,39 @@ pub(crate) fn is_pure_wait_command(cmd: &str) -> bool {
     has_wait_core
 }
 
+/// Deterministic short SHA-256 hash (16 lowercase hex chars) of a full untruncated command.
+/// Attached as `cmdHash` on `bash` events so `LoopDetector` never collides on 180-char clipping
+/// or collapsed `node -e [inline script]` display strings.
+pub(crate) fn command_hash(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    crate::review::sha256_hex(trimmed.as_bytes())[..16].to_string()
+}
+
+/// Deterministic short SHA-256 hash (16 lowercase hex chars) of command output text so
+/// `LoopDetector` can distinguish successful commands whose outputs differ.
+pub(crate) fn output_hash(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    crate::review::sha256_hex(trimmed.as_bytes())[..16].to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopOutcome {
+    /// Ignored (disabled, empty key, or wait-exempt).
+    Ignored,
+    /// Command or outcome signature differed from previous, resetting streak to 1.
+    Reset,
+    /// Identical signature repeated, streak incremented below threshold.
+    Repeated,
+    /// Identical signature reached threshold; returns repeat count and resets streak to 0.
+    Triggered(usize),
+}
+
 /// Mechanical repetition detector (ADR 0120): only consecutive identical commands with identical
 /// outcomes count; edits/writes or changed arguments/outcomes reset the streak.
 /// Pure waiting/polling commands (`sleep`, `wait`, `tail` polling) are excluded for normal writers
@@ -292,17 +326,29 @@ impl LoopDetector {
         self.streak = 0;
     }
 
-    /// Record a completed bash command; returns `Some(count)` when the threshold is reached
-    /// and resets the streak so another `threshold` identical repeats are needed to trigger again.
-    fn record_bash(&mut self, cmd: &str, ok: bool, detail: &str) -> Option<usize> {
+    /// Record a completed bash command using `cmd_hash` (full untruncated command hash) when
+    /// available, falling back to `cmd.trim()`. Pure wait/poll detection always uses `cmd`.
+    fn record_bash_with_key(
+        &mut self,
+        cmd: &str,
+        cmd_hash: &str,
+        ok: bool,
+        detail: &str,
+    ) -> LoopOutcome {
+        let key = if !cmd_hash.trim().is_empty() {
+            cmd_hash.trim()
+        } else {
+            cmd.trim()
+        };
         if self.threshold == 0
-            || cmd.trim().is_empty()
+            || key.is_empty()
             || (!self.ignore_wait_exemption && is_pure_wait_command(cmd))
         {
-            return None;
+            return LoopOutcome::Ignored;
         }
-        let sig = (cmd.trim().to_string(), ok, detail.trim().to_string());
-        if self.last_sig.as_ref() == Some(&sig) {
+        let sig = (key.to_string(), ok, detail.trim().to_string());
+        let same_sig = self.last_sig.as_ref() == Some(&sig);
+        if same_sig {
             self.streak += 1;
         } else {
             self.last_sig = Some(sig);
@@ -311,10 +357,58 @@ impl LoopDetector {
         if self.streak >= self.threshold {
             let count = self.streak;
             self.streak = 0;
-            Some(count)
+            LoopOutcome::Triggered(count)
+        } else if same_sig {
+            LoopOutcome::Repeated
         } else {
+            LoopOutcome::Reset
+        }
+    }
+
+    /// Record a completed bash command; returns `Some(count)` when the threshold is reached
+    /// and resets the streak so another `threshold` identical repeats are needed to trigger again.
+    #[cfg(test)]
+    fn record_bash(&mut self, cmd: &str, ok: bool, detail: &str) -> Option<usize> {
+        match self.record_bash_with_key(cmd, "", ok, detail) {
+            LoopOutcome::Triggered(count) => Some(count),
+            _ => None,
+        }
+    }
+}
+
+fn clear_loop_warning_on_file_edit(loop_detector: &mut LoopDetector, run: &Path) {
+    loop_detector.reset();
+    clear_stall_warning_for_kind(run, "loop");
+}
+
+fn combine_loop_outcome_detail(err_detail: &str, out_hash: &str) -> String {
+    let err = err_detail.trim();
+    let out = out_hash.trim();
+    match (err.is_empty(), out.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => err.to_string(),
+        (true, false) => out.to_string(),
+        (false, false) => format!("{err}\n{out}"),
+    }
+}
+
+fn record_loop_bash_on_run(
+    loop_detector: &mut LoopDetector,
+    run: &Path,
+    cmd: &str,
+    cmd_hash: &str,
+    ok: bool,
+    err_detail: &str,
+    out_hash: &str,
+) -> Option<usize> {
+    let detail = combine_loop_outcome_detail(err_detail, out_hash);
+    match loop_detector.record_bash_with_key(cmd, cmd_hash, ok, &detail) {
+        LoopOutcome::Triggered(count) => Some(count),
+        LoopOutcome::Reset => {
+            clear_stall_warning_for_kind(run, "loop");
             None
         }
+        LoopOutcome::Repeated | LoopOutcome::Ignored => None,
     }
 }
 
@@ -1254,9 +1348,17 @@ fn filter_pi(v: &Value) -> Vec<Value> {
         "tool_execution_start" => {
             if tool == "bash" {
                 let cmd = s(arg, "command");
-                vec![
-                    json!({"e":"bash","cmd":if cmd.trim_start().starts_with("node -e"){"node -e [inline script]".into()}else{clip(cmd,180)}}),
-                ]
+                let display = if cmd.trim_start().starts_with("node -e") {
+                    "node -e [inline script]".into()
+                } else {
+                    clip(cmd, 180)
+                };
+                let hash = command_hash(cmd);
+                let mut ev = json!({"e":"bash","cmd":display});
+                if !hash.is_empty() {
+                    ev["cmdHash"] = json!(hash);
+                }
+                vec![ev]
             } else if ["read", "edit", "write"].contains(&tool) {
                 vec![json!({"e":tool,"path":s(arg,"path")})]
             } else {
@@ -1271,7 +1373,22 @@ fn filter_pi(v: &Value) -> Vec<Value> {
         "tool_execution_end" => {
             let mut out = vec![];
             if tool == "bash" {
-                out.push(json!({"e":"bash_done","ok":!b(v,"isError")}));
+                let text = v["result"]["content"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| s(x, "text"))
+                            .filter(|t| !t.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let out_hash = output_hash(&text);
+                let mut done_ev = json!({"e":"bash_done","ok":!b(v,"isError")});
+                if !out_hash.is_empty() {
+                    done_ev["outHash"] = json!(out_hash);
+                }
+                out.push(done_ev);
             }
             if b(v, "isError") {
                 let detail = v["result"]["content"]
@@ -2332,6 +2449,7 @@ pub fn run_agent_cancellable(
             command_remote_log: file_fingerprint(&run.join("remote-output.log")),
             command_stderr_log: file_fingerprint(&run.join("stderr.log")),
             command: String::new(),
+            command_hash: String::new(),
             idle_warned_at: None,
             command_warned_at: None,
         }),
@@ -2786,7 +2904,7 @@ pub fn run_agent_cancellable(
                     changed.notify_one();
                 }
             }
-            let mut bash_done_in_batch: Option<(String, bool)> = None;
+            let mut bash_done_in_batch: Option<(String, String, bool, String)> = None;
             let mut bash_err_in_batch = String::new();
             for mut item in items {
                 let kind = s(&item, "e").to_string();
@@ -2811,6 +2929,7 @@ pub fn run_agent_cancellable(
                             file_fingerprint(&run.join("remote-output.log"));
                         state.command_stderr_log = file_fingerprint(&run.join("stderr.log"));
                         state.command = s(&item, "cmd").to_string();
+                        state.command_hash = s(&item, "cmdHash").to_string();
                         if state.command_warned_at.take().is_some() {
                             clear_stall_warning_for_kind(run, "command");
                         }
@@ -2826,14 +2945,25 @@ pub fn run_agent_cancellable(
                         if !state.command.is_empty() {
                             item["cmd"] = json!(state.command.clone());
                         }
-                        bash_done_in_batch = Some((s(&item, "cmd").to_string(), b(&item, "ok")));
+                        let cmd_hash = if !s(&item, "cmdHash").is_empty() {
+                            s(&item, "cmdHash").to_string()
+                        } else {
+                            state.command_hash.clone()
+                        };
+                        let out_hash = s(&item, "outHash").to_string();
+                        bash_done_in_batch = Some((
+                            s(&item, "cmd").to_string(),
+                            cmd_hash,
+                            b(&item, "ok"),
+                            out_hash,
+                        ));
                     }
                     changed.notify_one();
                 }
-                if kind == "tool_error" && s(&item, "tool") == "bash" {
+                if kind == "tool_error" && matches!(s(&item, "tool"), "bash" | "run_command") {
                     bash_err_in_batch = s(&item, "detail").to_string();
                 } else if matches!(kind.as_str(), "edit" | "write") {
-                    loop_detector.reset();
+                    clear_loop_warning_on_file_edit(&mut loop_detector, run);
                 }
                 let _ = writeln!(log, "{item}");
                 let _ = log.flush();
@@ -2858,8 +2988,16 @@ pub fn run_agent_cancellable(
                     _ => {}
                 }
             }
-            if let Some((cmd, ok)) = bash_done_in_batch {
-                if let Some(count) = loop_detector.record_bash(&cmd, ok, &bash_err_in_batch) {
+            if let Some((cmd, cmd_hash, ok, out_hash)) = bash_done_in_batch {
+                if let Some(count) = record_loop_bash_on_run(
+                    &mut loop_detector,
+                    run,
+                    &cmd,
+                    &cmd_hash,
+                    ok,
+                    &bash_err_in_batch,
+                    &out_hash,
+                ) {
                     let at = iso();
                     let detail = format!(
                         "同一命令连续重复 {count} 次且结果相同：{}",
@@ -3433,6 +3571,226 @@ mod tests {
             d.record_bash("sleep 1 && cargo test", false, "fail"),
             Some(3)
         );
+    }
+
+    #[test]
+    fn loop_detector_full_command_hash_prevents_prefix_truncation_collision() {
+        // 1. Long agy commands sharing an identical >180-char prefix must NOT collide.
+        let shared_prefix = format!(
+            "python -c '{}'",
+            "import json, pathlib, sys; ".repeat(10)
+        );
+        assert!(shared_prefix.chars().count() > 180);
+        let mut agy_filter = crate::agy::Filter::default();
+        let mut detector = LoopDetector::new(3, false);
+        let mut last_display = String::new();
+        for i in 0..10 {
+            let full_cmd = format!("{shared_prefix} print('diag_{i}')");
+            let step = json!({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": i + 1,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {"parameters": {"CommandLine": full_cmd}}
+                }
+            });
+            let evs = agy_filter.events(&step);
+            assert_eq!(evs.len(), 2);
+            let display = s(&evs[0], "cmd").to_string();
+            let hash = s(&evs[0], "cmdHash").to_string();
+            if !last_display.is_empty() {
+                assert_eq!(display, last_display, "clipped display prefix should match");
+            }
+            last_display = display.clone();
+            assert!(!hash.is_empty());
+            assert_eq!(
+                detector.record_bash_with_key(&display, &hash, true, ""),
+                LoopOutcome::Reset,
+                "distinct full commands must reset streak despite identical clipped prefix"
+            );
+        }
+
+        // Identical full command repeated `threshold` times still triggers.
+        let repeat_cmd = format!("{shared_prefix} print('same')");
+        let repeat_hash = command_hash(&repeat_cmd);
+        let clipped = clip(&repeat_cmd, 180);
+        assert_eq!(
+            detector.record_bash_with_key(&clipped, &repeat_hash, true, ""),
+            LoopOutcome::Reset
+        );
+        assert_eq!(
+            detector.record_bash_with_key(&clipped, &repeat_hash, true, ""),
+            LoopOutcome::Repeated
+        );
+        assert_eq!(
+            detector.record_bash_with_key(&clipped, &repeat_hash, true, ""),
+            LoopOutcome::Triggered(3)
+        );
+
+        // 2. Pi `node -e` scripts collapsed to the same display string must NOT collide.
+        let mut pi_det = LoopDetector::new(3, false);
+        for i in 0..5 {
+            let start = filter_pi(&json!({
+                "type": "tool_execution_start",
+                "toolName": "bash",
+                "args": {"command": format!("node -e 'console.log({i})'")}
+            }));
+            assert_eq!(s(&start[0], "cmd"), "node -e [inline script]");
+            assert_eq!(
+                pi_det.record_bash_with_key(
+                    s(&start[0], "cmd"),
+                    s(&start[0], "cmdHash"),
+                    true,
+                    ""
+                ),
+                LoopOutcome::Reset
+            );
+        }
+
+        // 3. Pi `tool_execution_end` outHash distinguishes identical ok==true commands with different stdout.
+        let mut out_det = LoopDetector::new(3, false);
+        let cmd = "pytest tests/test_a.py";
+        let h = command_hash(cmd);
+        for i in 0..5 {
+            let end = filter_pi(&json!({
+                "type": "tool_execution_end",
+                "toolName": "bash",
+                "isError": false,
+                "result": {"content": [{"type": "text", "text": format!("passed {i}/5")}]}
+            }));
+            let out_hash = s(&end[0], "outHash");
+            assert!(!out_hash.is_empty());
+            assert_eq!(
+                out_det.record_bash_with_key(cmd, &h, true, out_hash),
+                LoopOutcome::Reset
+            );
+        }
+        // Identical command AND identical stdout still triggers.
+        let same_out = output_hash("passed 5/5");
+        assert_eq!(
+            out_det.record_bash_with_key(cmd, &h, true, &same_out),
+            LoopOutcome::Reset
+        );
+        assert_eq!(
+            out_det.record_bash_with_key(cmd, &h, true, &same_out),
+            LoopOutcome::Repeated
+        );
+        assert_eq!(
+            out_det.record_bash_with_key(cmd, &h, true, &same_out),
+            LoopOutcome::Triggered(3)
+        );
+    }
+
+    #[test]
+    fn loop_stall_warning_auto_clears_on_edit_write_and_new_command() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-loop-clear-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let warn_path = dir.join("stall-warning.json");
+
+        let write_loop_warn = || {
+            write_json(
+                &warn_path,
+                &json!({"kind": "loop", "cmd": "cargo test", "count": 3, "ok": false}),
+            )
+            .unwrap();
+        };
+
+        let mut d = LoopDetector::new(3, false);
+        let h_a = command_hash("cargo test --lib a");
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "cargo test --lib a", &h_a, false, "err", ""),
+            None
+        );
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "cargo test --lib a", &h_a, false, "err", ""),
+            None
+        );
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "cargo test --lib a", &h_a, false, "err", ""),
+            Some(3)
+        );
+        write_loop_warn();
+        assert!(warn_path.is_file());
+
+        // Repeating the exact same stuck command right after triggering must NOT clear the loop warning.
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "cargo test --lib a", &h_a, false, "err", ""),
+            None
+        );
+        assert!(
+            warn_path.is_file(),
+            "repeating the same stuck command must keep loop stall-warning"
+        );
+
+        // Pure wait command must NOT clear the loop warning.
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "sleep 5", &command_hash("sleep 5"), true, "", ""),
+            None
+        );
+        assert!(
+            warn_path.is_file(),
+            "wait-exempt command must keep loop stall-warning"
+        );
+
+        // File edit/write must reset detector and immediately clear `kind == "loop"` warning.
+        clear_loop_warning_on_file_edit(&mut d, &dir);
+        assert!(
+            !warn_path.exists(),
+            "edit/write must clear loop stall-warning.json"
+        );
+
+        // Re-trigger loop warning, then switch to a new command -> must auto-clear.
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "cargo test --lib a", &h_a, false, "err", ""),
+            None
+        );
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "cargo test --lib a", &h_a, false, "err", ""),
+            None
+        );
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "cargo test --lib a", &h_a, false, "err", ""),
+            Some(3)
+        );
+        write_loop_warn();
+        let h_b = command_hash("cargo test --lib b");
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "cargo test --lib b", &h_b, true, "", ""),
+            None
+        );
+        assert!(
+            !warn_path.exists(),
+            "switching to a different command must clear loop stall-warning.json"
+        );
+
+        // Non-loop warnings (e.g. `kind == "command"`) must NOT be removed by loop recovery.
+        write_json(
+            &warn_path,
+            &json!({"kind": "command", "cmd": "cargo build", "elapsedSeconds": 900}),
+        )
+        .unwrap();
+        clear_loop_warning_on_file_edit(&mut d, &dir);
+        assert!(
+            warn_path.is_file(),
+            "loop recovery must not clear non-loop stall warnings"
+        );
+        let h_c = command_hash("echo done");
+        assert_eq!(
+            record_loop_bash_on_run(&mut d, &dir, "echo done", &h_c, true, "", ""),
+            None
+        );
+        assert!(
+            warn_path.is_file(),
+            "new bash command must not clear kind==command stall warning"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

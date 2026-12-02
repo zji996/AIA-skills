@@ -357,9 +357,18 @@ pub fn is_run_active_running_state(st: &Value) -> bool {
 
 /// True when a run status JSON is queued/waiting (`waiting`, `queued`, `blocked_mainline`,
 /// or `running`/`starting` carrying queue metadata).
+/// Converged `blocked_mainline` runs (`applied`, `cleaned`, `superseded`, or `workClosedAt`)
+/// are excluded so applied/archived history never stays in the active queue.
 pub fn is_run_queued_state(st: &Value) -> bool {
     let state = s(st, "state");
-    matches!(state, "waiting" | "queued" | "blocked_mainline")
+    if state == "blocked_mainline" {
+        let is_applied = b(st, "applied") || !s(st, "appliedAt").trim().is_empty();
+        let is_cleaned = b(st, "cleaned");
+        let is_superseded = b(st, "superseded") || !s(st, "supersededBy").trim().is_empty();
+        let is_work_closed = !s(st, "workClosedAt").trim().is_empty();
+        return !(is_applied || is_cleaned || is_superseded || is_work_closed);
+    }
+    matches!(state, "waiting" | "queued")
         || (matches!(state, "running" | "starting") && run_has_queue(st))
 }
 
@@ -2219,5 +2228,71 @@ mod tests {
         assert!(!pulse_ok.p0_alert);
         assert!(!pulse_ok.quota_alert);
         assert!(alerts_ok.iter().all(|a| a.kind != "auth_failed"));
+    }
+
+    #[test]
+    fn blocked_mainline_applied_or_cleaned_excluded_from_queued_and_pulse() {
+        let now_ep = iso_epoch("2026-12-02T12:00:00Z").unwrap();
+        let active_bm = json!({
+            "run": "r-bm-active",
+            "name": "bm-active",
+            "state": "blocked_mainline",
+            "mode": "write"
+        });
+        let applied_bm = json!({
+            "run": "r-bm-applied",
+            "name": "bm-applied",
+            "state": "blocked_mainline",
+            "mode": "write",
+            "applied": true
+        });
+        let applied_at_bm = json!({
+            "run": "r-bm-applied-at",
+            "name": "bm-applied-at",
+            "state": "blocked_mainline",
+            "mode": "write",
+            "appliedAt": "2026-12-01T10:00:00Z"
+        });
+        let cleaned_bm = json!({
+            "run": "r-bm-cleaned",
+            "name": "bm-cleaned",
+            "state": "blocked_mainline",
+            "mode": "write",
+            "cleaned": true
+        });
+        let superseded_bm = json!({
+            "run": "r-bm-superseded",
+            "name": "bm-superseded",
+            "state": "blocked_mainline",
+            "mode": "write",
+            "supersededBy": "r-next"
+        });
+        let closed_bm = json!({
+            "run": "r-bm-closed",
+            "name": "bm-closed",
+            "state": "blocked_mainline",
+            "mode": "write",
+            "workClosedAt": "2026-12-01T12:00:00Z"
+        });
+
+        assert!(is_run_queued_state(&active_bm));
+        assert!(!is_run_queued_state(&applied_bm));
+        assert!(!is_run_queued_state(&applied_at_bm));
+        assert!(!is_run_queued_state(&cleaned_bm));
+        assert!(!is_run_queued_state(&superseded_bm));
+        assert!(!is_run_queued_state(&closed_bm));
+
+        let runs = vec![
+            active_bm,
+            applied_bm,
+            applied_at_bm,
+            cleaned_bm,
+            superseded_bm,
+            closed_bm,
+        ];
+        let refs: Vec<&Value> = runs.iter().collect();
+        let (pulse, _alerts) = compute_pulse_and_alerts(&refs, &[], &Value::Null, 0, now_ep);
+        assert_eq!(pulse.queued_runs, 1, "only unapplied/uncleaned blocked_mainline is queued");
+        assert_eq!(pulse.controller_pending, 0);
     }
 }

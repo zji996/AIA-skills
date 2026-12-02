@@ -1016,9 +1016,19 @@ pub fn next_step(
         return Some(format!("验收未完成（排队/基础设施）；重排：{script} reply {name} '<retry>' (no rework round)；或本地：DELEGATE_REMOTE=0 {script} reply {name} '<retry locally>'"));
     }
     match state {
-        "blocked_mainline" => Some(format!(
-            "主干阻塞（主干修复阻塞文件后自动重验；也可 {script} reply {name} '重跑'）"
-        )),
+        "blocked_mainline" => {
+            if is_applied_marker(run)
+                || !s(meta, "appliedAt").trim().is_empty()
+                || run.join(".applied-cleaned").exists()
+                || crate::archive::is_record(run)
+            {
+                None
+            } else {
+                Some(format!(
+                    "主干阻塞（主干修复阻塞文件后自动重验；也可 {script} reply {name} '重跑'）"
+                ))
+            }
+        }
         "rejected" if !sum["protectViolation"].is_null() => Some(format!(
             "protected paths were changed; review protectViolation, restore them, then {script} reply {name} '<what to fix>'"
         )),
@@ -3137,6 +3147,75 @@ mod agy_conversation_tests {
             .collect();
         let sup_cached = superseded_by_reply_cached(&cached_entries, &[]);
         assert_eq!(sup_cached, sup);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blocked_mainline_applied_or_cleaned_clears_next_hint_and_display_label() {
+        let tmp = std::env::temp_dir().join(format!(
+            "delegate-blocked-mainline-applied-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mk = |name: &str, applied: bool, cleaned: bool| -> PathBuf {
+            let d = tmp.join(name);
+            fs::create_dir_all(&d).unwrap();
+            let mut meta = json!({
+                "run": name,
+                "name": name,
+                "mode": "write",
+                "startedAt": "2026-12-01T10:00:00Z"
+            });
+            if applied {
+                meta["appliedAt"] = json!("2026-12-01T11:00:00Z");
+                write_json(d.join(".applied"), &json!({"at": "2026-12-01T11:00:00Z"})).unwrap();
+            }
+            if cleaned {
+                write(d.join(".applied-cleaned"), "1\n").unwrap();
+            }
+            write_json(d.join("meta.json"), &meta).unwrap();
+            write_json(
+                d.join("summary.json"),
+                &json!({"state": "blocked_mainline", "elapsedSeconds": 45}),
+            )
+            .unwrap();
+            write(d.join("exit_code"), "1\n").unwrap();
+            d
+        };
+
+        let live = mk("20261201-100000-bm-live", false, false);
+        let applied = mk("20261201-100100-bm-applied", true, false);
+        let applied_cleaned = mk("20261201-100200-bm-cleaned", true, true);
+
+        let st_live = status(&live);
+        let st_applied = status(&applied);
+        let st_cleaned = status(&applied_cleaned);
+
+        assert!(crate::pulse::is_run_queued_state(&st_live));
+        assert!(!crate::pulse::is_run_queued_state(&st_applied));
+        assert!(!crate::pulse::is_run_queued_state(&st_cleaned));
+
+        assert!(
+            s(&st_live, "next").contains("主干阻塞"),
+            "active blocked_mainline keeps next hint: {st_live}"
+        );
+        assert!(
+            s(&st_applied, "next").is_empty(),
+            "applied blocked_mainline must not suggest waiting for mainline rerun: {st_applied}"
+        );
+        assert!(
+            s(&st_cleaned, "next").is_empty(),
+            "cleaned blocked_mainline must not suggest waiting for mainline rerun: {st_cleaned}"
+        );
+
+        let line_live = crate::output::human_line_with_repo(&live, &st_live, false, None);
+        let line_applied = crate::output::human_line_with_repo(&applied, &st_applied, false, None);
+        assert!(line_live.contains("主干阻塞"), "{line_live}");
+        assert!(line_applied.contains("已合入"), "{line_applied}");
+        assert!(!line_applied.contains("主干阻塞"), "{line_applied}");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

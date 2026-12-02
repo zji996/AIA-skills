@@ -500,7 +500,12 @@ impl Filter {
         }
         if done {
             if self.commands.remove(&index) {
-                out.push(json!({"e":"bash_done","ok":!failed}));
+                let out_hash = extract_step_output_hash(u);
+                let mut done_ev = json!({"e":"bash_done","ok":!failed});
+                if !out_hash.is_empty() {
+                    done_ev["outHash"] = json!(out_hash);
+                }
+                out.push(done_ev);
             }
             if failed {
                 let detail = [s(u, "error"), s(&u["tool_info"], "error")]
@@ -533,6 +538,32 @@ fn param<'a>(params: &'a Value, keys: &[&str]) -> &'a str {
         .unwrap_or("")
 }
 
+fn extract_step_output_hash(u: &Value) -> String {
+    let tool_info = &u["tool_info"];
+    for candidate in [
+        &tool_info["output"],
+        &tool_info["stdout"],
+        &tool_info["result"],
+        &tool_info["response"],
+        &tool_info["Output"],
+        &tool_info["Stdout"],
+        &u["output"],
+        &u["stdout"],
+    ] {
+        if let Some(text) = candidate.as_str() {
+            if !text.trim().is_empty() {
+                return crate::agents::output_hash(text);
+            }
+        } else if candidate.is_object() || candidate.is_array() {
+            let rendered = candidate.to_string();
+            if !rendered.is_empty() && rendered != "{}" && rendered != "[]" {
+                return crate::agents::output_hash(&rendered);
+            }
+        }
+    }
+    String::new()
+}
+
 fn start_event(tool: &str, params: &Value) -> Value {
     let path = || {
         param(
@@ -544,11 +575,19 @@ fn start_event(tool: &str, params: &Value) -> Value {
     match tool {
         "run_command" => {
             let cmd = param(params, &["CommandLine", "Command", "command"]);
-            json!({"e":"bash","cmd":clip(cmd,180)})
+            let hash = crate::agents::command_hash(cmd);
+            let mut ev = json!({"e":"bash","cmd":clip(cmd,180)});
+            if !hash.is_empty() {
+                ev["cmdHash"] = json!(hash);
+            }
+            ev
         }
         "view_file" | "read_file" => json!({"e":"read","path":path()}),
         "write_to_file" | "write_file" | "create_file" => json!({"e":"write","path":path()}),
-        "replace_file_content" | "multi_replace_file_content" | "edit_file" => {
+        "replace_file_content"
+        | "multi_replace_file_content"
+        | "edit_file"
+        | "apply_patch" => {
             json!({"e":"edit","path":path()})
         }
         _ => {
@@ -648,7 +687,10 @@ mod tests {
         let mut f = Filter::default();
         let step = |state: &str| json!({"event":"step_update","step_update":{"step_index":2,"state":state,"step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"cat a.txt"}}}});
         let start = f.events(&step("ACTIVE"));
-        assert_eq!(start, [json!({"e":"bash","cmd":"cat a.txt"})]);
+        assert_eq!(
+            start,
+            [json!({"e":"bash","cmd":"cat a.txt","cmdHash":crate::agents::command_hash("cat a.txt")})]
+        );
         assert!(f.events(&step("ACTIVE")).is_empty());
         assert_eq!(f.events(&step("DONE")), [json!({"e":"bash_done","ok":true})]);
         let read = json!({"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"view_file","tool_info":{"parameters":{"AbsolutePath":"/r/x.rs"}}}});
@@ -853,5 +895,45 @@ mod tests {
             inherit_for_reply(true, &parent, &json!({"autoSwitch": {"weeklyMinPct": 10}})),
             json!({"autoSwitch": {"weeklyMinPct": 10}})
         );
+    }
+
+    #[test]
+    fn start_event_hashes_full_command_and_maps_all_file_edit_tools() {
+        let prefix = format!("python -c '{}'", "import os; ".repeat(20));
+        let cmd_a = format!("{prefix} print('step_a')");
+        let cmd_b = format!("{prefix} print('step_b')");
+        let ev_a = start_event("run_command", &json!({"CommandLine": cmd_a}));
+        let ev_b = start_event("run_command", &json!({"CommandLine": cmd_b}));
+        assert_eq!(
+            s(&ev_a, "cmd"),
+            s(&ev_b, "cmd"),
+            "display cmd is clipped to 180 chars so prefix matches"
+        );
+        assert_ne!(
+            s(&ev_a, "cmdHash"),
+            s(&ev_b, "cmdHash"),
+            "cmdHash must reflect full untruncated command"
+        );
+        assert!(!s(&ev_a, "cmdHash").is_empty());
+
+        for tool in ["write_to_file", "write_file", "create_file"] {
+            assert_eq!(
+                s(&start_event(tool, &json!({"Path": "/a.rs"})), "e"),
+                "write",
+                "{tool} must map to write"
+            );
+        }
+        for tool in [
+            "replace_file_content",
+            "multi_replace_file_content",
+            "edit_file",
+            "apply_patch",
+        ] {
+            assert_eq!(
+                s(&start_event(tool, &json!({"Path": "/a.rs"})), "e"),
+                "edit",
+                "{tool} must map to edit"
+            );
+        }
     }
 }

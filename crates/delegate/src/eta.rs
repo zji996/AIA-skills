@@ -1107,7 +1107,7 @@ fn detect_mainline_block_clusters_with_statuses(
 
     for run in run_dirs {
         if let Some(st) = precomputed_statuses.get(run) {
-            if b(st, "applied") {
+            if b(st, "applied") || !s(st, "appliedAt").trim().is_empty() || b(st, "cleaned") {
                 continue;
             }
             let st_str = s(st, "state");
@@ -1550,7 +1550,9 @@ fn estimate_run_inner(
 
     // 0. Done check: applied write run, stopped/cleaned run, adopted scout, replied question/error,
     //    or answered/delivered read-only run (without unanswered question).
-    let applied = b(status, "applied") || run.join(".applied").exists();
+    let applied = b(status, "applied")
+        || !s(status, "appliedAt").trim().is_empty()
+        || run.join(".applied").exists();
     let is_stopped_or_cleaned =
         matches!(state.as_str(), "stopped" | "cleaned") || b(status, "cleaned");
     let is_adopted_scout = !s(status, "scoutAdoptedBy").trim().is_empty()

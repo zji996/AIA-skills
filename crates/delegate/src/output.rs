@@ -369,8 +369,11 @@ pub fn human_line_with_repo(
     };
     let is_adopted_scout = !s(status, "scoutAdoptedBy").trim().is_empty() || b(status, "scoutAdopted");
     let is_work_closed = !s(status, "workClosedAt").trim().is_empty();
+    let is_applied = b(status, "applied") || !s(status, "appliedAt").trim().is_empty();
     let label = if is_adopted_scout {
         "地图已采用"
+    } else if state == "blocked_mainline" && is_applied {
+        "已合入"
     } else if b(status, "question")
         && s(status, "repliedAt").trim().is_empty()
         && !is_work_closed

@@ -5795,7 +5795,11 @@ pub fn card_command(args: &[String]) -> Res<i32> {
     let src = s(&meta["worktree"], "source");
     if !src.is_empty() {
         let src_path = Path::new(src);
-        if s(&sum, "state") == "blocked_mainline"
+        let is_applied_or_cleaned = run.join(".applied").exists()
+            || run.join(".applied-cleaned").exists()
+            || !s(&meta, "appliedAt").trim().is_empty();
+        if !is_applied_or_cleaned
+            && s(&sum, "state") == "blocked_mainline"
             && sum["mainlineBlock"].is_object()
             && n(&sum["mainlineBlock"], "rerunCount") == 0
         {

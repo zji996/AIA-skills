@@ -1026,7 +1026,13 @@ fn run_stage_label(run: &Path, meta: &Value, sum: &Value, st: &str) -> String {
             }
         }
         "rejected" => "已拒收".into(),
-        "blocked_mainline" => "主干阻塞".into(),
+        "blocked_mainline" => {
+            if run.join(".applied").exists() || !s(meta, "appliedAt").trim().is_empty() {
+                "已合入".into()
+            } else {
+                "主干阻塞".into()
+            }
+        }
         "timeout" | "stalled" | "failed" | "crashed" | "launch_failed" => "异常待处理".into(),
         _ => st.to_string(),
     }

@@ -1475,7 +1475,11 @@ pub fn state_label_full(
             _ => state,
         }
     };
-    if applied && matches!(state, "delivered" | "answered") && !question && !policy_refused {
+    if applied
+        && matches!(state, "delivered" | "answered" | "blocked_mainline")
+        && !question
+        && !policy_refused
+    {
         format!("{base}/已合入")
     } else {
         base.to_string()
