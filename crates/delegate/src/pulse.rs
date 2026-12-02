@@ -2133,7 +2133,7 @@ mod tests {
                     }
                 },
                 {
-                    "id": "guimondbuchinsky",
+                    "id": "orbit",
                     "active": false,
                     "quota": {
                         "ok": false,
@@ -2153,9 +2153,9 @@ mod tests {
         let status_line = format_status_quota_alert_line_from_snapshot(&agy_snap)
             .expect("status line must report auth_failed backup");
         assert!(
-            status_line.contains("guimondbuchinsky")
+            status_line.contains("orbit")
                 && status_line.contains("登录已失效")
-                && status_line.contains("delegate agy login guimondbuchinsky"),
+                && status_line.contains("delegate agy login orbit"),
             "unexpected status line: {status_line}"
         );
 
@@ -2169,10 +2169,10 @@ mod tests {
         assert_eq!(auth_alert.level, AlertLevel::P0);
         assert_eq!(auth_alert.target_tab, 3);
         assert!(
-            auth_alert.message.contains("guimondbuchinsky")
+            auth_alert.message.contains("orbit")
                 && auth_alert
                     .message
-                    .contains("delegate agy login guimondbuchinsky"),
+                    .contains("delegate agy login orbit"),
             "unexpected alert message: {}",
             auth_alert.message
         );

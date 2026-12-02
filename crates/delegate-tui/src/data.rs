@@ -5245,6 +5245,26 @@ pub fn parse_line_stats_json(raw: &str) -> Result<LineStatsSnapshot, String> {
                                 prod_allowance,
                             })
                         });
+                        let over_1500_count = r
+                            .get("over1500Count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let over_2500_count = r
+                            .get("over2500Count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let top_monolith = r
+                            .get("topMonoliths")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|m| {
+                                let mp = m.get("path")?.as_str()?.to_string();
+                                let ml = m.get("prodLines")?.as_u64()?;
+                                Some(MonolithFile {
+                                    path: mp,
+                                    prod_lines: ml,
+                                })
+                            });
                         Some(RepoTotalLines {
                             repo,
                             path,
@@ -5257,6 +5277,9 @@ pub fn parse_line_stats_json(raw: &str) -> Result<LineStatsSnapshot, String> {
                             },
                             prod_code: rprod,
                             size_budget,
+                            over_1500_count,
+                            over_2500_count,
+                            top_monolith,
                         })
                     })
                     .collect()

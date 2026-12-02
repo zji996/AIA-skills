@@ -130,39 +130,39 @@ fn parse_switch_agy_account_output_reports_running_processes_notice() {
 
 #[test]
 fn parse_switch_agy_host_login_output_handles_ok_bare_agy_and_untracked() {
-    let ok_json = r#"{"ok":true,"id":"danny","email":"danny@example.test","maskedEmail":"da***@example.test","installedFiles":3}"#;
+    let ok_json = r#"{"ok":true,"id":"nova","email":"nova@example.test","maskedEmail":"no***@example.test","installedFiles":3}"#;
     assert_eq!(
-        parse_switch_agy_host_login_output("danny", ok_json, "", true, Some(0)).unwrap(),
-        "主控登录已切至 danny（~/.gemini）"
+        parse_switch_agy_host_login_output("nova", ok_json, "", true, Some(0)).unwrap(),
+        "主控登录已切至 nova（~/.gemini）"
     );
 
-    let deferred_json = r#"{"ok":true,"deferred":true,"pendingHostLogin":"guimondbuchinsky","currentHost":"danny","runningAgy":[{"pid":1234}],"message":"已预约主控切换至 guimondbuchinsky（下次启动 agy 生效；当前主控仍为 danny）"}"#;
+    let deferred_json = r#"{"ok":true,"deferred":true,"pendingHostLogin":"orbit","currentHost":"nova","runningAgy":[{"pid":1234}],"message":"已预约主控切换至 orbit（下次启动 agy 生效；当前主控仍为 nova）"}"#;
     assert_eq!(
         parse_switch_agy_host_login_output(
-            "guimondbuchinsky",
+            "orbit",
             deferred_json,
             "",
             true,
             Some(0)
         )
         .unwrap(),
-        "已预约主控切换至 guimondbuchinsky（下次启动 agy 生效）"
+        "已预约主控切换至 orbit（下次启动 agy 生效）"
     );
 
-    let cleared_json = r#"{"ok":true,"clearedPending":true,"deferred":false,"id":"danny","currentHost":"danny","message":"danny 已是当前主控登录（已取消待切换预约）"}"#;
+    let cleared_json = r#"{"ok":true,"clearedPending":true,"deferred":false,"id":"nova","currentHost":"nova","message":"nova 已是当前主控登录（已取消待切换预约）"}"#;
     assert_eq!(
-        parse_switch_agy_host_login_output("danny", cleared_json, "", true, Some(0)).unwrap(),
+        parse_switch_agy_host_login_output("nova", cleared_json, "", true, Some(0)).unwrap(),
         "已取消待切换主控预约"
     );
 
     let bare_json = r#"{"ok":false,"error":"bare_agy_running","message":"本机 agy 正在运行：pid 1234（01:00 启动）。","runningAgy":[{"pid":1234}]}"#;
     let bare_err =
-        parse_switch_agy_host_login_output("danny", bare_json, "", false, Some(1)).unwrap_err();
+        parse_switch_agy_host_login_output("nova", bare_json, "", false, Some(1)).unwrap_err();
     assert!(bare_err.contains("pid 1234") && bare_err.contains("按 f"), "{bare_err}");
 
     let untracked_json = r#"{"ok":false,"error":"untracked_live_credentials","message":"untracked","liveEmail":"jzhou@example.test"}"#;
     let untracked_err =
-        parse_switch_agy_host_login_output("danny", untracked_json, "", false, Some(1))
+        parse_switch_agy_host_login_output("nova", untracked_json, "", false, Some(1))
             .unwrap_err();
     assert!(
         untracked_err.contains("jz***@example.test") && untracked_err.contains("未纳入号池"),
@@ -174,50 +174,50 @@ fn parse_switch_agy_host_login_output_handles_ok_bare_agy_and_untracked() {
 fn parse_agy_accounts_value_parses_live_slot_and_host_helpers() {
     let raw = r#"{
         "active": "alpha",
-        "liveSlot": "danny",
+        "liveSlot": "nova",
         "pendingHostLogin": "alpha",
-        "liveEmail": "danny@example.test",
+        "liveEmail": "nova@example.test",
         "runningAgy": [
             {"pid": 100, "run": "r-1", "account": "alpha", "cmdline": "agy -p"},
-            {"pid": 200, "account": "danny", "cmdline": "agy"}
+            {"pid": 200, "account": "nova", "cmdline": "agy"}
         ],
         "accounts": [
             {"id": "alpha", "email": "alpha@example.test", "active": true},
-            {"id": "danny", "email": "danny@example.test", "active": false}
+            {"id": "nova", "email": "nova@example.test", "active": false}
         ]
     }"#;
     let st = parse_agy_accounts_json(raw);
-    assert_eq!(st.live_slot.as_deref(), Some("danny"));
+    assert_eq!(st.live_slot.as_deref(), Some("nova"));
     assert_eq!(st.pending_host_login_slot(), Some("alpha"));
     assert!(st.is_pending_host_login("alpha"));
-    assert!(!st.is_pending_host_login("danny"));
-    assert_eq!(st.host_login_slot(), Some("danny"));
-    assert_eq!(st.host_login_display(), "danny");
-    assert!(st.is_host_login("danny"));
+    assert!(!st.is_pending_host_login("nova"));
+    assert_eq!(st.host_login_slot(), Some("nova"));
+    assert_eq!(st.host_login_display(), "nova");
+    assert!(st.is_host_login("nova"));
     assert!(!st.is_host_login("alpha"));
     assert_eq!(st.bare_running_agy_count(), 1);
     let mut revealed = std::collections::HashSet::new();
-    revealed.insert("danny".to_string());
+    revealed.insert("nova".to_string());
     revealed.insert("alpha".to_string());
-    assert_eq!(st.host_login_summary_for(&revealed), "danny→待切alpha");
+    assert_eq!(st.host_login_summary_for(&revealed), "nova→待切alpha");
 
     // pendingHostLogin equal to liveSlot normalizes to None.
-    let same_raw = r#"{"liveSlot":"danny","pendingHostLogin":"danny","accounts":[]}"#;
+    let same_raw = r#"{"liveSlot":"nova","pendingHostLogin":"nova","accounts":[]}"#;
     assert_eq!(parse_agy_accounts_json(same_raw).pending_host_login_slot(), None);
 
     // Fallback to case-insensitive liveEmail match when liveSlot is absent.
     let fallback_raw = r#"{
         "active": "alpha",
-        "liveEmail": "DANNY@example.test",
+        "liveEmail": "NOVA@example.test",
         "accounts": [
             {"id": "alpha", "email": "alpha@example.test", "active": true},
-            {"id": "danny", "email": "danny@example.test", "active": false}
+            {"id": "nova", "email": "nova@example.test", "active": false}
         ]
     }"#;
     let st_fb = parse_agy_accounts_json(fallback_raw);
     assert_eq!(st_fb.live_slot, None);
-    assert_eq!(st_fb.host_login_slot(), Some("danny"));
-    assert_eq!(st_fb.host_login_display(), "danny");
+    assert_eq!(st_fb.host_login_slot(), Some("nova"));
+    assert_eq!(st_fb.host_login_display(), "nova");
 
     // Untracked email falls back to masked email; empty falls back to 未登录.
     let untracked_raw = r#"{"liveEmail": "mystery@example.test", "accounts": []}"#;

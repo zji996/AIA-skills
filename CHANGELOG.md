@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `delegate`：原生融合 `iteration-speed` 的 `step` / `steps` / `gate` 子命令至 Rust 二进制（支持跨 worktree 内容哈希步骤缓存、门禁预算与 `wait4` CPU 回退检测、`.delegate.json` + `.iteration-speed.json` 双配置兼容），并在 `skills/iteration-speed/scripts/iteration-speed` 保留优先调用原生二进制、非 Linux 自动回退 Python 的薄垫片（W504）。
+- `delegate`：升级代码健康治理与审查卡体量棘轮——`delegate lines` 与 `delegate-tui` 体检里程碑由红色告警降级为中性提醒黄（`达体检线` / 建议 `delegate lines baseline`）、移除 `services/` 默认非生产排除盲区、缓存 v5 零额外 I/O 顺带产出全注册仓生产巨石（`>2.5k`/`>1.5k`）、7 日热度排序与基线子系统净增 Top 5 并在总览代码区附单行紧凑巨石索引；`card.rs` 改用 `lines::prod_code_lines` 彻底消除补内联 `#[cfg(test)]` 误报，落地零配置生产文件增量棘轮（`1,500/+100`、`2,500/+60`）与单测试函数棘轮（`150/+40`，支持独立 `test_fn_size` 开关），并完成历史测试夹具与文档的账号名/主机名开源脱敏。
+
 - `delegate-tui`：拆薄 `crates/delegate-tui/src/ui.rs`（8,027 行降至 1,328 行）为 `ui_work.rs`、`ui_events.rs`、`ui_modals.rs`、`ui_compute.rs` 并将额度格式化 helper 归入 `ui_quota.rs`，外提 `app.rs` / `data.rs` 内联单测至 `app_tests.rs` / `data_tests.rs`（零视觉与行为变化），同时补齐根目录 `.iteration-speed.json` 的 `size` 生产代码量基线与 10% 余量配置。
 - `delegate`：拆薄 `crates/delegate/src/work.rs`（17.7k 行）与 `crates/delegate/src/agy_accounts.rs`（18.0k 行）两大巨石文件为高内聚目录模块 `src/work/`（15 个非测试子模块均 `< 1,500` 行 + 外提 `tests.rs`）与 `src/agy_accounts/`（12 个非测试子模块均 `< 1,700` 行 + 外提 `tests.rs`），完整保持 `crate::work::*` 与 `crate::agy_accounts::*` 对外导出及 CLI/JSON 契约不变，并同步修正 `completion.rs` 中因 W495 新增 `--cancel-pending`/`--apply-pending` 导致的陈旧补全单测断言。
 

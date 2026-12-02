@@ -38,6 +38,7 @@ const BUILTIN_RULE_IDS: &[&str] = &[
     "secret_internal",
     "large_deletion",
     "size_budget",
+    "test_fn_size",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -93,7 +94,11 @@ pub struct CustomRiskRule {
 pub struct SizeBudgetRule {
     pub paths: Vec<String>,
     pub max_lines: Option<usize>,
+    pub min_growth_lines: Option<usize>,
+    pub monolith_lines: Option<usize>,
+    pub monolith_min_growth_lines: Option<usize>,
     pub max_test_fn_lines: Option<usize>,
+    pub min_test_fn_growth_lines: Option<usize>,
     pub max_tokens: Option<usize>,
     pub label: Option<String>,
 }
@@ -103,6 +108,7 @@ pub struct RiskConfig {
     pub disabled: BTreeSet<String>,
     pub large_deletion_lines: usize,
     pub size_budgets: Vec<SizeBudgetRule>,
+    pub prod_lines: crate::lines::ProdLinesConfig,
     pub extra: Vec<CustomRiskRule>,
 }
 
@@ -112,6 +118,7 @@ impl Default for RiskConfig {
             disabled: BTreeSet::new(),
             large_deletion_lines: DEFAULT_LARGE_DELETION_LINES,
             size_budgets: Vec::new(),
+            prod_lines: crate::lines::ProdLinesConfig::default(),
             extra: Vec::new(),
         }
     }
@@ -381,7 +388,11 @@ fn parse_risk_config(val: &Value) -> RiskConfig {
                 cfg.size_budgets.push(SizeBudgetRule {
                     paths,
                     max_lines,
+                    min_growth_lines: None,
+                    monolith_lines: None,
+                    monolith_min_growth_lines: None,
                     max_test_fn_lines,
+                    min_test_fn_growth_lines: None,
                     max_tokens,
                     label,
                 });
@@ -2596,55 +2607,99 @@ fn matches_path_list(patterns: &[String], path: &str) -> Option<bool> {
     matched.then_some(exact)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LineLimitSpec {
+    max_lines: usize,
+    min_growth: usize,
+    monolith_lines: Option<usize>,
+    monolith_min_growth: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TestFnLimitSpec {
+    max_lines: usize,
+    min_growth: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 struct EffectiveSizeLimits {
-    max_lines: Option<usize>,
-    max_test_fn_lines: Option<usize>,
+    line_limit: Option<LineLimitSpec>,
+    test_fn_limit: Option<TestFnLimitSpec>,
     max_tokens: Option<usize>,
     label: Option<String>,
 }
 
+/// Zero-config incremental ratchet defaults for production files (`1,500` prod lines with
+/// `>= +100` growth deadband; `> 2,500` monolith tightened to `>= +60` at Medium severity) and
+/// individual test functions (`150` lines with `>= +40` growth deadband).
+/// Repo-explicit `riskRules.sizeBudgets` rules appended after this take precedence.
+pub fn default_size_budget_rules() -> Vec<SizeBudgetRule> {
+    vec![SizeBudgetRule {
+        paths: vec!["**/*".into()],
+        max_lines: Some(crate::lines::RATCHET_PROD_LINE_LIMIT as usize),
+        min_growth_lines: Some(100),
+        monolith_lines: Some(crate::lines::MONOLITH_PROD_LINE_LIMIT as usize),
+        monolith_min_growth_lines: Some(60),
+        max_test_fn_lines: Some(150),
+        min_test_fn_growth_lines: Some(40),
+        max_tokens: None,
+        label: None,
+    }]
+}
+
 fn resolve_size_limits(path: &str, rules: &[SizeBudgetRule]) -> EffectiveSizeLimits {
-    let mut max_lines: Option<(bool, usize)> = None;
-    let mut max_test_fn_lines: Option<(bool, usize)> = None;
+    let mut line_limit: Option<(bool, LineLimitSpec)> = None;
+    let mut test_fn_limit: Option<(bool, TestFnLimitSpec)> = None;
     let mut max_tokens: Option<(bool, usize)> = None;
     let mut label: Option<(bool, String)> = None;
 
-    let apply = |slot: &mut Option<(bool, usize)>, exact: bool, val: usize| match *slot {
-        None => *slot = Some((exact, val)),
-        Some((prev_exact, _)) => {
-            if exact || !prev_exact {
-                *slot = Some((exact, val));
-            }
-        }
-    };
-
-    for rule in rules {
-        if let Some(exact) = matches_path_list(&rule.paths, path) {
-            if let Some(v) = rule.max_lines {
-                apply(&mut max_lines, exact, v);
-            }
-            if let Some(v) = rule.max_test_fn_lines {
-                apply(&mut max_test_fn_lines, exact, v);
-            }
-            if let Some(v) = rule.max_tokens {
-                apply(&mut max_tokens, exact, v);
-            }
-            if let Some(ref lbl) = rule.label {
-                match &label {
-                    None => label = Some((exact, lbl.clone())),
-                    Some((prev_exact, _)) if exact || !*prev_exact => {
-                        label = Some((exact, lbl.clone()));
-                    }
-                    _ => {}
+    fn apply_opt<T>(slot: &mut Option<(bool, T)>, exact: bool, val: T) {
+        match slot {
+            None => *slot = Some((exact, val)),
+            Some((prev_exact, _)) => {
+                if exact || !*prev_exact {
+                    *slot = Some((exact, val));
                 }
             }
         }
     }
 
+    for rule in rules {
+        if let Some(exact) = matches_path_list(&rule.paths, path) {
+            if let Some(v) = rule.max_lines {
+                apply_opt(
+                    &mut line_limit,
+                    exact,
+                    LineLimitSpec {
+                        max_lines: v,
+                        min_growth: rule.min_growth_lines.unwrap_or(1).max(1),
+                        monolith_lines: rule.monolith_lines,
+                        monolith_min_growth: rule.monolith_min_growth_lines,
+                    },
+                );
+            }
+            if let Some(v) = rule.max_test_fn_lines {
+                apply_opt(
+                    &mut test_fn_limit,
+                    exact,
+                    TestFnLimitSpec {
+                        max_lines: v,
+                        min_growth: rule.min_test_fn_growth_lines.unwrap_or(1).max(1),
+                    },
+                );
+            }
+            if let Some(v) = rule.max_tokens {
+                apply_opt(&mut max_tokens, exact, v);
+            }
+            if let Some(ref lbl) = rule.label {
+                apply_opt(&mut label, exact, lbl.clone());
+            }
+        }
+    }
+
     EffectiveSizeLimits {
-        max_lines: max_lines.map(|(_, v)| v),
-        max_test_fn_lines: max_test_fn_lines.map(|(_, v)| v),
+        line_limit: line_limit.map(|(_, v)| v),
+        test_fn_limit: test_fn_limit.map(|(_, v)| v),
         max_tokens: max_tokens.map(|(_, v)| v),
         label: label.map(|(_, v)| v),
     }
@@ -2664,14 +2719,22 @@ pub fn load_repo_governance_size_budgets(repo_root: &Path) -> Vec<SizeBudgetRule
         SizeBudgetRule {
             paths: vec!["AGENTS.md".into(), "CLAUDE.md".into()],
             max_lines: None,
+            min_growth_lines: None,
+            monolith_lines: None,
+            monolith_min_growth_lines: None,
             max_test_fn_lines: None,
+            min_test_fn_growth_lines: None,
             max_tokens: Some(5000),
             label: None,
         },
         SizeBudgetRule {
             paths: vec!["docs/current.md".into()],
             max_lines: None,
+            min_growth_lines: None,
+            monolith_lines: None,
+            monolith_min_growth_lines: None,
             max_test_fn_lines: None,
+            min_test_fn_growth_lines: None,
             max_tokens: Some(2500),
             label: None,
         },
@@ -2691,7 +2754,11 @@ pub fn load_repo_governance_size_budgets(repo_root: &Path) -> Vec<SizeBudgetRule
             rules.push(SizeBudgetRule {
                 paths: vec![pat.clone()],
                 max_lines: None,
+                min_growth_lines: None,
+                monolith_lines: None,
+                monolith_min_growth_lines: None,
                 max_test_fn_lines: None,
+                min_test_fn_growth_lines: None,
                 max_tokens: Some(limit),
                 label: None,
             });
@@ -2864,15 +2931,34 @@ fn reconstruct_new_file_text(file: &DiffFile) -> String {
     out
 }
 
+fn supports_test_fn_span_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".rs")
+        || lower.ends_with(".py")
+        || lower.ends_with(".go")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+}
+
 /// Detect size-budget threshold crossings or further growth on touched files.
 /// Only files touched in `files` are checked; already-over files that are untouched or did not grow
-/// are never flagged.
+/// (or grew below the ratchet deadband) are never flagged.
+/// Production file line checks count production code lines via `lines::prod_code_lines` so adding
+/// inline `#[cfg(test)]` tests never triggers a size alert.
 pub fn detect_size_budget_risks(
     files: &[DiffFile],
     risk_cfg: &RiskConfig,
     snapshots: &BTreeMap<String, (Option<String>, Option<String>)>,
 ) -> Vec<RiskItem> {
-    if risk_cfg.disabled.contains("size_budget") || risk_cfg.size_budgets.is_empty() {
+    let check_size = !risk_cfg.disabled.contains("size_budget");
+    let check_test_fn = !risk_cfg.disabled.contains("test_fn_size");
+    if (!check_size && !check_test_fn) || risk_cfg.size_budgets.is_empty() {
         return Vec::new();
     }
     let mut items = Vec::new();
@@ -2886,10 +2972,9 @@ pub fn detect_size_budget_risks(
             continue;
         }
         let limits = resolve_size_limits(&file.path, &risk_cfg.size_budgets);
-        if limits.max_lines.is_none()
-            && limits.max_test_fn_lines.is_none()
-            && limits.max_tokens.is_none()
-        {
+        let need_size = check_size && (limits.line_limit.is_some() || limits.max_tokens.is_some());
+        let need_test_fn = check_test_fn && limits.test_fn_limit.is_some();
+        if !need_size && !need_test_fn {
             continue;
         }
 
@@ -2911,162 +2996,209 @@ pub fn detect_size_budget_risks(
             .map(|l| format!("{l}："))
             .unwrap_or_default();
 
-        if let Some(limit) = limits.max_lines {
-            let before_lines = before_owned.lines().count();
-            let after_lines = after_owned.lines().count();
-            if after_lines > limit {
-                if before_lines <= limit {
-                    let reason = if file.is_new || before_lines == 0 {
-                        format!("{label_prefix}新增文件行数超过阈值（{after_lines} 行，阈值 {limit}）")
+        if check_size {
+            if let Some(spec) = limits.line_limit {
+                if let Some(after_lines) = crate::lines::prod_code_lines(
+                    &file.path,
+                    &after_owned,
+                    &risk_cfg.prod_lines,
+                ) {
+                    let before_lines = if file.is_new || before_owned.is_empty() {
+                        0
                     } else {
-                        format!("{label_prefix}本改动使文件行数跨过阈值（{before_lines}→{after_lines} 行，阈值 {limit}）")
+                        let before_path = file.rename_from.as_deref().unwrap_or(&file.path);
+                        crate::lines::prod_code_lines(
+                            before_path,
+                            &before_owned,
+                            &risk_cfg.prod_lines,
+                        )
+                        .unwrap_or(0)
                     };
-                    items.push(RiskItem {
-                        severity: Severity::Medium,
-                        file: file.path.clone(),
-                        line: first_line,
-                        rule_id: "size_budget".into(),
-                        category: "体量".into(),
-                        source: "规则".into(),
-                        reason,
-                        hunk_index: first_hunk,
-                        file_level: false,
-                        verdict_file: None,
-                    });
-                } else if after_lines > before_lines {
-                    items.push(RiskItem {
-                        severity: Severity::Low,
-                        file: file.path.clone(),
-                        line: first_line,
-                        rule_id: "size_budget".into(),
-                        category: "体量".into(),
-                        source: "规则".into(),
-                        reason: format!(
-                            "{label_prefix}文件已超行数阈值且本改动继续增长（{before_lines}→{after_lines} 行，阈值 {limit}）"
-                        ),
-                        hunk_index: first_hunk,
-                        file_level: false,
-                        verdict_file: None,
-                    });
+                    let limit = spec.max_lines;
+                    if after_lines > limit {
+                        if before_lines <= limit {
+                            let reason = if file.is_new || before_lines == 0 {
+                                format!(
+                                    "{label_prefix}新增生产文件行数超过阈值（{after_lines} 行，阈值 {limit}）"
+                                )
+                            } else {
+                                format!(
+                                    "{label_prefix}本改动使生产文件行数跨过阈值（{before_lines}→{after_lines} 行，阈值 {limit}）"
+                                )
+                            };
+                            items.push(RiskItem {
+                                severity: Severity::Medium,
+                                file: file.path.clone(),
+                                line: first_line,
+                                rule_id: "size_budget".into(),
+                                category: "体量".into(),
+                                source: "规则".into(),
+                                reason,
+                                hunk_index: first_hunk,
+                                file_level: false,
+                                verdict_file: None,
+                            });
+                        } else {
+                            let delta = after_lines.saturating_sub(before_lines);
+                            let (is_monolith, required_growth, severity) =
+                                match (spec.monolith_lines, spec.monolith_min_growth) {
+                                    (Some(mono_lim), Some(mono_growth))
+                                        if before_lines > mono_lim || after_lines > mono_lim =>
+                                    {
+                                        (true, mono_growth.max(1), Severity::Medium)
+                                    }
+                                    _ => (false, spec.min_growth.max(1), Severity::Low),
+                                };
+                            if delta >= required_growth {
+                                let reason = if is_monolith {
+                                    format!(
+                                        "{label_prefix}巨石文件生产代码继续增长（{before_lines}→{after_lines} 行，+{delta}，阈值 {limit}）"
+                                    )
+                                } else {
+                                    format!(
+                                        "{label_prefix}生产文件已超行数阈值且本改动继续增长（{before_lines}→{after_lines} 行，+{delta}，阈值 {limit}）"
+                                    )
+                                };
+                                items.push(RiskItem {
+                                    severity,
+                                    file: file.path.clone(),
+                                    line: first_line,
+                                    rule_id: "size_budget".into(),
+                                    category: "体量".into(),
+                                    source: "规则".into(),
+                                    reason,
+                                    hunk_index: first_hunk,
+                                    file_level: false,
+                                    verdict_file: None,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        if let Some(limit) = limits.max_tokens {
-            let before_toks = estimate_tokens(&before_owned);
-            let after_toks = estimate_tokens(&after_owned);
-            if after_toks > limit {
-                if before_toks <= limit {
-                    let reason = if file.is_new || before_toks == 0 {
-                        format!("{label_prefix}新增文件估算 token 超过预算（~{after_toks} tokens，阈值 {limit}）")
-                    } else {
-                        format!("{label_prefix}本改动使估算 token 跨过预算（~{before_toks}→~{after_toks} tokens，阈值 {limit}）")
-                    };
-                    items.push(RiskItem {
-                        severity: Severity::Medium,
-                        file: file.path.clone(),
-                        line: first_line,
-                        rule_id: "size_budget".into(),
-                        category: "体量".into(),
-                        source: "规则".into(),
-                        reason,
-                        hunk_index: first_hunk,
-                        file_level: false,
-                        verdict_file: None,
-                    });
-                } else if after_toks > before_toks {
-                    items.push(RiskItem {
-                        severity: Severity::Low,
-                        file: file.path.clone(),
-                        line: first_line,
-                        rule_id: "size_budget".into(),
-                        category: "体量".into(),
-                        source: "规则".into(),
-                        reason: format!(
-                            "{label_prefix}估算 token 已超预算且本改动继续增长（~{before_toks}→~{after_toks} tokens，阈值 {limit}）"
-                        ),
-                        hunk_index: first_hunk,
-                        file_level: false,
-                        verdict_file: None,
-                    });
-                }
-            }
-        }
-
-        if let Some(limit) = limits.max_test_fn_lines {
-            let before_spans = extract_test_fn_spans(&file.path, &before_owned);
-            let after_spans = extract_test_fn_spans(&file.path, &after_owned);
-            let mut before_map: BTreeMap<String, usize> = BTreeMap::new();
-            for (name, _, len) in before_spans {
-                before_map
-                    .entry(name)
-                    .and_modify(|cur| *cur = (*cur).max(len))
-                    .or_insert(len);
-            }
-            for (name, start_line, after_len) in after_spans {
-                if after_len <= limit {
-                    continue;
-                }
-                let end_line = start_line + after_len.saturating_sub(1);
-                let hunk_idx = file
-                    .hunks
-                    .iter()
-                    .position(|h| {
-                        let hs = h.new_start.max(1);
-                        let he = hs + h.new_count.max(1);
-                        hs <= end_line && he >= start_line
-                    })
-                    .or(first_hunk);
-                match before_map.get(&name).copied() {
-                    None => {
+        if check_size {
+            if let Some(limit) = limits.max_tokens {
+                let before_toks = estimate_tokens(&before_owned);
+                let after_toks = estimate_tokens(&after_owned);
+                if after_toks > limit {
+                    if before_toks <= limit {
+                        let reason = if file.is_new || before_toks == 0 {
+                            format!("{label_prefix}新增文件估算 token 超过预算（~{after_toks} tokens，阈值 {limit}）")
+                        } else {
+                            format!("{label_prefix}本改动使估算 token 跨过预算（~{before_toks}→~{after_toks} tokens，阈值 {limit}）")
+                        };
                         items.push(RiskItem {
                             severity: Severity::Medium,
                             file: file.path.clone(),
-                            line: start_line,
+                            line: first_line,
                             rule_id: "size_budget".into(),
                             category: "体量".into(),
                             source: "规则".into(),
-                            reason: format!(
-                                "新增测试函数 {name} 超过行数阈值（{after_len} 行，阈值 {limit}）"
-                            ),
-                            hunk_index: hunk_idx,
+                            reason,
+                            hunk_index: first_hunk,
                             file_level: false,
                             verdict_file: None,
                         });
-                    }
-                    Some(b_len) if b_len <= limit => {
-                        items.push(RiskItem {
-                            severity: Severity::Medium,
-                            file: file.path.clone(),
-                            line: start_line,
-                            rule_id: "size_budget".into(),
-                            category: "体量".into(),
-                            source: "规则".into(),
-                            reason: format!(
-                                "本改动使测试函数 {name} 跨过行数阈值（{b_len}→{after_len} 行，阈值 {limit}）"
-                            ),
-                            hunk_index: hunk_idx,
-                            file_level: false,
-                            verdict_file: None,
-                        });
-                    }
-                    Some(b_len) if after_len > b_len => {
+                    } else if after_toks > before_toks {
                         items.push(RiskItem {
                             severity: Severity::Low,
                             file: file.path.clone(),
-                            line: start_line,
+                            line: first_line,
                             rule_id: "size_budget".into(),
                             category: "体量".into(),
                             source: "规则".into(),
                             reason: format!(
-                                "测试函数 {name} 已超行数阈值且本改动继续增长（{b_len}→{after_len} 行，阈值 {limit}）"
+                                "{label_prefix}估算 token 已超预算且本改动继续增长（~{before_toks}→~{after_toks} tokens，阈值 {limit}）"
                             ),
-                            hunk_index: hunk_idx,
+                            hunk_index: first_hunk,
                             file_level: false,
                             verdict_file: None,
                         });
                     }
-                    Some(_) => {}
+                }
+            }
+        }
+
+        if check_test_fn {
+            if let Some(spec) = limits.test_fn_limit {
+                let limit = spec.max_lines;
+                let min_growth = spec.min_growth.max(1);
+                let before_spans = extract_test_fn_spans(&file.path, &before_owned);
+                let after_spans = extract_test_fn_spans(&file.path, &after_owned);
+                let mut before_map: BTreeMap<String, usize> = BTreeMap::new();
+                for (name, _, len) in before_spans {
+                    before_map
+                        .entry(name)
+                        .and_modify(|cur| *cur = (*cur).max(len))
+                        .or_insert(len);
+                }
+                for (name, start_line, after_len) in after_spans {
+                    if after_len <= limit {
+                        continue;
+                    }
+                    let end_line = start_line + after_len.saturating_sub(1);
+                    let hunk_idx = file
+                        .hunks
+                        .iter()
+                        .position(|h| {
+                            let hs = h.new_start.max(1);
+                            let he = hs + h.new_count.max(1);
+                            hs <= end_line && he >= start_line
+                        })
+                        .or(first_hunk);
+                    match before_map.get(&name).copied() {
+                        None => {
+                            items.push(RiskItem {
+                                severity: Severity::Medium,
+                                file: file.path.clone(),
+                                line: start_line,
+                                rule_id: "size_budget".into(),
+                                category: "体量".into(),
+                                source: "规则".into(),
+                                reason: format!(
+                                    "新增测试函数 {name} 超过行数阈值（{after_len} 行，阈值 {limit}）"
+                                ),
+                                hunk_index: hunk_idx,
+                                file_level: false,
+                                verdict_file: None,
+                            });
+                        }
+                        Some(b_len) if b_len <= limit => {
+                            items.push(RiskItem {
+                                severity: Severity::Medium,
+                                file: file.path.clone(),
+                                line: start_line,
+                                rule_id: "size_budget".into(),
+                                category: "体量".into(),
+                                source: "规则".into(),
+                                reason: format!(
+                                    "本改动使测试函数 {name} 跨过行数阈值（{b_len}→{after_len} 行，阈值 {limit}）"
+                                ),
+                                hunk_index: hunk_idx,
+                                file_level: false,
+                                verdict_file: None,
+                            });
+                        }
+                        Some(b_len) if after_len.saturating_sub(b_len) >= min_growth => {
+                            items.push(RiskItem {
+                                severity: Severity::Low,
+                                file: file.path.clone(),
+                                line: start_line,
+                                rule_id: "size_budget".into(),
+                                category: "体量".into(),
+                                source: "规则".into(),
+                                reason: format!(
+                                    "测试函数 {name} 已超行数阈值且本改动继续增长（{b_len}→{after_len} 行，阈值 {limit}）"
+                                ),
+                                hunk_index: hunk_idx,
+                                file_level: false,
+                                verdict_file: None,
+                            });
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }
@@ -3090,7 +3222,9 @@ fn collect_size_snapshots(
     tree_refs: Option<&(PathBuf, String, String)>,
 ) -> BTreeMap<String, (Option<String>, Option<String>)> {
     let mut out = BTreeMap::new();
-    if risk_cfg.disabled.contains("size_budget") || risk_cfg.size_budgets.is_empty() {
+    let check_size = !risk_cfg.disabled.contains("size_budget");
+    let check_test_fn = !risk_cfg.disabled.contains("test_fn_size");
+    if (!check_size && !check_test_fn) || risk_cfg.size_budgets.is_empty() {
         return out;
     }
     let Some((top, before_ref, after_ref)) = tree_refs else {
@@ -3105,10 +3239,15 @@ fn collect_size_snapshots(
             continue;
         }
         let limits = resolve_size_limits(&file.path, &risk_cfg.size_budgets);
-        if limits.max_lines.is_none()
-            && limits.max_test_fn_lines.is_none()
-            && limits.max_tokens.is_none()
-        {
+        let need_lines = check_size
+            && limits.line_limit.is_some()
+            && !crate::lines::is_excluded(&file.path, &[])
+            && crate::lines::is_prod_code_path(&file.path, &risk_cfg.prod_lines);
+        let need_tokens = check_size && limits.max_tokens.is_some();
+        let need_test_fn = check_test_fn
+            && limits.test_fn_limit.is_some()
+            && supports_test_fn_span_path(&file.path);
+        if !need_lines && !need_tokens && !need_test_fn {
             continue;
         }
         let before = if file.is_new {
@@ -4154,11 +4293,15 @@ fn load_effective_configs(
     } else {
         RiskConfig::default()
     };
+    let mut combined = default_size_budget_rules();
     if !top_str.is_empty() {
-        let mut combined = load_repo_governance_size_budgets(Path::new(top_str));
-        combined.extend(risk_cfg.size_budgets);
-        risk_cfg.size_budgets = combined;
+        combined.extend(load_repo_governance_size_budgets(Path::new(top_str)));
+        if let Ok(line_cfg) = crate::lines::load_repo_line_stats_config(Path::new(top_str)) {
+            risk_cfg.prod_lines = line_cfg.prod;
+        }
     }
+    combined.extend(risk_cfg.size_budgets);
+    risk_cfg.size_budgets = combined;
 
     let repo_generated_paths = repo_cfg
         .as_ref()
@@ -5947,7 +6090,11 @@ mod tests {
             &RiskConfig::default(),
         );
         let ids: BTreeSet<&str> = risks.iter().map(|r| r.rule_id.as_str()).collect();
-        for expected in BUILTIN_RULE_IDS.iter().copied().filter(|id| *id != "size_budget") {
+        for expected in BUILTIN_RULE_IDS
+            .iter()
+            .copied()
+            .filter(|id| !matches!(*id, "size_budget" | "test_fn_size"))
+        {
             assert!(ids.contains(expected), "missing rule {expected}, got {ids:?}");
         }
     }
@@ -6537,6 +6684,161 @@ fn crossed_fn() {
         assert_eq!(test_fn_risks.len(), 1, "{test_fn_risks:?}");
         assert!(test_fn_risks[0].reason.contains("crossed_fn"));
         assert_eq!(test_fn_risks[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn zero_config_size_ratchet_ignores_inline_tests_and_small_edits_and_enforces_thresholds() {
+        assert!(validate_risk_rules(Some(&json!({
+            "disable": ["test_fn_size"]
+        })))
+        .is_ok());
+
+        let make_diff = |path: &str, is_new: bool| -> DiffFile {
+            DiffFile {
+                path: path.into(),
+                header_lines: vec![],
+                hunks: vec![DiffHunk {
+                    header: "@@ -1,2 +1,3 @@".into(),
+                    old_start: 1,
+                    old_count: 2,
+                    new_start: 1,
+                    new_count: 3,
+                    lines: vec![DiffLine {
+                        kind: DiffLineKind::Add,
+                        old_line: None,
+                        new_line: Some(2),
+                        text: "added".into(),
+                    }],
+                    added: 1,
+                    deleted: 0,
+                }],
+                is_new,
+                is_deleted: false,
+                is_binary: false,
+                is_rename: false,
+                is_copy: false,
+                rename_from: None,
+                similarity: None,
+                added: 1,
+                deleted: 0,
+            }
+        };
+
+        let prod_lines = |n: usize| "pub fn f() {}\n".repeat(n);
+        let with_inline_tests = |prod_n: usize, test_n: usize| {
+            let mut s = prod_lines(prod_n);
+            s.push_str("#[cfg(test)]\nmod tests {\n");
+            s.push_str(&"    fn helper() {}\n".repeat(test_n));
+            s.push_str("}\n");
+            s
+        };
+        let make_test_fn = |name: &str, body_lines: usize| {
+            let mut s = format!("#[test]\nfn {name}() {{\n");
+            for i in 0..body_lines {
+                s.push_str(&format!("    let v{i} = {i};\n"));
+            }
+            s.push_str("}\n");
+            s
+        };
+
+        let (_, _, _, cfg, _) = load_effective_configs(&json!({}));
+        let files = vec![
+            make_diff("crates/a/src/new_big.rs", true),
+            make_diff("crates/a/src/crossed.rs", false),
+            make_diff("crates/a/src/inline_only.rs", false),
+            make_diff("crates/a/src/small_edit.rs", false),
+            make_diff("crates/a/src/big_growth.rs", false),
+            make_diff("crates/a/src/mono_small.rs", false),
+            make_diff("crates/a/src/mono_big.rs", false),
+            make_diff("crates/a/tests/pure_test.rs", false),
+        ];
+
+        let mut snaps = BTreeMap::new();
+        // 1. New prod file > 1,500 -> Medium
+        snaps.insert("crates/a/src/new_big.rs".into(), (Some(String::new()), Some(prod_lines(1501))));
+        // 2. Existing prod file crosses 1,490 -> 1,505 -> Medium
+        snaps.insert(
+            "crates/a/src/crossed.rs".into(),
+            (Some(prod_lines(1490)), Some(prod_lines(1505))),
+        );
+        // 3. Existing 1,600 prod lines + adding 300 inline #[cfg(test)] lines -> SILENT (prod delta = 0)
+        snaps.insert(
+            "crates/a/src/inline_only.rs".into(),
+            (Some(prod_lines(1600)), Some(with_inline_tests(1600, 300))),
+        );
+        // 4. Existing 1,600 -> 1,699 (+99 < 100 deadband) -> SILENT
+        snaps.insert(
+            "crates/a/src/small_edit.rs".into(),
+            (Some(prod_lines(1600)), Some(prod_lines(1699))),
+        );
+        // 5. Existing 1,600 -> 1,700 (+100 >= 100, <= 2,500) -> Low
+        snaps.insert(
+            "crates/a/src/big_growth.rs".into(),
+            (Some(prod_lines(1600)), Some(prod_lines(1700))),
+        );
+        // 6. Existing monolith 2,600 -> 2,659 (+59 < 60) -> SILENT
+        snaps.insert(
+            "crates/a/src/mono_small.rs".into(),
+            (Some(prod_lines(2600)), Some(prod_lines(2659))),
+        );
+        // 7. Existing monolith 2,600 -> 2,660 (+60 >= 60) -> Medium
+        snaps.insert(
+            "crates/a/src/mono_big.rs".into(),
+            (Some(prod_lines(2600)), Some(prod_lines(2660))),
+        );
+        // 8. Pure test file: file-level prod lines skipped, but single test fn ratchet (150/+40) applies!
+        let before_tf = format!(
+            "{}\n{}\n",
+            make_test_fn("already_huge_small_edit", 160), // 162 lines
+            make_test_fn("already_huge_big_growth", 160), // 162 lines
+        );
+        let after_tf = format!(
+            "{}\n{}\n{}\n",
+            make_test_fn("already_huge_small_edit", 199), // +39 < 40 -> SILENT
+            make_test_fn("already_huge_big_growth", 200), // +40 >= 40 -> Low
+            make_test_fn("brand_new_huge_test", 155),     // new > 150 -> Medium
+        );
+        snaps.insert(
+            "crates/a/tests/pure_test.rs".into(),
+            (Some(before_tf), Some(after_tf)),
+        );
+
+        let risks = detect_size_budget_risks(&files, &cfg, &snaps);
+        let find = |path: &str| risks.iter().find(|r| r.file == path);
+
+        assert_eq!(find("crates/a/src/new_big.rs").expect("new_big").severity, Severity::Medium);
+        assert_eq!(find("crates/a/src/crossed.rs").expect("crossed").severity, Severity::Medium);
+        assert!(find("crates/a/src/inline_only.rs").is_none(), "inline #[cfg(test)] must never trigger");
+        assert!(find("crates/a/src/small_edit.rs").is_none(), "+99 must be silent");
+        assert_eq!(find("crates/a/src/big_growth.rs").expect("big_growth").severity, Severity::Low);
+        assert!(find("crates/a/src/mono_small.rs").is_none(), "monolith +59 must be silent");
+        assert_eq!(find("crates/a/src/mono_big.rs").expect("mono_big").severity, Severity::Medium);
+
+        let tf_risks: Vec<&RiskItem> = risks
+            .iter()
+            .filter(|r| r.file == "crates/a/tests/pure_test.rs")
+            .collect();
+        assert_eq!(tf_risks.len(), 2, "{tf_risks:?}");
+        assert!(tf_risks.iter().any(|r| r.reason.contains("already_huge_big_growth") && r.severity == Severity::Low));
+        assert!(tf_risks.iter().any(|r| r.reason.contains("brand_new_huge_test") && r.severity == Severity::Medium));
+        assert!(!tf_risks.iter().any(|r| r.reason.contains("already_huge_small_edit")));
+
+        // Independent disable switches:
+        // a) Disable only `test_fn_size`: file size risks remain, test fn risks suppressed.
+        let (_, _, _, cfg_no_tf, _) = load_effective_configs(&json!({
+            "riskRules": {"disable": ["test_fn_size"]}
+        }));
+        let r_no_tf = detect_size_budget_risks(&files, &cfg_no_tf, &snaps);
+        assert!(r_no_tf.iter().any(|r| r.file == "crates/a/src/new_big.rs"));
+        assert!(!r_no_tf.iter().any(|r| r.file == "crates/a/tests/pure_test.rs"));
+
+        // b) Disable only `size_budget`: file size risks suppressed, test fn risks remain.
+        let (_, _, _, cfg_no_sz, _) = load_effective_configs(&json!({
+            "riskRules": {"disable": ["size_budget"]}
+        }));
+        let r_no_sz = detect_size_budget_risks(&files, &cfg_no_sz, &snaps);
+        assert!(!r_no_sz.iter().any(|r| r.file == "crates/a/src/new_big.rs"));
+        assert!(r_no_sz.iter().any(|r| r.file == "crates/a/tests/pure_test.rs"));
     }
 
     #[test]

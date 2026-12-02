@@ -8509,7 +8509,7 @@ mod tests {
                         "ok": true,
                         "entries": []
                     },
-                    "guimondbuchinsky": {
+                    "orbit": {
                         "fetchedAt": "",
                         "fetchedEpoch": 0,
                         "ok": false,
@@ -8554,13 +8554,13 @@ mod tests {
         let agy_item = out1
             .items
             .iter()
-            .find(|i| i.target_id == "agy:guimondbuchinsky")
+            .find(|i| i.target_id == "agy:orbit")
             .expect("agy auth_failed item expected");
         assert_eq!(agy_item.category, "auth_failed");
         let agy_reason = agy_item.format_block_reason(0, HookFormat::Claude);
         assert!(
-            agy_reason.contains("guimondbuchinsky")
-                && agy_reason.contains("delegate agy login guimondbuchinsky"),
+            agy_reason.contains("orbit")
+                && agy_reason.contains("delegate agy login orbit"),
             "unexpected agy block reason: {agy_reason}"
         );
         let colab_item = out1
@@ -8579,14 +8579,14 @@ mod tests {
         //    authFailedEpoch, while `hook pending` still shows it until resolved.
         let mut remind_map = load_auth_remind(&state);
         remind_map
-            .entry(format!("agy:guimondbuchinsky:{auth_ep}"))
+            .entry(format!("agy:orbit:{auth_ep}"))
             .or_default()
             .insert("ctrl-auth-1".to_string(), now);
         save_auth_remind(&state, &remind_map, now);
 
         let out2 = evaluate_core(&state, &cache, &payload, &cwd, now + 30, EvalMode::Check);
         assert!(
-            !out2.items.iter().any(|i| i.target_id == "agy:guimondbuchinsky"),
+            !out2.items.iter().any(|i| i.target_id == "agy:orbit"),
             "already-reminded auth_failed must be deduplicated in EvalMode::Check"
         );
         let out_pending =
@@ -8595,12 +8595,12 @@ mod tests {
             out_pending
                 .items
                 .iter()
-                .any(|i| i.target_id == "agy:guimondbuchinsky"),
+                .any(|i| i.target_id == "agy:orbit"),
             "unresolved auth_failed must stay visible in EvalMode::Pending"
         );
 
         // 3. Clearing authFailedEpoch (re-login) removes items from BOTH Check and Pending and prunes remind file.
-        crate::agy_accounts::clear_slot_auth_failed_in(&state, "guimondbuchinsky").unwrap();
+        crate::agy_accounts::clear_slot_auth_failed_in(&state, "orbit").unwrap();
         write_json(
             cache.join("colab-status.json"),
             &json!({

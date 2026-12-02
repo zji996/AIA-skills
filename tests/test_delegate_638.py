@@ -915,23 +915,23 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             "cat > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" <<'EOF'\n"
             "{\n"
             "  \"auth_method\": \"consumer\",\n"
-            "  \"id_token_email\": \"danny@example.test\",\n"
+            "  \"id_token_email\": \"nova@example.test\",\n"
             "  \"token\": {\n"
-            "    \"access_token\": \"DANNY-ACC-SECRET\",\n"
-            "    \"refresh_token\": \"DANNY-REF-SECRET\",\n"
+            "    \"access_token\": \"NOVA-ACC-SECRET\",\n"
+            "    \"refresh_token\": \"NOVA-REF-SECRET\",\n"
             "    \"expires_in\": 3599,\n"
             "    \"expiry\": \"2026-11-28T05:00:00Z\",\n"
             "    \"token_type\": \"Bearer\"\n"
             "  }\n"
             "}\n"
             "EOF\n"
-            "printf 'scope-danny' > \"$HOME/.config/antigravity/credential-user-scope\"\n"
+            "printf 'scope-nova' > \"$HOME/.config/antigravity/credential-user-scope\"\n"
             "sleep 0.6\n",
             encoding="utf-8",
         )
         fake_agy.chmod(0o755)
 
-        res = self.run_cli("agy", "login", "danny", "--agy-bin", str(fake_agy))
+        res = self.run_cli("agy", "login", "nova", "--agy-bin", str(fake_agy))
         self.assertEqual(res.returncode, 0, res.stderr)
 
         hint = "已登录，按两次 Ctrl+D 退出 agy 即保存"
@@ -940,26 +940,26 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
             1,
             f"expected login hint exactly once in stderr, got:\n{res.stderr}",
         )
-        self.assertIn("danny", res.stdout)
-        self.assertIn("da***@example.test", res.stdout)
+        self.assertIn("nova", res.stdout)
+        self.assertIn("no***@example.test", res.stdout)
         self.assertIn("2 份凭据", res.stdout)
         self.assertIn("其他机器跑 lan-agent-sync", res.stdout)
         # Tokens must never leak to stdout or stderr
-        self.assertNotIn("DANNY-ACC-SECRET", res.stdout + res.stderr)
-        self.assertNotIn("DANNY-REF-SECRET", res.stdout + res.stderr)
+        self.assertNotIn("NOVA-ACC-SECRET", res.stdout + res.stderr)
+        self.assertNotIn("NOVA-REF-SECRET", res.stdout + res.stderr)
 
         # Saved in pool slot AND installed into local ~/.gemini, while accounts.json active stays null
-        slot = self.home / ".config/delegate/agy-accounts/danny"
+        slot = self.home / ".config/delegate/agy-accounts/nova"
         self.assertTrue((slot / "antigravity-cli-oauth-token").is_file())
         self.assertTrue((slot / "credential-user-scope").is_file())
         self.assertFalse((slot / "oauth_creds.json").exists())
         self.assertEqual(stat.S_IMODE((slot / "antigravity-cli-oauth-token").stat().st_mode), 0o600)
         live_tok = self.home / ".gemini/antigravity-cli/antigravity-oauth-token"
         self.assertTrue(live_tok.is_file())
-        self.assertEqual(json.loads(live_tok.read_text())["id_token_email"], "danny@example.test")
+        self.assertEqual(json.loads(live_tok.read_text())["id_token_email"], "nova@example.test")
         state = json.loads((self.home / ".config/delegate/agy-accounts/accounts.json").read_text())
-        self.assertEqual(state["accounts"]["danny"]["email"], "danny@example.test")
-        self.assertEqual(state["accounts"]["danny"]["loginGen"], 1)
+        self.assertEqual(state["accounts"]["nova"]["email"], "nova@example.test")
+        self.assertEqual(state["accounts"]["nova"]["loginGen"], 1)
         self.assertIsNone(state["active"])
 
     def test_login_blocks_bare_agy_allows_overlay_and_force_overrides(self):

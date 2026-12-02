@@ -44,9 +44,14 @@ const TEST_GLOBS: &[&str] = &[
 
 const DAY_SECS: i64 = 86_400;
 const SEVEN_DAYS_SECS: i64 = 7 * DAY_SECS;
-const CACHE_VERSION: u64 = 4;
+const CACHE_VERSION: u64 = 5;
 const MAX_DAILY_TOTAL_POINTS: usize = 90;
 const MINUS_SIGN: char = '\u{2212}'; // U+2212 '−'
+pub(crate) const RATCHET_PROD_LINE_LIMIT: u64 = 1_500;
+pub(crate) const MONOLITH_PROD_LINE_LIMIT: u64 = 2_500;
+const TOP_MONOLITHS_LIMIT: usize = 10;
+const TOP_HOTSPOTS_LIMIT: usize = 5;
+const MAX_CACHED_RECENT_TOUCHES: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineCategory {
@@ -331,6 +336,189 @@ fn upsert_daily_total(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileLineEntry {
+    pub path: String,
+    pub prod_lines: u64,
+}
+
+impl FileLineEntry {
+    fn to_json(&self) -> Value {
+        json!({
+            "path": self.path,
+            "prodLines": self.prod_lines,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            path: v.get("path")?.as_str()?.to_string(),
+            prod_lines: v.get("prodLines")?.as_u64()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotspotEntry {
+    pub path: String,
+    pub prod_lines: u64,
+    pub recent_commits: u32,
+    pub score: u64,
+}
+
+impl HotspotEntry {
+    fn to_json(&self) -> Value {
+        json!({
+            "path": self.path,
+            "prodLines": self.prod_lines,
+            "recentCommits": self.recent_commits,
+            "score": self.score,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        let prod_lines = v.get("prodLines")?.as_u64()?;
+        let recent_commits = v.get("recentCommits")?.as_u64()? as u32;
+        let score = v
+            .get("score")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| prod_lines.saturating_mul(u64::from(recent_commits)));
+        Some(Self {
+            path: v.get("path")?.as_str()?.to_string(),
+            prod_lines,
+            recent_commits,
+            score,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoHealthStats {
+    pub over_1500_count: u64,
+    pub over_2500_count: u64,
+    pub top_monoliths: Vec<FileLineEntry>,
+    pub top_hotspots: Vec<HotspotEntry>,
+}
+
+impl RepoHealthStats {
+    fn to_json(&self) -> Value {
+        json!({
+            "over1500Count": self.over_1500_count,
+            "over2500Count": self.over_2500_count,
+            "topMonoliths": self.top_monoliths.iter().map(FileLineEntry::to_json).collect::<Vec<_>>(),
+            "topHotspots": self.top_hotspots.iter().map(HotspotEntry::to_json).collect::<Vec<_>>(),
+        })
+    }
+
+    fn from_json(v: &Value) -> Self {
+        Self {
+            over_1500_count: v.get("over1500Count").and_then(Value::as_u64).unwrap_or(0),
+            over_2500_count: v.get("over2500Count").and_then(Value::as_u64).unwrap_or(0),
+            top_monoliths: v
+                .get("topMonoliths")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(FileLineEntry::from_json).collect())
+                .unwrap_or_default(),
+            top_hotspots: v
+                .get("topHotspots")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(HotspotEntry::from_json).collect())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubsystemDelta {
+    pub subsystem: String,
+    pub net_lines: i64,
+    pub added: u64,
+    pub deleted: u64,
+}
+
+impl SubsystemDelta {
+    fn to_json(&self) -> Value {
+        json!({
+            "subsystem": self.subsystem,
+            "netLines": self.net_lines,
+            "added": self.added,
+            "deleted": self.deleted,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct RepoProdScan {
+    over_1500_count: u64,
+    over_2500_count: u64,
+    prod_files: Vec<(String, u64)>,
+}
+
+impl RepoProdScan {
+    fn record(&mut self, path: &str, prod_lines: u64) {
+        if prod_lines == 0 {
+            return;
+        }
+        if prod_lines > RATCHET_PROD_LINE_LIMIT {
+            self.over_1500_count = self.over_1500_count.saturating_add(1);
+        }
+        if prod_lines > MONOLITH_PROD_LINE_LIMIT {
+            self.over_2500_count = self.over_2500_count.saturating_add(1);
+        }
+        self.prod_files.push((path.to_string(), prod_lines));
+    }
+
+    fn into_health(self, recent_touches: &BTreeMap<String, u32>) -> RepoHealthStats {
+        let mut top_monoliths: Vec<FileLineEntry> = self
+            .prod_files
+            .iter()
+            .filter(|(_, lines)| *lines > RATCHET_PROD_LINE_LIMIT)
+            .map(|(path, lines)| FileLineEntry {
+                path: path.clone(),
+                prod_lines: *lines,
+            })
+            .collect();
+        top_monoliths.sort_by(|a, b| {
+            b.prod_lines
+                .cmp(&a.prod_lines)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        top_monoliths.truncate(TOP_MONOLITHS_LIMIT);
+
+        let mut top_hotspots: Vec<HotspotEntry> = self
+            .prod_files
+            .iter()
+            .filter_map(|(path, prod_lines)| {
+                let prod_lines = *prod_lines;
+                let commits = recent_touches.get(path).copied().unwrap_or(0);
+                if commits == 0 || prod_lines == 0 {
+                    return None;
+                }
+                Some(HotspotEntry {
+                    path: path.clone(),
+                    prod_lines,
+                    recent_commits: commits,
+                    score: prod_lines.saturating_mul(u64::from(commits)),
+                })
+            })
+            .collect();
+        top_hotspots.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.prod_lines.cmp(&a.prod_lines))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        top_hotspots.truncate(TOP_HOTSPOTS_LIMIT);
+
+        RepoHealthStats {
+            over_1500_count: self.over_1500_count,
+            over_2500_count: self.over_2500_count,
+            top_monoliths,
+            top_hotspots,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RepoCacheEntry {
     head: String,
@@ -338,12 +526,18 @@ struct RepoCacheEntry {
     prod_config: ProdLinesConfig,
     covered_since: i64,
     commits: Vec<CommitStat>,
+    recent_touches_7d: BTreeMap<String, u32>,
     total_lines: TotalLineCounts,
     daily_totals: Vec<DailyTotalPoint>,
+    health: RepoHealthStats,
 }
 
 impl RepoCacheEntry {
     fn to_json(&self) -> Value {
+        let mut touches_obj = Map::new();
+        for (k, &v) in &self.recent_touches_7d {
+            touches_obj.insert(k.clone(), json!(v));
+        }
         json!({
             "head": self.head,
             "excludeRules": self.exclude_rules,
@@ -352,8 +546,10 @@ impl RepoCacheEntry {
             "prodCommand": self.prod_config.prod_command,
             "coveredSince": self.covered_since,
             "commits": self.commits.iter().map(CommitStat::to_json).collect::<Vec<_>>(),
+            "recentTouches7d": Value::Object(touches_obj),
             "totalLines": self.total_lines.to_json(),
             "dailyTotals": self.daily_totals.iter().map(DailyTotalPoint::to_json).collect::<Vec<_>>(),
+            "health": self.health.to_json(),
         })
     }
 
@@ -386,11 +582,24 @@ impl RepoCacheEntry {
             .iter()
             .filter_map(CommitStat::from_json)
             .collect();
+        let recent_touches_7d = v
+            .get("recentTouches7d")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, val)| val.as_u64().map(|n| (k.clone(), n as u32)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let total_lines = TotalLineCounts::from_json(v.get("totalLines")?)?;
         let daily_totals = v
             .get("dailyTotals")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(DailyTotalPoint::from_json).collect())
+            .unwrap_or_default();
+        let health = v
+            .get("health")
+            .map(RepoHealthStats::from_json)
             .unwrap_or_default();
         Some(Self {
             head,
@@ -398,8 +607,10 @@ impl RepoCacheEntry {
             prod_config,
             covered_since,
             commits,
+            recent_touches_7d,
             total_lines,
             daily_totals,
+            health,
         })
     }
 }
@@ -807,7 +1018,7 @@ fn is_default_prod_tooling_path(norm: &str) -> bool {
     let mut segs = norm.split('/').filter(|s| !s.is_empty());
     matches!(
         (segs.next(), segs.next()),
-        (Some("xtask" | "tools" | "scripts" | "services"), _)
+        (Some("xtask" | "tools" | "scripts"), _)
             | (Some("crates"), Some("testkit" | "workspace-hack"))
             | (Some("apps"), Some("ui-sandbox"))
     )
@@ -818,7 +1029,7 @@ fn pattern_explicitly_targets_tooling_root(pattern: &str) -> bool {
     let mut segs = p.split('/').filter(|s| !s.is_empty());
     matches!(
         (segs.next(), segs.next()),
-        (Some("xtask" | "tools" | "scripts" | "services"), _)
+        (Some("xtask" | "tools" | "scripts"), _)
             | (Some("crates"), Some("testkit" | "workspace-hack"))
             | (Some("apps"), Some("ui-sandbox"))
     )
@@ -880,6 +1091,26 @@ pub fn is_prod_code_path(path: &str, prod_cfg: &ProdLinesConfig) -> bool {
         }
     }
     is_prod
+}
+
+/// Count production code lines in `text` for repo-relative `path`, reusing the default
+/// generated/vendor/test/tooling exclusion rules and stripping inline Rust `#[cfg(test)]` blocks.
+/// Returns `None` if `path` is excluded or not considered production code under `prod_cfg`.
+pub(crate) fn prod_code_lines(
+    path: &str,
+    text: &str,
+    prod_cfg: &ProdLinesConfig,
+) -> Option<usize> {
+    if is_excluded(path, &[]) || !is_prod_code_path(path, prod_cfg) {
+        return None;
+    }
+    let total = text.lines().count();
+    let inline_test = if path.ends_with(".rs") {
+        (split_rust_inline_test_lines(text) as usize).min(total)
+    } else {
+        0
+    };
+    Some(total.saturating_sub(inline_test))
 }
 
 /// Count physical lines belonging to inline brace-delimited `#[cfg(test)]` /
@@ -1514,8 +1745,15 @@ fn resolve_default_branch_head(repo: &Path) -> Res<Option<String>> {
 }
 
 /// Parse the output of `git log --no-merges -M -l0 --numstat -z --format=%x1e%H%x1f%ct%x1f%B%x1e`.
-fn parse_git_log_numstat_z(raw: &[u8], exclude_rules: &[String]) -> Vec<CommitStat> {
+/// When `touch_since` is `Some(epoch)`, also counts distinct commits touching each non-excluded
+/// code path on or after `epoch` for hotspot scoring (`prod_lines * recent_commits`).
+fn parse_git_log_numstat_z_with_touches(
+    raw: &[u8],
+    exclude_rules: &[String],
+    touch_since: Option<i64>,
+) -> (Vec<CommitStat>, BTreeMap<String, u32>) {
     let mut commits = Vec::new();
+    let mut touches: BTreeMap<String, u32> = BTreeMap::new();
     let mut i = 0usize;
     let n = raw.len();
 
@@ -1552,6 +1790,7 @@ fn parse_git_log_numstat_z(raw: &[u8], exclude_rules: &[String]) -> Vec<CommitSt
             .unwrap_or(0);
         let body = String::from_utf8_lossy(body_bytes);
         let runs = extract_delegate_run_trailers(&body);
+        let track_touch = touch_since.is_some_and(|since| ct >= since);
 
         let mut code = LineCounts::default();
         let mut test = LineCounts::default();
@@ -1623,7 +1862,12 @@ fn parse_git_log_numstat_z(raw: &[u8], exclude_rules: &[String]) -> Vec<CommitSt
             }
             let counts = LineCounts { added, deleted };
             match classify_path(&path) {
-                LineCategory::Code => code.add(counts),
+                LineCategory::Code => {
+                    code.add(counts);
+                    if track_touch && (added > 0 || deleted > 0) {
+                        *touches.entry(path.into_owned()).or_insert(0) += 1;
+                    }
+                }
                 LineCategory::Test => test.add(counts),
                 LineCategory::Docs => docs.add(counts),
             }
@@ -1638,15 +1882,28 @@ fn parse_git_log_numstat_z(raw: &[u8], exclude_rules: &[String]) -> Vec<CommitSt
         });
     }
 
-    commits
+    if touches.len() > MAX_CACHED_RECENT_TOUCHES {
+        let mut ranked: Vec<(String, u32)> = touches.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(MAX_CACHED_RECENT_TOUCHES);
+        touches = ranked.into_iter().collect();
+    }
+
+    (commits, touches)
+}
+
+#[cfg(test)]
+fn parse_git_log_numstat_z(raw: &[u8], exclude_rules: &[String]) -> Vec<CommitStat> {
+    parse_git_log_numstat_z_with_touches(raw, exclude_rules, None).0
 }
 
 fn fetch_repo_commits_git(
     repo: &Path,
     head_sha: &str,
     since_epoch: i64,
+    touch_since: i64,
     exclude_rules: &[String],
-) -> Res<Vec<CommitStat>> {
+) -> Res<(Vec<CommitStat>, BTreeMap<String, u32>)> {
     // 24h slop ensures minor out-of-order committer dates don't cause git's `--since` to stop early.
     let fetch_since = since_epoch.saturating_sub(DAY_SECS).max(0);
     let since_arg = format!("--since=@{fetch_since}");
@@ -1674,7 +1931,11 @@ fn fetch_repo_commits_git(
             stderr
         });
     }
-    Ok(parse_git_log_numstat_z(&out.stdout, exclude_rules))
+    Ok(parse_git_log_numstat_z_with_touches(
+        &out.stdout,
+        exclude_rules,
+        Some(touch_since),
+    ))
 }
 
 /// Parse `git ls-tree -r -z <head>` output into `(blob_oid, path)` pairs.
@@ -1988,6 +2249,7 @@ fn repo_may_have_gitattributes(repo: &Path, ls_tree_raw: &[u8]) -> bool {
 
 fn accumulate_file_counts(
     totals: &mut TotalLineCounts,
+    scan: &mut RepoProdScan,
     path: &str,
     counts: BlobCounts,
     prod_cfg: &ProdLinesConfig,
@@ -2004,12 +2266,14 @@ fn accumulate_file_counts(
             totals.test = totals.test.saturating_add(inline_test);
             if is_prod_code_path(path, prod_cfg) {
                 totals.prod_code = totals.prod_code.saturating_add(code_lines);
+                scan.record(path, code_lines);
             }
         }
         LineCategory::Test => {
             totals.test = totals.test.saturating_add(counts.lines);
             if !prod_cfg.prod_exclude.is_empty() && is_prod_code_path(path, prod_cfg) {
                 totals.prod_code = totals.prod_code.saturating_add(counts.lines);
+                scan.record(path, counts.lines);
             }
         }
         LineCategory::Docs => {
@@ -2018,6 +2282,7 @@ fn accumulate_file_counts(
                 && is_prod_code_path(path, prod_cfg)
             {
                 totals.prod_code = totals.prod_code.saturating_add(counts.lines);
+                scan.record(path, counts.lines);
             }
         }
     }
@@ -2030,11 +2295,12 @@ fn count_blobs_lines_with_cache(
     entries: &[(String, String)],
     prod_cfg: &ProdLinesConfig,
     blob_cache: &mut BlobLineCache,
-) -> Res<TotalLineCounts> {
+) -> Res<(TotalLineCounts, RepoProdScan)> {
     if entries.is_empty() {
-        return Ok(TotalLineCounts::default());
+        return Ok((TotalLineCounts::default(), RepoProdScan::default()));
     }
     let mut totals = TotalLineCounts::default();
+    let mut scan = RepoProdScan::default();
     let mut missing_oids: Vec<String> = Vec::new();
     let mut missing_oid_index: HashMap<&str, usize> = HashMap::new();
     let mut missing_needs_rust_scan: Vec<bool> = Vec::new();
@@ -2044,7 +2310,7 @@ fn count_blobs_lines_with_cache(
         if let Some(&cached) = blob_cache.counts.get(oid) {
             blob_cache.hits += 1;
             if let Some(bc) = cached {
-                accumulate_file_counts(&mut totals, path, bc, prod_cfg);
+                accumulate_file_counts(&mut totals, &mut scan, path, bc, prod_cfg);
             }
         } else {
             blob_cache.misses += 1;
@@ -2064,7 +2330,7 @@ fn count_blobs_lines_with_cache(
     }
 
     if missing_oids.is_empty() {
-        return Ok(totals);
+        return Ok((totals, scan));
     }
 
     let mut child = git_command()
@@ -2199,10 +2465,10 @@ fn count_blobs_lines_with_cache(
 
     for (oid, path) in pending_entries {
         if let Some(&Some(bc)) = blob_cache.counts.get(oid) {
-            accumulate_file_counts(&mut totals, path, bc, prod_cfg);
+            accumulate_file_counts(&mut totals, &mut scan, path, bc, prod_cfg);
         }
     }
-    Ok(totals)
+    Ok((totals, scan))
 }
 
 fn parse_prod_command_output(raw: &str) -> Option<u64> {
@@ -2253,15 +2519,15 @@ fn run_prod_command(repo: &Path, cmd: &str) -> Res<u64> {
 }
 
 /// Compute total tracked non-binary, non-excluded lines at `head_sha` using the 3-category
-/// classification (`code` / `test` / `docs`) plus production code (`prod_code`) aligned with
-/// `.iteration-speed.json` size budgets.
-fn compute_repo_total_lines(
+/// classification (`code` / `test` / `docs`) plus production code (`prod_code`) and zero-extra-I/O
+/// production file monolith scan aligned with `.iteration-speed.json` size budgets.
+fn compute_repo_total_lines_with_scan(
     repo: &Path,
     head_sha: &str,
     exclude_rules: &[String],
     prod_cfg: &ProdLinesConfig,
     blob_cache: &mut BlobLineCache,
-) -> Res<TotalLineCounts> {
+) -> Res<(TotalLineCounts, RepoProdScan)> {
     let out = git_command()
         .arg("-C")
         .arg(repo)
@@ -2282,11 +2548,193 @@ fn compute_repo_total_lines(
     } else {
         candidates
     };
-    let mut totals = count_blobs_lines_with_cache(repo, &filtered, prod_cfg, blob_cache)?;
+    let (mut totals, scan) =
+        count_blobs_lines_with_cache(repo, &filtered, prod_cfg, blob_cache)?;
     if let Some(ref cmd) = prod_cfg.prod_command {
         totals.prod_code = run_prod_command(repo, cmd)?;
     }
-    Ok(totals)
+    Ok((totals, scan))
+}
+
+fn compute_repo_total_lines(
+    repo: &Path,
+    head_sha: &str,
+    exclude_rules: &[String],
+    prod_cfg: &ProdLinesConfig,
+    blob_cache: &mut BlobLineCache,
+) -> Res<TotalLineCounts> {
+    compute_repo_total_lines_with_scan(repo, head_sha, exclude_rules, prod_cfg, blob_cache)
+        .map(|(totals, _)| totals)
+}
+
+fn subsystem_key(path: &str) -> String {
+    let norm = path.trim_start_matches("./");
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 3
+        && matches!(
+            segs[0],
+            "crates"
+                | "apps"
+                | "packages"
+                | "services"
+                | "skills"
+                | "libs"
+                | "modules"
+                | "plugins"
+                | "cmd"
+                | "internal"
+                | "pkg"
+        )
+    {
+        format!("{}/{}", segs[0], segs[1])
+    } else if segs.len() >= 2 {
+        segs[0].to_string()
+    } else {
+        "(root)".to_string()
+    }
+}
+
+fn parse_diff_numstat_z_subsystems(
+    raw: &[u8],
+    exclude_rules: &[String],
+    prod_cfg: &ProdLinesConfig,
+) -> Vec<SubsystemDelta> {
+    let mut by_sub: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut i = 0usize;
+    let n = raw.len();
+    while i < n {
+        let entry_start = i;
+        while i < n && raw[i] != 0 {
+            i += 1;
+        }
+        let entry = &raw[entry_start..i];
+        if i < n && raw[i] == 0 {
+            i += 1;
+        }
+        if entry.is_empty() {
+            continue;
+        }
+        let mut fields = entry.splitn(3, |&b| b == b'\t');
+        let Some(add_b) = fields.next() else {
+            continue;
+        };
+        let Some(del_b) = fields.next() else {
+            continue;
+        };
+        let Some(path_b) = fields.next() else {
+            continue;
+        };
+        let target_path_bytes = if path_b.is_empty() {
+            // Rename entry: `<added>\t<deleted>\t\0<old>\0<new>\0`
+            while i < n && raw[i] != 0 {
+                i += 1;
+            }
+            if i < n && raw[i] == 0 {
+                i += 1;
+            }
+            let new_start = i;
+            while i < n && raw[i] != 0 {
+                i += 1;
+            }
+            let new_b = &raw[new_start..i];
+            if i < n && raw[i] == 0 {
+                i += 1;
+            }
+            new_b
+        } else {
+            path_b
+        };
+        if add_b == b"-" || del_b == b"-" {
+            continue;
+        }
+        let added = std::str::from_utf8(add_b)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let deleted = std::str::from_utf8(del_b)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let path = String::from_utf8_lossy(target_path_bytes);
+        if is_excluded(&path, exclude_rules) || !is_prod_code_path(&path, prod_cfg) {
+            continue;
+        }
+        let key = subsystem_key(&path);
+        let slot = by_sub.entry(key).or_insert((0, 0));
+        slot.0 = slot.0.saturating_add(added);
+        slot.1 = slot.1.saturating_add(deleted);
+    }
+
+    let mut deltas: Vec<SubsystemDelta> = by_sub
+        .into_iter()
+        .filter_map(|(subsystem, (added, deleted))| {
+            let net_lines = (added as i64).saturating_sub(deleted as i64);
+            (net_lines > 0).then_some(SubsystemDelta {
+                subsystem,
+                net_lines,
+                added,
+                deleted,
+            })
+        })
+        .collect();
+    deltas.sort_by(|a, b| {
+        b.net_lines
+            .cmp(&a.net_lines)
+            .then_with(|| a.subsystem.cmp(&b.subsystem))
+    });
+    deltas.truncate(5);
+    deltas
+}
+
+/// Summarize Top-5 net production line growth by top-level subsystem since the last commit
+/// touching `.iteration-speed.json` (or `.delegate.json` if `.iteration-speed.json` has none).
+/// Fails silently with an empty list so main `delegate lines` output is never disrupted.
+fn compute_subsystem_growth_since_baseline(
+    repo: &Path,
+    head_sha: &str,
+    exclude_rules: &[String],
+    prod_cfg: &ProdLinesConfig,
+) -> Vec<SubsystemDelta> {
+    if head_sha.is_empty() {
+        return Vec::new();
+    }
+    let baseline_sha = [".iteration-speed.json", ".delegate.json"]
+        .into_iter()
+        .find_map(|rel| {
+            if !repo.join(rel).is_file() {
+                return None;
+            }
+            let out = git_command()
+                .arg("-C")
+                .arg(repo)
+                .args(["log", "-1", "--format=%H", head_sha, "--", rel])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!sha.is_empty()).then_some(sha)
+        });
+    let Some(base_sha) = baseline_sha else {
+        return Vec::new();
+    };
+    if base_sha == head_sha {
+        return Vec::new();
+    }
+    let range = format!("{base_sha}..{head_sha}");
+    let Ok(out) = git_command()
+        .arg("-C")
+        .arg(repo)
+        .args(["diff", "-M", "-l0", "--numstat", "-z", &range])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_diff_numstat_z_subsystems(&out.stdout, exclude_rules, prod_cfg)
 }
 
 fn cache_path(state: &Path) -> PathBuf {
@@ -3044,6 +3492,8 @@ struct RepoData {
     total_lines: TotalLineCounts,
     daily_totals: Vec<DailyTotalPoint>,
     size_budget: Option<SizeBudget>,
+    health: RepoHealthStats,
+    subsystem_growth: Vec<SubsystemDelta>,
 }
 
 struct RepoTotalResult {
@@ -3052,6 +3502,8 @@ struct RepoTotalResult {
     head: String,
     counts: TotalLineCounts,
     size_budget: Option<SizeBudget>,
+    health: RepoHealthStats,
+    subsystem_growth: Vec<SubsystemDelta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3423,12 +3875,13 @@ fn render_human(
                     let limit = b.limit();
                     let prod = r.counts.prod_code;
                     if prod > limit {
-                        let need = prod.saturating_sub(b.prod_baseline);
+                        let delta = prod.saturating_sub(b.prod_baseline);
                         format!(
-                            "；生产 {} 超出门禁 {}，需整理 {} 行",
+                            "；生产 {}（较基线 {} +{}，达体检线 {}；体检后用 delegate lines baseline 更新）",
                             format_commas(prod),
-                            format_commas(limit),
-                            format_commas(need)
+                            format_commas(b.prod_baseline),
+                            format_commas(delta),
+                            format_commas(limit)
                         )
                     } else {
                         let rem = limit.saturating_sub(prod);
@@ -3450,6 +3903,39 @@ fn render_human(
                 format_commas(r.counts.test),
                 format_commas(r.counts.docs),
             ));
+            let sub_indent = format!("{}{col_gap}", " ".repeat(label_w));
+            if r.health.over_2500_count > 0 || r.health.over_1500_count > 0 {
+                let mut parts: Vec<String> = Vec::new();
+                if r.health.over_2500_count > 0 {
+                    parts.push(format!("巨石(>2.5k): {}", r.health.over_2500_count));
+                }
+                if r.health.over_1500_count > 0 {
+                    parts.push(format!("超1.5k: {}", r.health.over_1500_count));
+                }
+                if let Some(hot) = r.health.top_hotspots.first() {
+                    parts.push(format!(
+                        "热点: {} ({}, {}x/7d)",
+                        hot.path,
+                        format_commas(hot.prod_lines),
+                        hot.recent_commits
+                    ));
+                } else if let Some(biggest) = r.health.top_monoliths.first() {
+                    parts.push(format!(
+                        "最大: {} ({})",
+                        biggest.path,
+                        format_commas(biggest.prod_lines)
+                    ));
+                }
+                out.push_str(&format!("{sub_indent}{}\n", parts.join(" · ")));
+            }
+            if !r.subsystem_growth.is_empty() {
+                let items: Vec<String> = r
+                    .subsystem_growth
+                    .iter()
+                    .map(|sg| format!("{} +{}", sg.subsystem, format_commas(sg.net_lines as u64)))
+                    .collect();
+                out.push_str(&format!("{sub_indent}基线净增 Top: {}\n", items.join(" · ")));
+            }
         }
     }
 
@@ -3540,6 +4026,11 @@ fn render_json(
                 "test": r.counts.test,
                 "docs": r.counts.docs,
                 "sizeBudget": r.size_budget.map(SizeBudget::to_json),
+                "over1500Count": r.health.over_1500_count,
+                "over2500Count": r.health.over_2500_count,
+                "topMonoliths": r.health.top_monoliths.iter().map(FileLineEntry::to_json).collect::<Vec<_>>(),
+                "topHotspots": r.health.top_hotspots.iter().map(HotspotEntry::to_json).collect::<Vec<_>>(),
+                "subsystemGrowth": r.subsystem_growth.iter().map(SubsystemDelta::to_json).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -3784,10 +4275,13 @@ pub fn command(args: &[String]) -> Res<i32> {
                 total_lines: TotalLineCounts::default(),
                 daily_totals: Vec::new(),
                 size_budget,
+                health: RepoHealthStats::default(),
+                subsystem_growth: Vec::new(),
             });
             continue;
         };
 
+        let touch_since_7d = now_ep.saturating_sub(SEVEN_DAYS_SECS);
         let cache_key = repo.display().to_string();
         let existing_entry = cache.get(&cache_key).cloned();
         let head_and_exclude_match = existing_entry
@@ -3802,19 +4296,27 @@ pub fn command(args: &[String]) -> Res<i32> {
                 .as_ref()
                 .is_some_and(|ent| ent.covered_since <= earliest_needed);
 
-        let (commits, total_lines, daily_totals) = if commits_hit && head_and_all_rules_match {
+        let (commits, total_lines, daily_totals, health) = if commits_hit && head_and_all_rules_match {
             let ent = existing_entry.as_ref().unwrap();
             (
                 ent.commits.clone(),
                 ent.total_lines,
                 ent.daily_totals.clone(),
+                ent.health.clone(),
             )
         } else {
-            let commits = if commits_hit {
-                existing_entry.as_ref().unwrap().commits.clone()
+            let (commits, recent_touches_7d) = if commits_hit {
+                let ent = existing_entry.as_ref().unwrap();
+                (ent.commits.clone(), ent.recent_touches_7d.clone())
             } else {
-                match fetch_repo_commits_git(&repo, &head_sha, earliest_needed, &repo_cfg.exclude) {
-                    Ok(list) => list,
+                match fetch_repo_commits_git(
+                    &repo,
+                    &head_sha,
+                    earliest_needed,
+                    touch_since_7d,
+                    &repo_cfg.exclude,
+                ) {
+                    Ok(pair) => pair,
                     Err(err) => {
                         errors.push(RepoError {
                             label,
@@ -3830,12 +4332,12 @@ pub fn command(args: &[String]) -> Res<i32> {
             } else {
                 earliest_needed
             };
-            let (total_lines, daily_totals) = if head_and_all_rules_match {
+            let (total_lines, daily_totals, health) = if head_and_all_rules_match {
                 let ent = existing_entry.as_ref().unwrap();
-                (ent.total_lines, ent.daily_totals.clone())
+                (ent.total_lines, ent.daily_totals.clone(), ent.health.clone())
             } else {
                 let bc = blob_cache.get_or_insert_with(|| BlobLineCache::load(&state));
-                let total_lines = match compute_repo_total_lines(
+                let (total_lines, scan) = match compute_repo_total_lines_with_scan(
                     &repo,
                     &head_sha,
                     &repo_cfg.exclude,
@@ -3852,6 +4354,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                         continue;
                     }
                 };
+                let health = scan.into_health(&recent_touches_7d);
                 let mut daily_totals = existing_entry
                     .as_ref()
                     .filter(|ent| {
@@ -3865,25 +4368,38 @@ pub fn command(args: &[String]) -> Res<i32> {
                     head_sha.clone(),
                     total_lines,
                 );
-                (total_lines, daily_totals)
+                (total_lines, daily_totals, health)
             };
             cache.insert(
                 cache_key,
                 RepoCacheEntry {
                     head: head_sha.clone(),
-                    exclude_rules: repo_cfg.exclude,
-                    prod_config: repo_cfg.prod,
+                    exclude_rules: repo_cfg.exclude.clone(),
+                    prod_config: repo_cfg.prod.clone(),
                     covered_since,
                     commits: commits.clone(),
+                    recent_touches_7d,
                     total_lines,
                     daily_totals: daily_totals.clone(),
+                    health: health.clone(),
                 },
             );
             cache_dirty = true;
-            (commits, total_lines, daily_totals)
+            (commits, total_lines, daily_totals, health)
         };
 
         let size_budget = load_repo_size_budget(&repo);
+        let over_milestone = size_budget.is_some_and(|b| total_lines.prod_code > b.limit());
+        let subsystem_growth = if by_repo || over_milestone {
+            compute_subsystem_growth_since_baseline(
+                &repo,
+                &head_sha,
+                &repo_cfg.exclude,
+                &repo_cfg.prod,
+            )
+        } else {
+            Vec::new()
+        };
         repos_data.push(RepoData {
             label,
             path: repo,
@@ -3892,6 +4408,8 @@ pub fn command(args: &[String]) -> Res<i32> {
             total_lines,
             daily_totals,
             size_budget,
+            health,
+            subsystem_growth,
         });
     }
 
@@ -4055,6 +4573,8 @@ pub fn command(args: &[String]) -> Res<i32> {
             head: rd.head.clone(),
             counts: rd.total_lines,
             size_budget: rd.size_budget,
+            health: rd.health.clone(),
+            subsystem_growth: rd.subsystem_growth.clone(),
         });
     }
     repo_totals.sort_by(|a, b| {
@@ -4627,13 +5147,15 @@ fn prod_after() {}
     fn prod_code_path_excludes_non_code_data_tooling_tests_and_honors_overrides() {
         let default_cfg = ProdLinesConfig::default();
 
-        // Product code (including substring traps like latest/attest/contest)
+        // Product code (including `services/` production services & substring traps like latest/attest/contest)
         for p in [
             "crates/control-plane/src/latest.rs",
             "crates/runtime/src/attest.rs",
             "crates/kernel/src/contest/mod.rs",
             "apps/web/src/components/LatestNotice.tsx",
             "packages/connectors/qq-bridge/src/index.ts",
+            "services/body-motion/server.py",
+            "services/api/main.py",
             "src/lib.rs",
         ] {
             assert!(is_prod_code_path(p, &default_cfg), "should be prod: {p}");
@@ -4667,7 +5189,6 @@ fn prod_after() {}
             "tools/body-render/harness.ts",
             "scripts/ci/check.py",
             "apps/web/scripts/perf/profile.mjs",
-            "services/body-motion/server.py",
             "crates/testkit/src/lib.rs",
             "crates/workspace-hack/src/lib.rs",
             "apps/ui-sandbox/src/main.tsx",
@@ -4700,22 +5221,27 @@ fn prod_after() {}
         assert!(!is_prod_code_path("crates/a/tests/t.rs", &rust_ts_only));
 
         // prodInclude targeting tooling root explicitly includes it (still excluding tests inside)
-        let include_services = ProdLinesConfig {
-            prod_include: vec!["services/**/*.py".into()],
+        let include_tools = ProdLinesConfig {
+            prod_include: vec!["tools/**/*.py".into()],
             prod_exclude: vec![],
             prod_command: None,
         };
-        assert!(is_prod_code_path("services/ocr/app.py", &include_services));
-        assert!(!is_prod_code_path("services/ocr/tests/test_app.py", &include_services));
+        assert!(is_prod_code_path("tools/ocr/app.py", &include_tools));
+        assert!(!is_prod_code_path("tools/ocr/tests/test_app.py", &include_tools));
 
-        // prodExclude + `!` negation override
+        // prodExclude + `!` negation override (including opting out `services/**` when desired)
         let custom_excl = ProdLinesConfig {
             prod_include: vec![],
-            prod_exclude: vec!["crates/legacy/**".into(), "!services/api/main.py".into()],
+            prod_exclude: vec![
+                "crates/legacy/**".into(),
+                "services/**".into(),
+                "!tools/api/main.py".into(),
+            ],
             prod_command: None,
         };
         assert!(!is_prod_code_path("crates/legacy/src/lib.rs", &custom_excl));
-        assert!(is_prod_code_path("services/api/main.py", &custom_excl));
+        assert!(!is_prod_code_path("services/body-motion/server.py", &custom_excl));
+        assert!(is_prod_code_path("tools/api/main.py", &custom_excl));
     }
 
     #[test]
@@ -4878,13 +5404,204 @@ fn prod_after() {}
                     prod_baseline: 542_710,
                     prod_allowance: 60_000,
                 }),
+                health: RepoHealthStats::default(),
+                subsystem_growth: vec![],
             }],
             daily_totals: vec![],
         };
         let rendered = render_human(&[], &summary, true, &["norvane".into()], &[]);
         assert!(rendered.contains("生产 577,422"), "{rendered}");
         assert!(rendered.contains("还剩 25,288"), "{rendered}");
+        assert!(!rendered.contains("达体检线"), "{rendered}");
         assert!(!rendered.contains("超出门禁"), "{rendered}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prod_code_lines_strips_inline_rust_tests_and_skips_non_prod() {
+        let cfg = ProdLinesConfig::default();
+        let rust_src = "pub fn a() {}\npub fn b() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n";
+        assert_eq!(prod_code_lines("crates/core/src/lib.rs", rust_src, &cfg), Some(2));
+        assert_eq!(
+            prod_code_lines("services/body-motion/server.py", "def run():\n    return 1\n", &cfg),
+            Some(2)
+        );
+        assert_eq!(prod_code_lines("crates/core/tests/it.rs", "fn t() {}\n", &cfg), None);
+        assert_eq!(prod_code_lines("crates/core/src/tests.rs", "fn t() {}\n", &cfg), None);
+        assert_eq!(prod_code_lines("xtask/src/main.rs", "fn main() {}\n", &cfg), None);
+        assert_eq!(prod_code_lines("crates/core/generated/api.rs", "fn gen() {}\n", &cfg), None);
+        assert_eq!(prod_code_lines("README.md", "# doc\n", &cfg), None);
+    }
+
+    #[test]
+    fn monolith_hotspot_scan_cache_v5_and_subsystem_attribution() {
+        let tmp = std::env::temp_dir().join(format!(
+            "delegate-lines-health-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let state = tmp.join("state");
+        fs::create_dir_all(repo.join("crates/core/src")).unwrap();
+        fs::create_dir_all(repo.join("services/worker")).unwrap();
+        fs::create_dir_all(repo.join("apps/web/src")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = git_command()
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-q", "-b", "main"]);
+        // Baseline commit with `.iteration-speed.json`
+        fs::write(
+            repo.join(".iteration-speed.json"),
+            r#"{"size":{"prodBaseline":1000,"prodAllowance":200}}"#,
+        )
+        .unwrap();
+        // File 1: 2,600 prod lines (> 2,500 monolith & > 1,500)
+        fs::write(
+            repo.join("crates/core/src/big.rs"),
+            "pub fn f() {}\n".repeat(2600),
+        )
+        .unwrap();
+        // File 2: 1,600 prod lines (> 1,500, <= 2,500)
+        fs::write(
+            repo.join("services/worker/engine.py"),
+            "x = 1\n".repeat(1600),
+        )
+        .unwrap();
+        // File 3: 1,000 prod lines + 1,000 inline #[cfg(test)] lines -> prod_lines = 1,000 (NOT > 1,500!)
+        let mut with_inline = "pub fn ok() {}\n".repeat(1000);
+        with_inline.push_str("#[cfg(test)]\nmod tests {\n");
+        with_inline.push_str(&"    fn helper() {}\n".repeat(1000));
+        with_inline.push_str("}\n");
+        fs::write(repo.join("crates/core/src/tested.rs"), with_inline).unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-qm", "baseline"]);
+
+        // Two more commits after baseline touching services/worker/engine.py (x2) and apps/web/src/app.ts (x1)
+        fs::write(
+            repo.join("services/worker/engine.py"),
+            "x = 1\n".repeat(1700),
+        )
+        .unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-qm", "grow engine 1"]);
+
+        fs::write(
+            repo.join("services/worker/engine.py"),
+            "x = 1\n".repeat(1750),
+        )
+        .unwrap();
+        fs::write(
+            repo.join("apps/web/src/app.ts"),
+            "export const v = 1;\n".repeat(40),
+        )
+        .unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-qm", "grow engine 2 and web"]);
+
+        let head = run_git(&["rev-parse", "HEAD"]);
+        let mut bc = BlobLineCache::load(&state);
+        let default_prod = ProdLinesConfig::default();
+        let (totals, scan) =
+            compute_repo_total_lines_with_scan(&repo, &head, &[], &default_prod, &mut bc).unwrap();
+        assert_eq!(totals.prod_code, 2600 + 1750 + 1000 + 40);
+        assert_eq!(scan.over_2500_count, 1);
+        assert_eq!(scan.over_1500_count, 2);
+
+        let (_, touches) = fetch_repo_commits_git(&repo, &head, 0, 0, &[]).unwrap();
+        assert_eq!(touches.get("services/worker/engine.py").copied(), Some(3));
+        assert_eq!(touches.get("crates/core/src/big.rs").copied(), Some(1));
+        assert_eq!(touches.get("apps/web/src/app.ts").copied(), Some(1));
+
+        let health = scan.into_health(&touches);
+        assert_eq!(health.over_2500_count, 1);
+        assert_eq!(health.over_1500_count, 2);
+        assert_eq!(health.top_monoliths.len(), 2);
+        assert_eq!(health.top_monoliths[0].path, "crates/core/src/big.rs");
+        assert_eq!(health.top_monoliths[0].prod_lines, 2600);
+        assert_eq!(health.top_monoliths[1].path, "services/worker/engine.py");
+        assert_eq!(health.top_monoliths[1].prod_lines, 1750);
+        // Hotspot score: engine.py = 1750 * 3 = 5250 > big.rs = 2600 * 1 = 2600
+        assert_eq!(health.top_hotspots[0].path, "services/worker/engine.py");
+        assert_eq!(health.top_hotspots[0].recent_commits, 3);
+        assert_eq!(health.top_hotspots[0].score, 1750 * 3);
+        assert_eq!(health.top_hotspots[1].path, "crates/core/src/big.rs");
+
+        // Cache v5 round-trip
+        let mut cache = HashMap::new();
+        cache.insert(
+            repo.display().to_string(),
+            RepoCacheEntry {
+                head: head.clone(),
+                exclude_rules: vec![],
+                prod_config: default_prod.clone(),
+                covered_since: 0,
+                commits: vec![],
+                recent_touches_7d: touches.clone(),
+                total_lines: totals,
+                daily_totals: vec![],
+                health: health.clone(),
+            },
+        );
+        save_cache(&state, &cache);
+        let reloaded = load_cache(&state);
+        assert_eq!(reloaded[&repo.display().to_string()].health, health);
+        assert_eq!(reloaded[&repo.display().to_string()].recent_touches_7d, touches);
+
+        // Subsystem net growth since `.iteration-speed.json` baseline commit
+        let sub_growth = compute_subsystem_growth_since_baseline(&repo, &head, &[], &default_prod);
+        assert_eq!(sub_growth.len(), 2, "{sub_growth:?}");
+        assert_eq!(sub_growth[0].subsystem, "services/worker");
+        assert_eq!(sub_growth[0].net_lines, 150);
+        assert_eq!(sub_growth[1].subsystem, "apps/web");
+        assert_eq!(sub_growth[1].net_lines, 40);
+
+        // Human render with milestone exceeded + monolith/hotspot summary + subsystem growth
+        let summary = TotalLinesSummary {
+            counts: totals,
+            by_repo: vec![RepoTotalResult {
+                label: "demo".into(),
+                path: repo.clone(),
+                head: head.clone(),
+                counts: totals,
+                size_budget: Some(SizeBudget {
+                    prod_baseline: 1_000,
+                    prod_allowance: 200,
+                }),
+                health,
+                subsystem_growth: sub_growth,
+            }],
+            daily_totals: vec![],
+        };
+        let rendered = render_human(&[], &summary, true, &["demo".into()], &[]);
+        assert!(
+            rendered.contains("生产 5,390（较基线 1,000 +4,390，达体检线 1,200；体检后用 delegate lines baseline 更新）"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("超出门禁"), "{rendered}");
+        assert!(!rendered.contains("需整理"), "{rendered}");
+        assert!(
+            rendered.contains("巨石(>2.5k): 1 · 超1.5k: 2 · 热点: services/worker/engine.py (1,750, 3x/7d)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("基线净增 Top: services/worker +150 · apps/web +40"),
+            "{rendered}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

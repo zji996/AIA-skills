@@ -2480,6 +2480,12 @@ impl RepoSizeBudget {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct MonolithFile {
+    pub path: String,
+    pub prod_lines: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct RepoTotalLines {
     pub repo: String,
     pub path: String,
@@ -2487,6 +2493,9 @@ pub struct RepoTotalLines {
     pub counts: TotalLineCounts,
     pub prod_code: Option<u64>,
     pub size_budget: Option<RepoSizeBudget>,
+    pub over_1500_count: u64,
+    pub over_2500_count: u64,
+    pub top_monolith: Option<MonolithFile>,
 }
 
 impl RepoTotalLines {

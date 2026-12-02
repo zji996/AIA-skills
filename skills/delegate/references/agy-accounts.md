@@ -95,7 +95,7 @@
 # Push this host's agy config, agy binary and delegate binary to the other LAN hosts.
 # Only settings and credentials move; conversations, memories and caches stay per host.
 set -euo pipefail
-HOSTS=${LAN_AGENT_HOSTS:-"lan-8-6 lan-8-12 lan-8-18 lan-8-24"}
+HOSTS=${LAN_AGENT_HOSTS:-"worker-1 worker-2 worker-3 worker-4"}
 cd ~
 CONFIG=".config/antigravity .gemini/settings.json .gemini/google_accounts.json .gemini/oauth_creds.json .gemini/jetski-standalone-oauth-token .gemini/GEMINI.md .gemini/config .gemini/antigravity-cli/settings.json .gemini/antigravity-cli/antigravity-oauth-token .gemini/antigravity/antigravity-oauth-token .gemini/antigravity/user_settings.pb"
 AGY=.local/bin/agy

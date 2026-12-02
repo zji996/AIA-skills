@@ -2624,9 +2624,9 @@ mod tests {
         assert!(is_ssh_comm("ssh"));
         assert!(is_ssh_comm("SSH"));
         assert!(!is_ssh_comm("python3"));
-        assert!(command_looks_remote("ssh lan-8-18 'pytest -q'"));
+        assert!(command_looks_remote("ssh worker-gpu 'pytest -q'"));
         assert!(command_looks_remote("delegate _remote /tmp/run pytest"));
-        assert!(command_looks_remote("delegate _cmd-out /tmp/run ssh lan-8-18 pytest"));
+        assert!(command_looks_remote("delegate _cmd-out /tmp/run ssh worker-gpu pytest"));
         assert!(!command_looks_remote("pytest tests/test_ssh.py"));
         assert!(!command_looks_remote("echo ssh"));
 

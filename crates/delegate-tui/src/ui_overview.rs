@@ -232,7 +232,11 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
                     .iter()
                     .filter(|r| r.size_budget.is_some_and(|b| r.gate_code() > b.limit()))
                     .count();
-                visible.len() + over_cnt + usize::from(tl.by_repo.len() > visible.len())
+                let has_monoliths = tl.by_repo.iter().any(|r| r.over_2500_count > 0);
+                visible.len()
+                    + over_cnt
+                    + usize::from(tl.by_repo.len() > visible.len())
+                    + usize::from(has_monoliths)
             }
             Some(tl) if tl.counts.total > 0 => 1,
             _ => 1,
@@ -1495,7 +1499,7 @@ fn build_compact_repo_line(
         format_lines_k(counts.test),
         format_lines_k(counts.docs),
     );
-    // Optional inline remaining gate budget when under limit (exceeded repos get a dedicated bold red line below).
+    // Optional inline remaining gate budget when under limit (exceeded repos get a dedicated yellow milestone line below).
     let gate_inline = match size_budget {
         Some(budget) if display_code <= budget.limit() => {
             let rem = budget.limit().saturating_sub(display_code);
@@ -1565,30 +1569,52 @@ fn build_size_gate_line(
     if code <= limit {
         return None;
     }
-    // Exceeded gate: N = current code - baseline (lines to trim back to baseline).
-    let need = code.saturating_sub(budget.prod_baseline);
+    // Reached checkup milestone: delta = current prod code - baseline.
+    let delta = code.saturating_sub(budget.prod_baseline);
     let full = format!(
-        "{indent}  ⚠ 需要整理 {} 行（超门禁线 {}，基线 {}）",
-        format_lines_k(need),
+        "{indent}  · 距基线 +{}（达体检线 {}）· 体检或 lines baseline",
+        format_lines_k(delta),
         format_lines_k(limit),
-        format_lines_k(budget.prod_baseline),
     );
     let text = if display_width(&full) <= inner_w {
         full
     } else {
-        let compact = format!(
-            "{indent}  ⚠ 需要整理 {} 行（线 {}）",
-            format_lines_k(need),
-            format_lines_k(limit),
-        );
+        let compact = format!("{indent}  · 达体检线 +{}", format_lines_k(delta));
         truncate(&compact, inner_w)
     };
     Some(Line::from(Span::styled(
         text,
         Style::default()
-            .fg(STATUS_FAILED)
+            .fg(STATUS_PENDING)
             .add_modifier(Modifier::BOLD),
     )))
+}
+
+fn build_monolith_summary_line(
+    tl: &TotalLinesSnapshot,
+    inner_w: usize,
+    indent: &str,
+) -> Option<Line<'static>> {
+    let total_monoliths: u64 = tl.by_repo.iter().map(|r| r.over_2500_count).sum();
+    if total_monoliths == 0 {
+        return None;
+    }
+    let biggest = tl
+        .by_repo
+        .iter()
+        .filter_map(|r| r.top_monolith.as_ref())
+        .max_by(|a, b| a.prod_lines.cmp(&b.prod_lines).then_with(|| b.path.cmp(&a.path)));
+    let text = match biggest {
+        Some(m) => {
+            let basename = m.path.rsplit('/').next().unwrap_or(&m.path);
+            format!(
+                "{indent}· 巨石 {total_monoliths}（最大 {basename} {}）",
+                format_lines_k(m.prod_lines)
+            )
+        }
+        None => format!("{indent}· 巨石 {total_monoliths}"),
+    };
+    Some(Line::from(Span::styled(truncate(&text, inner_w), muted())))
 }
 
 fn build_change_footer_line(ls: &LineStatsSnapshot, inner_w: usize, indent: &str) -> Line<'static> {
@@ -1660,6 +1686,9 @@ fn build_line_stats_lines(
             if tl.by_repo.len() > shown.len() {
                 let more = format!("{indent}… 其余 {} 仓", tl.by_repo.len() - shown.len());
                 lines.push(Line::from(Span::styled(truncate(&more, inner_w), muted())));
+            }
+            if let Some(mono_line) = build_monolith_summary_line(tl, inner_w, indent) {
+                lines.push(mono_line);
             }
         }
         Some(tl) if tl.counts.total > 0 => {
@@ -2437,7 +2466,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
 mod tests {
     use super::{
         build_change_footer_line, build_compact_repo_line, build_line_stats_lines,
-        build_size_gate_line, find_entry_depletion_note, format_lines_k,
+        build_size_gate_line, find_entry_depletion_note, format_lines_k, STATUS_PENDING,
     };
     use crate::model::*;
 
@@ -2535,10 +2564,57 @@ mod tests {
         assert!(at_limit_str.contains("剩0"), "{at_limit_str}");
         assert!(!at_limit_str.contains("需要整理"), "{at_limit_str}");
 
-        // 1 line over limit (55,001 > 55,000): exceeded, need trim = 55,001 - 50,000 = 5,001 -> 5k.
-        let over = build_size_gate_line(55_001, Some(budget), 64, "").expect("exceeded alert");
+        // 1 line over limit (55,001 > 55,000): reached checkup milestone in yellow, delta = 55,001 - 50,000 = 5,001 -> 5k.
+        let over = build_size_gate_line(55_001, Some(budget), 64, "").expect("milestone line");
         let over_str: String = over.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(over_str.contains("需要整理 5k 行"), "{over_str}");
+        assert_eq!(over.spans[0].style.fg, Some(STATUS_PENDING));
+        assert!(
+            over_str.contains("· 距基线 +5k（达体检线 55k）· 体检或 lines baseline"),
+            "{over_str}"
+        );
+        assert!(!over_str.contains("需要整理"), "{over_str}");
+
+        // Narrow width falls back to `· 达体检线 +{delta}`
+        let narrow_over = build_size_gate_line(55_001, Some(budget), 24, "").expect("narrow milestone");
+        let narrow_str: String = narrow_over.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(narrow_str.contains("· 达体检线 +5k"), "{narrow_str}");
+        assert!(!narrow_str.contains("需要整理"), "{narrow_str}");
+
+        // Monolith summary line: N=0 emits nothing; N>0 emits single compact line with basename.
+        let mut mono_ls = LineStatsSnapshot {
+            total_lines: Some(TotalLinesSnapshot {
+                counts: TotalLineCounts::default(),
+                by_repo: vec![RepoTotalLines {
+                    repo: "demo".into(),
+                    counts: TotalLineCounts { code: 10_000, test: 500, docs: 100, total: 10_600 },
+                    over_2500_count: 0,
+                    ..RepoTotalLines::default()
+                }],
+                ..TotalLinesSnapshot::default()
+            }),
+            ..LineStatsSnapshot::default()
+        };
+        let no_mono = build_line_stats_lines(&mono_ls, 64, "", None);
+        let no_mono_txt: String = no_mono
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!no_mono_txt.contains("巨石"), "{no_mono_txt}");
+
+        let tl = mono_ls.total_lines.as_mut().unwrap();
+        tl.by_repo[0].over_2500_count = 3;
+        tl.by_repo[0].top_monolith = Some(MonolithFile {
+            path: "crates/core/src/foo.rs".into(),
+            prod_lines: 6_200,
+        });
+        let with_mono = build_line_stats_lines(&mono_ls, 64, "", None);
+        let with_mono_txt: String = with_mono
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(with_mono_txt.contains("· 巨石 3（最大 foo.rs 6.2k）"), "{with_mono_txt}");
 
         // Unconfigured gate emits no redundant alert line.
         assert!(build_size_gate_line(10_000, None, 64, "").is_none());

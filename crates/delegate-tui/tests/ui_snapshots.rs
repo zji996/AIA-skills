@@ -3433,7 +3433,7 @@ fn overview_renders_code_size_card_gate_states_under_over_and_unconfigured() {
     app.snapshot.line_stats = Some(ls);
     app.last_fingerprint = app.snapshot.data_fingerprint();
 
-    // 1. Overview wide: compact 1-row per repo, exceeded gate in red, unconfigured omits redundant baseline prompt
+    // 1. Overview wide: compact 1-row per repo, milestone in yellow, unconfigured omits redundant baseline prompt
     app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
     assert_eq!(app.tab, ViewTab::Overview);
     let wide = render_to_string(&mut app, 150, 48);
@@ -3441,21 +3441,26 @@ fn overview_renders_code_size_card_gate_states_under_over_and_unconfigured() {
     assert!(wide.contains("代码量"), "{wide}");
     // Within budget (compact 1 row with inline remaining)
     assert!(wide.contains("demo-core") && wide.contains("542k") && wide.contains("测112k") && wide.contains("文10k") && wide.contains("剩57.6k"), "{wide}");
-    // Exceeded budget (N = 62,345 - 50,000 = 12,345 -> 12.3k)
+    // Reached checkup milestone (delta = 62,345 - 50,000 = 12,345 -> 12.3k)
     assert!(wide.contains("demo-tools") && wide.contains("62.3k") && wide.contains("测8.4k") && wide.contains("文1.8k"), "{wide}");
-    assert!(wide.contains("⚠ 需要整理 12.3k 行（超门禁线 55k，基线 50k）"), "{wide}");
+    assert!(wide.contains("· 距基线 +12.3k（达体检线 55k）· 体检或 lines baseline"), "{wide}");
+    assert!(!wide.contains("需要整理"), "{wide}");
     // Unconfigured: compact 1 row, NO repetitive `未设门禁 · delegate lines baseline`
     assert!(wide.contains("demo-new") && wide.contains("14.2k") && wide.contains("测3.1k") && wide.contains("文1.2k"), "{wide}");
     assert!(!wide.contains("未设门禁 · delegate lines baseline"), "redundant unconfigured prompt must be removed:\n{wide}");
     // Secondary change line at bottom
     assert!(wide.contains("改动  近 7 天日均 +1.4k · 委派 77% · 41 行/M tok"), "{wide}");
 
-    // 2. Overview narrow: single-column flow also renders compact rows & exceeded gate cleanly
+    // 2. Overview narrow: single-column flow also renders compact rows & checkup milestone cleanly
     let narrow = render_to_string(&mut app, 80, 56);
     assert_lines_fit_width(&narrow, 80);
     assert!(narrow.contains("▸ 代码量"), "{narrow}");
     assert!(narrow.contains("剩57.6k"), "{narrow}");
-    assert!(narrow.contains("⚠ 需要整理 12.3k 行"), "{narrow}");
+    assert!(
+        narrow.contains("· 距基线 +12.3k（达体检线 55k）") || narrow.contains("· 达体检线 +12.3k"),
+        "{narrow}"
+    );
+    assert!(!narrow.contains("需要整理"), "{narrow}");
     assert!(!narrow.contains("未设门禁"), "{narrow}");
     assert!(narrow.contains("改动  近 7 天日均 +1.4k"), "{narrow}");
 
@@ -6716,7 +6721,7 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
                     }
                 },
                 {
-                    "id": "guimondbuchinsky",
+                    "id": "orbit",
                     "email": "backup@example.test",
                     "active": false,
                     "quota": {
@@ -6752,9 +6757,9 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
                 "level": "P0",
                 "kind": "auth_failed",
                 "label": "登录失效",
-                "message": "agy 账号 guimondbuchinsky 登录已失效 → 运行 delegate agy login guimondbuchinsky",
+                "message": "agy 账号 orbit 登录已失效 → 运行 delegate agy login orbit",
                 "targetTab": 3,
-                "targetId": "guimondbuchinsky"
+                "targetId": "orbit"
             }
         ]
     }"#;
@@ -6792,8 +6797,8 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
     assert_lines_fit_width(&ov_screen, 120);
     assert!(
         ov_screen.contains("登录失效")
-            && ov_screen.contains("guimondbuchinsky")
-            && ov_screen.contains("delegate agy login guimondbuchinsky"),
+            && ov_screen.contains("orbit")
+            && ov_screen.contains("delegate agy login orbit"),
         "Overview must highlight expired backup account and exact login command:\n{ov_screen}"
     );
     assert!(
@@ -6803,9 +6808,9 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
 
     // 2. Quota tab shows red badge + detail pane with exact re-login command for backup slot.
     app.tab = ViewTab::Quota;
-    // Select the `guimondbuchinsky` slot row.
+    // Select the `orbit` slot row.
     if let Some(pos) = app.filtered_accounts.iter().position(|r| {
-        matches!(r, AccountRow::Slot(i) if app.snapshot.agy_accounts.accounts[*i].id == "guimondbuchinsky")
+        matches!(r, AccountRow::Slot(i) if app.snapshot.agy_accounts.accounts[*i].id == "orbit")
     }) {
         app.selected_account = Some(pos);
     }
@@ -6814,7 +6819,7 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
     assert!(
         q_screen.contains("⚠ 失效")
             && q_screen.contains("登录已失效")
-            && q_screen.contains("delegate agy login guimondbuchinsky"),
+            && q_screen.contains("delegate agy login orbit"),
         "Quota tab must display auth-failed badge and exact login command:\n{q_screen}"
     );
     assert!(
@@ -7479,7 +7484,7 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
     use delegate_tui::app::{AppAction, Overlay, ViewTab};
     use delegate_tui::data::parse_snapshot_json;
 
-    // 1. Fixed delegation (`active: "alpha"`) while host login is `liveSlot: "danny"` (orthogonal!)
+    // 1. Fixed delegation (`active: "alpha"`) while host login is `liveSlot: "nova"` (orthogonal!)
     //    plus 1 bare host agy process (`run` omitted) and 1 delegate overlay process (`run: "r-1"`).
     let raw_fixed = r#"{
         "generatedAt": "2026-12-03T01:00:00Z",
@@ -7488,13 +7493,13 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
             "active": "alpha",
             "mode": "fixed",
             "selected": "alpha",
-            "liveSlot": "danny",
-            "liveEmail": "danny@example.test",
+            "liveSlot": "nova",
+            "liveEmail": "nova@example.test",
             "liveDrifted": false,
             "quotaAgeSeconds": 60,
             "runningAgy": [
                 {"pid": 2001, "account": "alpha", "run": "r-1", "role": "write", "cmdline": "agy -p"},
-                {"pid": 2002, "account": "danny", "cmdline": "/usr/local/bin/agy --agent lead"}
+                {"pid": 2002, "account": "nova", "cmdline": "/usr/local/bin/agy --agent lead"}
             ],
             "autoSwitch": {
                 "enabled": false,
@@ -7534,8 +7539,8 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
                     }
                 },
                 {
-                    "id": "danny",
-                    "email": "danny@example.test",
+                    "id": "nova",
+                    "email": "nova@example.test",
                     "active": false,
                     "fileCount": 5,
                     "quota": {
@@ -7558,9 +7563,9 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
     }"#;
 
     let snap = parse_snapshot_json(raw_fixed, Some(Path::new("/home/dev")), None).unwrap();
-    assert_eq!(snap.agy_accounts.live_slot.as_deref(), Some("danny"));
-    assert_eq!(snap.agy_accounts.host_login_slot(), Some("danny"));
-    assert!(snap.agy_accounts.is_host_login("danny"));
+    assert_eq!(snap.agy_accounts.live_slot.as_deref(), Some("nova"));
+    assert_eq!(snap.agy_accounts.host_login_slot(), Some("nova"));
+    assert!(snap.agy_accounts.is_host_login("nova"));
     assert!(!snap.agy_accounts.is_host_login("alpha"));
     assert_eq!(snap.agy_accounts.bare_running_agy_count(), 1);
 
@@ -7571,19 +7576,19 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
         5,
     );
     app.revealed_accounts.insert("alpha".to_string());
-    app.revealed_accounts.insert("danny".to_string());
+    app.revealed_accounts.insert("nova".to_string());
 
-    // Overview wide + narrow: shows orthogonal delegation (`固定 alpha`) and host (`danny`), plus `danny [主控]`.
+    // Overview wide + narrow: shows orthogonal delegation (`固定 alpha`) and host (`nova`), plus `nova [主控]`.
     for (w, h) in [(160u16, 45u16), (120, 38), (80, 24)] {
         let ov = render_to_string(&mut app, w, h);
         assert_lines_fit_width(&ov, w as usize);
         assert!(
-            ov.contains("委派: 固定 alpha · 主控: danny"),
+            ov.contains("委派: 固定 alpha · 主控: nova"),
             "overview {w}x{h} missing two-layer title:\n{ov}"
         );
         assert!(
-            ov.contains("danny [主控]") || ov.contains("danny (danny@example.test) [主控]"),
-            "overview {w}x{h} missing [主控] badge on danny:\n{ov}"
+            ov.contains("nova [主控]") || ov.contains("nova (nova@example.test) [主控]"),
+            "overview {w}x{h} missing [主控] badge on nova:\n{ov}"
         );
         assert!(
             !ov.contains("实盘")
@@ -7601,12 +7606,12 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
         let q = render_to_string(&mut app, w, h);
         assert_lines_fit_width(&q, w as usize);
         assert!(
-            q.contains("账号与额度 · 委派:固定alpha · 主控:danny"),
+            q.contains("账号与额度 · 委派:固定alpha · 主控:nova"),
             "quota {w}x{h} missing two-layer pane title:\n{q}"
         );
         assert!(q.contains("★ 固定"), "quota {w}x{h} missing ★ 固定:\n{q}");
         assert!(q.contains("闲置"), "quota {w}x{h} missing 闲置:\n{q}");
-        assert!(q.contains("danny [主控]"), "quota {w}x{h} missing danny [主控]:\n{q}");
+        assert!(q.contains("nova [主控]"), "quota {w}x{h} missing nova [主控]:\n{q}");
         assert!(
             q.contains("a 委派auto") || q.contains("a委派auto"),
             "quota {w}x{h} footer missing a 委派auto:\n{q}"
@@ -7646,7 +7651,7 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
     app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
     let auto_modal = render_to_string(&mut app, 130, 30);
     assert!(auto_modal.contains("确认切换委派账号（不影响主控）"), "{auto_modal}");
-    assert!(auto_modal.contains("不影响当前主控登录 danny"), "{auto_modal}");
+    assert!(auto_modal.contains("不影响当前主控登录 nova"), "{auto_modal}");
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
         AppAction::SwitchAgyAccount("auto".to_string())
@@ -7701,13 +7706,13 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
     );
     app.switching_account = None;
 
-    // 4) Move down to `danny` (already host login): `m` toasts instead of opening modal.
+    // 4) Move down to `nova` (already host login): `m` toasts instead of opening modal.
     app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
     assert_eq!(app.overlay, Overlay::None);
     assert_eq!(
         app.toast.as_ref().map(|(m, _)| m.as_str()),
-        Some("danny 已是当前主控登录")
+        Some("nova 已是当前主控登录")
     );
 
     // 5) Move down to `auto` row: `m` rejects with clear toast.
@@ -7737,15 +7742,15 @@ fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
         "merges": [],
         "candidates": [],
         "agyAccounts": {
-            "active": "danny",
-            "liveSlot": "danny",
-            "pendingHostLogin": "guimondbuchinsky",
-            "liveEmail": "danny@example.test",
+            "active": "nova",
+            "liveSlot": "nova",
+            "pendingHostLogin": "orbit",
+            "liveEmail": "nova@example.test",
             "runningAgy": [],
             "accounts": [
                 {
-                    "id": "danny",
-                    "email": "danny@example.test",
+                    "id": "nova",
+                    "email": "nova@example.test",
                     "active": true,
                     "quota": {
                         "ok": true,
@@ -7756,8 +7761,8 @@ fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
                     }
                 },
                 {
-                    "id": "guimondbuchinsky",
-                    "email": "gui@example.test",
+                    "id": "orbit",
+                    "email": "orbit@example.test",
                     "active": false,
                     "quota": {
                         "ok": true,
@@ -7773,22 +7778,22 @@ fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
     let snap = parse_snapshot_json(raw, None, None).expect("snapshot parses");
     assert_eq!(
         snap.agy_accounts.pending_host_login_slot(),
-        Some("guimondbuchinsky")
+        Some("orbit")
     );
-    assert!(snap.agy_accounts.is_pending_host_login("guimondbuchinsky"));
-    assert!(!snap.agy_accounts.is_pending_host_login("danny"));
+    assert!(snap.agy_accounts.is_pending_host_login("orbit"));
+    assert!(!snap.agy_accounts.is_pending_host_login("nova"));
 
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
-    app.revealed_accounts.insert("danny".to_string());
+    app.revealed_accounts.insert("nova".to_string());
     app.revealed_accounts
-        .insert("guimondbuchinsky".to_string());
+        .insert("orbit".to_string());
 
-    // Overview wide + narrow: shows `danny→待切guimondbuchinsky` and `[待切主控]`.
+    // Overview wide + narrow: shows `nova→待切orbit` and `[待切主控]`.
     app.tab = ViewTab::Overview;
     for (w, h) in [(160, 40), (80, 26)] {
         let ov = render_to_string(&mut app, w, h);
         assert!(
-            ov.contains("主控: danny→待切guimondbuchinsky"),
+            ov.contains("主控: nova→待切orbit"),
             "overview {w}x{h} missing pending host title:\n{ov}"
         );
         assert!(
@@ -7797,12 +7802,12 @@ fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
         );
     }
 
-    // Quota wide: title has `主控:danny→待切guimondbuchinsky`, row has `[待切主控]`, detail has cancel hint.
+    // Quota wide: title has `主控:nova→待切orbit`, row has `[待切主控]`, detail has cancel hint.
     app.tab = ViewTab::Quota;
-    app.selected_account = Some(1); // select `guimondbuchinsky`
+    app.selected_account = Some(1); // select `orbit`
     let q_wide = render_to_string(&mut app, 160, 36);
     assert!(
-        q_wide.contains("主控:danny→待切guimondbuchinsky"),
+        q_wide.contains("主控:nova→待切orbit"),
         "quota wide missing pending title:\n{q_wide}"
     );
     assert!(
@@ -7810,11 +7815,11 @@ fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
         "quota wide missing [待切主控] badge:\n{q_wide}"
     );
     assert!(
-        q_wide.contains("已预约下次启动 agy 切换为 guimondbuchinsky（选当前主控按 m 可取消预约）"),
+        q_wide.contains("已预约下次启动 agy 切换为 orbit（选当前主控按 m 可取消预约）"),
         "quota wide missing pending detail hint:\n{q_wide}"
     );
 
-    // Pressing `m` on `guimondbuchinsky` with bare_running_count == 0 opens immediate-switch modal.
+    // Pressing `m` on `orbit` with bare_running_count == 0 opens immediate-switch modal.
     app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
     let modal = render_to_string(&mut app, 120, 28);
     assert!(
@@ -7823,12 +7828,12 @@ fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
     );
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-    // Selecting `danny` (current host) and pressing `m` directly cancels pending switch.
+    // Selecting `nova` (current host) and pressing `m` directly cancels pending switch.
     app.selected_account = Some(0);
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
         AppAction::SwitchAgyHostLogin {
-            id: "danny".to_string(),
+            id: "nova".to_string(),
             force: false,
         }
     );

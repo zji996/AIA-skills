@@ -3252,7 +3252,7 @@ fn temp_home_core_token_detection_accepts_two_file_minimal_login() {
     assert!(!temp_home_has_core_token(&th.path));
 
     // Non-empty antigravity-cli token satisfies core check (new agy 2-file login).
-    fs::write(&tok, r#"{"id_token_email":"danny@example.test","token":{"access_token":"x"}}"#)
+    fs::write(&tok, r#"{"id_token_email":"nova@example.test","token":{"access_token":"x"}}"#)
         .unwrap();
     assert!(temp_home_has_core_token(&th.path));
 }
@@ -4377,7 +4377,7 @@ fn backup_keepalive_refreshes_idle_slot_writes_token_respects_login_gen_and_mark
     fs::create_dir_all(&state_root).unwrap();
 
     let primary_slot = slot_dir(&root, "primary");
-    let backup_slot = slot_dir(&root, "guimondbuchinsky");
+    let backup_slot = slot_dir(&root, "orbit");
     ensure_dir_mode(&primary_slot, 0o700).unwrap();
     ensure_dir_mode(&backup_slot, 0o700).unwrap();
     write_secret_0600(
@@ -4400,7 +4400,7 @@ fn backup_keepalive_refreshes_idle_slot_writes_token_respects_login_gen_and_mark
             "mode": "auto",
             "accounts": {
                 "primary": {"id": "primary", "email": "primary@example.test", "loginGen": 1},
-                "guimondbuchinsky": {"id": "guimondbuchinsky", "email": "backup@example.test", "loginGen": 1}
+                "orbit": {"id": "orbit", "email": "backup@example.test", "loginGen": 1}
             }
         }),
     )
@@ -4421,7 +4421,7 @@ fn backup_keepalive_refreshes_idle_slot_writes_token_respects_login_gen_and_mark
                     "ok": true,
                     "entries": []
                 },
-                "guimondbuchinsky": {
+                "orbit": {
                     "fetchedAt": format_epoch(now_ep - 7 * 3600, false, "%Y-%m-%dT%H:%M:%SZ"),
                     "fetchedEpoch": now_ep - 7 * 3600,
                     "ok": true,
@@ -4484,8 +4484,8 @@ fn backup_keepalive_refreshes_idle_slot_writes_token_respects_login_gen_and_mark
         },
     )
     .unwrap();
-    assert_eq!(*fetched_ids.lock().unwrap(), vec!["guimondbuchinsky".to_string()]);
-    assert_eq!(cache_after["accounts"]["guimondbuchinsky"]["refreshedCreds"], 1);
+    assert_eq!(*fetched_ids.lock().unwrap(), vec!["orbit".to_string()]);
+    assert_eq!(cache_after["accounts"]["orbit"]["refreshedCreds"], 1);
     let bkp_tok: Value = serde_json::from_slice(
         &fs::read(backup_slot.join("antigravity-cli-oauth-token")).unwrap(),
     )
@@ -4530,7 +4530,7 @@ fn backup_keepalive_refreshes_idle_slot_writes_token_respects_login_gen_and_mark
         },
     )
     .unwrap();
-    let acct_401 = &cache_401["accounts"]["guimondbuchinsky"];
+    let acct_401 = &cache_401["accounts"]["orbit"];
     assert_eq!(acct_401["authFailedEpoch"].as_i64(), Some(later_ep));
     let last_err = acct_401["lastError"].as_str().unwrap_or("");
     assert!(!last_err.contains("backup@example.test"), "leaked email: {last_err}");
@@ -4543,21 +4543,21 @@ fn backup_keepalive_refreshes_idle_slot_writes_token_respects_login_gen_and_mark
 
     let failures = detect_auth_failures_in(&state_root);
     assert_eq!(failures.len(), 1);
-    assert_eq!(failures[0].id, "guimondbuchinsky");
+    assert_eq!(failures[0].id, "orbit");
 
     // Non-force refresh skips already-authFailed slot (no repeated 401 spam).
     let opts = QuotaRefreshOptions::auto_stale(60, None);
     assert!(
-        !slot_needs_refresh(&root, &cache_401, "guimondbuchinsky", later_ep + 3600, &opts),
+        !slot_needs_refresh(&root, &cache_401, "orbit", later_ep + 3600, &opts),
         "already-authFailed slot must be skipped on non-force refresh"
     );
 
     // 4a. Clearing after re-login immediately removes auth failure state.
-    assert!(clear_slot_auth_failed_in(&state_root, "guimondbuchinsky").unwrap());
+    assert!(clear_slot_auth_failed_in(&state_root, "orbit").unwrap());
     assert!(detect_auth_failures_in(&state_root).is_empty());
 
     // 4b. Re-marking auth failed, then forced refresh succeeding also self-heals.
-    mark_slot_auth_failed_in(&state_root, "guimondbuchinsky", later_ep + 100, "401 invalid_grant")
+    mark_slot_auth_failed_in(&state_root, "orbit", later_ep + 100, "401 invalid_grant")
         .unwrap();
     assert_eq!(detect_auth_failures_in(&state_root).len(), 1);
     let healed = refresh_quotas_singleflight_in(
@@ -4577,7 +4577,7 @@ fn backup_keepalive_refreshes_idle_slot_writes_token_respects_login_gen_and_mark
         },
     )
     .unwrap();
-    assert!(healed["accounts"]["guimondbuchinsky"].get("authFailedEpoch").is_none());
+    assert!(healed["accounts"]["orbit"].get("authFailedEpoch").is_none());
     assert!(detect_auth_failures_in(&state_root).is_empty());
 }
 
