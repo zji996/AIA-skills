@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `delegate-tui`：拆薄 `crates/delegate-tui/src/ui.rs`（8,027 行降至 1,328 行）为 `ui_work.rs`、`ui_events.rs`、`ui_modals.rs`、`ui_compute.rs` 并将额度格式化 helper 归入 `ui_quota.rs`，外提 `app.rs` / `data.rs` 内联单测至 `app_tests.rs` / `data_tests.rs`（零视觉与行为变化），同时补齐根目录 `.iteration-speed.json` 的 `size` 生产代码量基线与 10% 余量配置。
+
 - `delegate`：新增主控登录非强制「预约下次启动 `agy` 生效」机制并贯通 `delegate-tui` 展示与取消交互——有本机裸 `agy` 运行时 `delegate agy login <id>`（非 `--force` / 非 `--reauth` / 目标槽位有效且无未纳管凭据）不再直接报错，改为原子写入 `0600` 权限的 `pending-host-login.json` 并返回 `ok: true, deferred: true`；支持 `--cancel-pending`、对当前主控槽位执行 `agy login` 或立即/`--force` 切换自动清理预约，以及 `--apply-pending` 在无其余裸 `agy` 运行时安全回写并自动切换、`restore-entry` 生成的 POSIX wrapper 增加零开销 `[ -f ...pending-host-login.json ]` 守卫（委派 overlay 免疫）；`agy account list`/`status` 暴露 `pendingHostLogin`，`delegate-tui` 在总览/额度标题显示 `主控:<live>→待切<pending>`、目标行显示黄色 `[待切主控]` 徽章、详情主控行提示选当前主控按 `m` 取消预约，并将有主控在跑时的 `m` 确认弹窗升级为 `Enter/y 预约下次启动生效 · f 立即强制切换(--force) · Esc/n 取消`。
 
 - `delegate`：重构 `delegate-tui` 与 `delegate agy` 账号双层心智模型与额度页快捷键——将账号彻底拆分为正交的「委派层（`delegate agy account use auto|<id>`）」与「主控层（本机 `~/.gemini` 登录 `delegate agy login <id>`）」，解析 `liveSlot`（缺省回退按 `liveEmail` 匹配）并全仓清零「实盘 / 本机手动默认 / 手动 agy 默认号 / 备用」歧义词，在额度页表头/账号列 `[主控]` 徽章/宽窄详情与总览额度卡（宽窄屏）清晰呈现双层状态并同步统一 `delegate agy` CLI 输出为「主控登录（~/.gemini）」；额度页重排直觉快捷键为 `a`（任意行一键切委派为 `auto`）、`u`（固定选中号委派，选中 `auto` 同 `a`）、`m`（二次确认切主控登录，检测本机裸 `agy` 进程并支持 `f` 强制 `--force`）与 `c`（确认费率变化），同步升级确认弹窗、底部提示栏与 `?` 帮助页。

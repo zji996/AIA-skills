@@ -12,14 +12,20 @@
 use crate::app::{App, OverviewAttentionEntry, OverviewFocus, Overlay, WorkRow};
 use crate::model::*;
 use crate::ui::{
-    bold_primary, build_colab_detail_lines, build_gpu_detail_lines, build_horiz_bar,
-    compute_resource_panel_needed_height, evaluate_window_outcome, format_eta_compact,
-    format_quota_updated, format_reset_countdown_zh, format_tokens_short, format_tree_prefix_wide,
-    inline_spark_text, muted, primary, quota_bar_color, render_compute_resource_panel,
-    render_quota_bar_spans, rounded_block, run_glyph_color, short_pool_name, short_repo_display,
-    work_item_glyph_color, WindowEstimateOutcome, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING,
-    STATUS_QUEUED, STATUS_RUNNING,
+    bold_primary, format_tokens_short, muted, primary, rounded_block, run_glyph_color,
+    short_repo_display, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
+    STATUS_RUNNING,
 };
+use crate::ui_compute::{
+    build_colab_detail_lines, build_gpu_detail_lines, compute_resource_panel_needed_height,
+    render_compute_resource_panel,
+};
+use crate::ui_quota::{
+    build_horiz_bar, evaluate_window_outcome, format_eta_compact, format_quota_updated,
+    format_reset_countdown_zh, inline_spark_text, quota_bar_color, render_quota_bar_spans,
+    short_pool_name, WindowEstimateOutcome,
+};
+use crate::ui_work::{format_tree_prefix_wide, merge_work_live_and_eta, work_item_glyph_color};
 use crate::width::{display_width, pad_left, pad_right, truncate};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -951,7 +957,7 @@ fn render_work_chains_card(
         let (glyph, col) = work_item_glyph_color(w);
         let tree_prefix = format_tree_prefix_wide(*depth, branch_guides, *is_last_sibling);
         let live_raw = app.snapshot.work_live_status(w);
-        let (live_merged, eta_opt) = crate::ui::merge_work_live_and_eta(w, &live_raw, false);
+        let (live_merged, eta_opt) = merge_work_live_and_eta(w, &live_raw, false);
         let status_full = match eta_opt {
             Some((tag, _)) => format!("{live_merged}{tag}"),
             None => live_merged,

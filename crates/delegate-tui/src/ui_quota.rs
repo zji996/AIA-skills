@@ -9,13 +9,13 @@
 use crate::app::{App, FocusPane, Overlay};
 use crate::model::*;
 use crate::ui::{
-    bold_primary, build_colab_detail_lines, build_gpu_detail_lines, build_horiz_bar,
-    compute_resource_panel_needed_height, evaluate_window_outcome, format_eta_compact,
-    format_iso_compact, format_quota_estimate_lines, format_quota_updated, format_running_agy_proc,
-    format_sparkline_axis, format_tokens_short, inline_spark_text, muted, primary,
-    push_indented_wrapped, push_wrapped, render_compute_resource_panel, render_quota_gauge_row,
-    rounded_block, section_header, short_pool_name, window_display_name, WindowEstimateOutcome,
-    NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED, STATUS_RUNNING,
+    bold_primary, format_tokens_short, muted, primary, push_indented_wrapped, push_wrapped,
+    rounded_block, section_header, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
+    STATUS_RUNNING,
+};
+use crate::ui_compute::{
+    build_colab_detail_lines, build_gpu_detail_lines, compute_resource_panel_needed_height,
+    render_compute_resource_panel,
 };
 use crate::ui_overview::summarize_7d_trend;
 use crate::width::{display_width, pad_left, pad_right, truncate, wrap_text};
@@ -1741,13 +1741,13 @@ fn render_quota_narrow_detail(
                     let ratio = (e.remaining_pct_x100 as f64 / 10000.0).clamp(0.0, 1.0);
                     let (fill, empty) = build_horiz_bar(ratio, bar_w);
                     let pct = (e.remaining_pct_x100 + 50) / 100;
-                    let reset = crate::ui::format_reset_countdown_zh(e.reset_in_seconds);
+                    let reset = format_reset_countdown_zh(e.reset_in_seconds);
                     let full_lbl =
                         format!("{} · {}", short_pool_name(&e.pool), window_display_name(e));
                     let lbl = pad_right(&truncate(&full_lbl, 20), 20);
                     out.push(Line::from(vec![
                         Span::styled(format!(" {lbl} "), muted()),
-                        Span::styled(fill, Style::default().fg(crate::ui::quota_bar_color(e.remaining_pct_x100))),
+                        Span::styled(fill, Style::default().fg(quota_bar_color(e.remaining_pct_x100))),
                         Span::styled(empty, muted()),
                         Span::styled(format!(" 剩余 {pct:>3}% · {reset}"), primary()),
                     ]));
@@ -1816,4 +1816,803 @@ fn render_quota_narrow_detail(
         .take(inner_h)
         .collect();
     frame.render_widget(Paragraph::new(visible), inner);
+}
+
+// ---------------------------------------------------------------------------
+// Overview Dashboard (`0总览`): Quota Gauges, 24h Sparklines, BarChart, 7d Trends
+//
+// Design notes (not shown in UI):
+// - Quota data is collected via `agy -p /usage` and cached locally; refreshed every
+//   10 minutes while the TUI is open.
+// - All quota figures and depletion estimates are advisory only; the TUI never
+//   auto-switches accounts.
+// - Real quota takes precedence over manual `note` snapshots when both exist.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn quota_bar_color(pct_x100: u32) -> Color {
+    if pct_x100 < 2000 {
+        STATUS_FAILED
+    } else if pct_x100 < 5000 {
+        STATUS_PENDING
+    } else {
+        STATUS_RUNNING
+    }
+}
+
+pub(crate) fn format_quota_updated(age_secs: u64) -> String {
+    if age_secs < 45 {
+        "刚刚更新".to_string()
+    } else if age_secs < 3600 {
+        format!("{} 分钟前更新", (age_secs / 60).max(1))
+    } else if age_secs < 86400 {
+        format!("{} 小时前更新", age_secs / 3600)
+    } else {
+        format!("{} 天前更新", age_secs / 86400)
+    }
+}
+
+pub(crate) fn format_reset_countdown_zh(secs: Option<u64>) -> String {
+    match secs {
+        None => String::new(),
+        Some(0) => "已重置".to_string(),
+        Some(s) if s < 60 => format!("{s} 秒后重置"),
+        Some(s) if s < 3600 => format!("{} 分钟后重置", s / 60),
+        Some(s) if s < 48 * 3600 => {
+            let h = s / 3600;
+            let m = (s % 3600) / 60;
+            if m == 0 {
+                format!("{h} 小时后重置")
+            } else {
+                format!("{h} 小时 {m} 分钟后重置")
+            }
+        }
+        Some(s) => {
+            let d = s / 86400;
+            let h = (s % 86400) / 3600;
+            if h == 0 {
+                format!("{d} 天后重置")
+            } else {
+                format!("{d} 天 {h} 小时后重置")
+            }
+        }
+    }
+}
+
+pub(crate) fn format_minutes_zh(mins: u64) -> String {
+    if mins == 0 {
+        "不到 1 分钟".to_string()
+    } else if mins < 60 {
+        format!("{mins} 分钟")
+    } else if mins < 24 * 60 {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 {
+            format!("{h} 小时")
+        } else {
+            format!("{h} 小时 {m} 分钟")
+        }
+    } else {
+        let d = mins / (24 * 60);
+        let h = (mins % (24 * 60)) / 60;
+        if h == 0 {
+            format!("{d} 天")
+        } else {
+            format!("{d} 天 {h} 小时")
+        }
+    }
+}
+
+pub(crate) fn short_pool_name(pool: &str) -> String {
+    let low = pool.to_ascii_lowercase();
+    if low.contains("gemini") {
+        "Gemini".to_string()
+    } else if low.contains("claude") && low.contains("gpt") {
+        "Claude/GPT".to_string()
+    } else if low.contains("claude") {
+        "Claude".to_string()
+    } else if low.contains("gpt") {
+        "GPT".to_string()
+    } else {
+        truncate(pool, 12)
+    }
+}
+
+pub(crate) fn window_display_name(e: &QuotaPoolEntry) -> String {
+    match e.window.as_str() {
+        "weekly" => "本周".to_string(),
+        "fiveHour" => "5 小时".to_string(),
+        _ => truncate(&e.window_label, 8),
+    }
+}
+
+pub(crate) fn format_pct_clean(pct_x100: u32) -> String {
+    if pct_x100.is_multiple_of(100) {
+        format!("{}%", pct_x100 / 100)
+    } else if pct_x100.is_multiple_of(10) {
+        format!("{:.1}%", pct_x100 as f64 / 100.0)
+    } else {
+        format!("{:.2}%", pct_x100 as f64 / 100.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowEstimateOutcome {
+    Insufficient,
+    Idle,
+    WontRunOut,
+    RunsOutIn {
+        fast_m: u64,
+        mid_m: u64,
+        slow_m: Option<u64>,
+        reset_secs: Option<u64>,
+        alert: bool,
+    },
+}
+
+fn find_reset_seconds(
+    acct: &AgyAccountItem,
+    window_key: &str,
+    est_pool: Option<&str>,
+) -> Option<u64> {
+    let q = acct.quota.as_ref().filter(|q| q.ok)?;
+    if let Some(pool) = est_pool {
+        if let Some(secs) = q
+            .entries
+            .iter()
+            .find(|e| e.window == window_key && e.pool == pool)
+            .and_then(|e| e.reset_in_seconds)
+        {
+            return Some(secs);
+        }
+    }
+    q.entries
+        .iter()
+        .filter(|e| e.window == window_key)
+        .filter_map(|e| e.reset_in_seconds)
+        .max()
+}
+
+fn account_has_multiple_pools(acct: &AgyAccountItem) -> bool {
+    let Some(q) = acct.quota.as_ref().filter(|q| q.ok) else {
+        return false;
+    };
+    let mut first: Option<String> = None;
+    for e in &q.entries {
+        let p = short_pool_name(&e.pool);
+        match &first {
+            None => first = Some(p),
+            Some(f) if f != &p => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn round_eta_minutes(mins: u64) -> u64 {
+    if mins == 0 {
+        return 0;
+    }
+    if mins < 60 {
+        (((mins + 2) / 5) * 5).max(5)
+    } else if mins < 6 * 60 {
+        ((mins + 7) / 15) * 15
+    } else if mins < 48 * 60 {
+        ((mins + 30) / 60) * 60
+    } else {
+        ((mins + 720) / 1440).max(2) * 1440
+    }
+}
+
+fn format_hours_half(mins: u64) -> Option<String> {
+    if !(60..48 * 60).contains(&mins) || !mins.is_multiple_of(30) {
+        return None;
+    }
+    let h = mins / 60;
+    if mins.is_multiple_of(60) {
+        Some(format!("{h}"))
+    } else {
+        Some(format!("{h}.5"))
+    }
+}
+
+fn format_duration_mins_compact(mins: u64) -> String {
+    if mins < 60 {
+        format!("{mins}m")
+    } else if mins < 48 * 60 {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m}m")
+        }
+    } else {
+        let d = (mins + 720) / 1440;
+        format!("{d}d")
+    }
+}
+
+pub(crate) fn format_eta_compact(
+    fast_m: u64,
+    mid_m: u64,
+    slow_m: Option<u64>,
+    reset_secs: Option<u64>,
+) -> String {
+    let reset_mins = reset_secs.map(|s| (s / 60).max(1)).unwrap_or(u64::MAX);
+    if mid_m == 0 || reset_mins <= 1 {
+        return "即将用完".to_string();
+    }
+    let max_m = reset_mins.saturating_sub(1).max(1);
+    let slow_eff = slow_m.unwrap_or(reset_mins);
+    let is_wide = (slow_eff.saturating_sub(fast_m)) as f64 / (mid_m as f64) > 0.25;
+    if is_wide {
+        let fast_r = round_eta_minutes(fast_m).max(5).min(max_m).max(1);
+        let slow_r_opt = slow_m.map(round_eta_minutes).filter(|&sr| sr < reset_mins);
+        if let Some(slow_r) = slow_r_opt {
+            if slow_r > fast_r {
+                if fast_r < 60 && slow_r < 60 {
+                    return format!("~{fast_r}-{slow_r}m");
+                }
+                if let (Some(fh), Some(sh)) = (format_hours_half(fast_r), format_hours_half(slow_r)) {
+                    return format!("~{fh}-{sh}h");
+                }
+                if fast_r >= 48 * 60 && slow_r >= 48 * 60 && fast_r.is_multiple_of(1440) && slow_r.is_multiple_of(1440) {
+                    return format!("~{}-{}d", fast_r / 1440, slow_r / 1440);
+                }
+            }
+        }
+        return format!("~{}", format_duration_mins_compact(fast_r));
+    }
+    let mid_r = round_eta_minutes(mid_m).min(max_m).max(1);
+    format!("~{}", format_duration_mins_compact(mid_r))
+}
+
+pub(crate) fn format_eta_zh_phrase(
+    fast_m: u64,
+    mid_m: u64,
+    slow_m: Option<u64>,
+    reset_secs: Option<u64>,
+) -> String {
+    let reset_mins = reset_secs.map(|s| (s / 60).max(1)).unwrap_or(u64::MAX);
+    if mid_m == 0 || reset_mins <= 1 {
+        return "即将用完".to_string();
+    }
+    let max_m = reset_mins.saturating_sub(1).max(1);
+    let slow_eff = slow_m.unwrap_or(reset_mins);
+    let is_wide = (slow_eff.saturating_sub(fast_m)) as f64 / (mid_m as f64) > 0.25;
+    if is_wide {
+        let fast_r = round_eta_minutes(fast_m).max(5).min(max_m).max(1);
+        let slow_r_opt = slow_m.map(round_eta_minutes).filter(|&sr| sr < reset_mins);
+        match slow_r_opt {
+            None => {
+                if let Some(fh) = format_hours_half(fast_r) {
+                    format!("约 {fh} 小时后到重置前之间用完")
+                } else {
+                    format!("约 {}后到重置前之间用完", format_minutes_zh(fast_r))
+                }
+            }
+            Some(slow_r) if slow_r <= fast_r => {
+                format!("约 {}后用完", format_minutes_zh(fast_r))
+            }
+            Some(slow_r) => {
+                if fast_r < 60 && slow_r < 60 {
+                    format!("约 {fast_r}–{slow_r} 分钟后用完")
+                } else if let (Some(fh), Some(sh)) =
+                    (format_hours_half(fast_r), format_hours_half(slow_r))
+                {
+                    format!("约 {fh}–{sh} 小时后用完")
+                } else if fast_r >= 48 * 60 && slow_r >= 48 * 60 && fast_r.is_multiple_of(1440) && slow_r.is_multiple_of(1440) {
+                    format!("约 {}–{} 天后用完", fast_r / 1440, slow_r / 1440)
+                } else {
+                    format!(
+                        "约 {}–{}后用完",
+                        format_minutes_zh(fast_r),
+                        format_minutes_zh(slow_r)
+                    )
+                }
+            }
+        }
+    } else {
+        let mid_r = round_eta_minutes(mid_m).min(max_m).max(1);
+        format!("约 {}后用完", format_minutes_zh(mid_r))
+    }
+}
+
+fn pace_prefix(est: &QuotaWindowEstimate) -> String {
+    let base = match est.basis.as_str() {
+        "30m" => "按近 30 分钟额度变化",
+        "1h" => "按近 1 小时额度变化",
+        "24h" => "按近 24 小时额度变化",
+        "window" => "按本周期额度变化",
+        "passive" => "已触发额度耗尽",
+        _ => "按当前额度变化",
+    };
+    if est.running_count > 0 && est.basis != "passive" {
+        format!("{base}（在跑 {}）", est.running_count)
+    } else {
+        base.to_string()
+    }
+}
+
+pub(crate) fn evaluate_window_outcome(
+    acct: &AgyAccountItem,
+    window_key: &str,
+    est: &QuotaWindowEstimate,
+) -> Option<WindowEstimateOutcome> {
+    match est.status {
+        QuotaEtaStatus::Insufficient => Some(WindowEstimateOutcome::Insufficient),
+        QuotaEtaStatus::Idle => Some(WindowEstimateOutcome::Idle),
+        QuotaEtaStatus::Safe => Some(WindowEstimateOutcome::WontRunOut),
+        QuotaEtaStatus::Depletes => {
+            let mid_m = est.mid_minutes?;
+            let fast_m = est.fast_minutes.unwrap_or(mid_m).min(mid_m);
+            let reset_secs = est
+                .reset_in_seconds
+                .filter(|&s| s > 0)
+                .or_else(|| find_reset_seconds(acct, window_key, est.pool.as_deref()));
+            if let Some(rs) = reset_secs {
+                if mid_m.saturating_mul(60) >= rs {
+                    return Some(WindowEstimateOutcome::WontRunOut);
+                }
+            }
+            Some(WindowEstimateOutcome::RunsOutIn {
+                fast_m,
+                mid_m,
+                slow_m: est.slow_minutes,
+                reset_secs,
+                alert: est.alert,
+            })
+        }
+    }
+}
+
+fn format_single_window_conclusion(
+    est: &QuotaWindowEstimate,
+    outcome: WindowEstimateOutcome,
+    win_label: &str,
+    multi_pool: bool,
+) -> (String, bool) {
+    let subject = if multi_pool {
+        match est.pool.as_deref() {
+            Some(p) if !p.is_empty() => format!("{} {win_label}", short_pool_name(p)),
+            _ => win_label.to_string(),
+        }
+    } else {
+        win_label.to_string()
+    };
+    match outcome {
+        WindowEstimateOutcome::Insufficient => {
+            let text = match est.reason.as_str() {
+                "too_early" => {
+                    let elapsed = est
+                        .elapsed_minutes
+                        .map(format_minutes_zh)
+                        .unwrap_or_else(|| "不久".to_string());
+                    if let Some(pct_x100) = est.remaining_pct_x100 {
+                        format!(
+                            "{subject}刚重置 {elapsed}（剩 {}），数据不足暂不外推",
+                            format_pct_clean(pct_x100)
+                        )
+                    } else {
+                        format!("{subject}刚重置 {elapsed}，数据不足暂不外推")
+                    }
+                }
+                "not_started" => format!("{subject}额度尚未使用（剩 100%），暂不外推"),
+                "stale" => format!("{subject}额度缓存已过期，暂不外推"),
+                "reset_passed" => format!("{subject}额度已过重置时间，待下次刷新"),
+                _ => format!("{subject}额度数据不足，暂不外推"),
+            };
+            (text, false)
+        }
+        WindowEstimateOutcome::Idle => (format!("当前无在跑任务，{subject}额度保持不变"), false),
+        WindowEstimateOutcome::WontRunOut => {
+            let pace = pace_prefix(est);
+            (format!("{pace}，{subject}额度在重置前用不完"), false)
+        }
+        WindowEstimateOutcome::RunsOutIn {
+            fast_m,
+            mid_m,
+            slow_m,
+            reset_secs,
+            alert,
+        } => {
+            let pace = pace_prefix(est);
+            let eta = format_eta_zh_phrase(fast_m, mid_m, slow_m, reset_secs);
+            let reset_tail = reset_secs
+                .filter(|&s| s > 0)
+                .map(|s| format!("（{}）", format_reset_countdown_zh(Some(s))))
+                .unwrap_or_default();
+            (format!("{pace}，{subject}额度{eta}{reset_tail}"), alert)
+        }
+    }
+}
+
+/// Build plain-language depletion conclusion line(s) for an account.
+/// Uses `/usage` same-cycle slope estimates only (no local token calibration).
+/// Returns `(text, is_warning)` where `is_warning` is true when an active alert triggers.
+pub(crate) fn format_quota_estimate_lines(
+    acct: &AgyAccountItem,
+    single_sentence: bool,
+) -> Vec<(String, bool)> {
+    let Some(est) = &acct.quota_estimate else {
+        return Vec::new();
+    };
+    let multi_pool = account_has_multiple_pools(acct);
+    let fh = est
+        .five_hour
+        .as_ref()
+        .and_then(|e| evaluate_window_outcome(acct, "fiveHour", e).map(|o| (e, o)));
+    let wk = est
+        .weekly
+        .as_ref()
+        .and_then(|e| evaluate_window_outcome(acct, "weekly", e).map(|o| (e, o)));
+
+    match (fh, wk) {
+        (Some((_, WindowEstimateOutcome::Idle)), Some((_, WindowEstimateOutcome::Idle))) => {
+            vec![("当前无在跑任务，5 小时与本周额度保持不变".to_string(), false)]
+        }
+        (
+            Some((fe, WindowEstimateOutcome::WontRunOut)),
+            Some((we, WindowEstimateOutcome::WontRunOut)),
+        ) => {
+            if fe.basis == we.basis && fe.running_count == we.running_count || single_sentence {
+                let pace = pace_prefix(fe);
+                vec![(format!("{pace}，5 小时与本周额度在重置前用不完"), false)]
+            } else {
+                vec![
+                    format_single_window_conclusion(fe, WindowEstimateOutcome::WontRunOut, "5 小时", multi_pool),
+                    format_single_window_conclusion(we, WindowEstimateOutcome::WontRunOut, "本周", multi_pool),
+                ]
+            }
+        }
+        (
+            Some((fe, fo @ WindowEstimateOutcome::RunsOutIn { alert: fa, mid_m: fm, .. })),
+            Some((we, wo @ WindowEstimateOutcome::RunsOutIn { alert: wa, mid_m: wm, .. })),
+        ) => {
+            let line_fh = format_single_window_conclusion(fe, fo, "5 小时", multi_pool);
+            let line_wk = format_single_window_conclusion(we, wo, "本周", multi_pool);
+            if single_sentence {
+                if (fa && !wa) || (fa == wa && fm <= wm) {
+                    vec![line_fh]
+                } else {
+                    vec![line_wk]
+                }
+            } else {
+                vec![line_fh, line_wk]
+            }
+        }
+        (Some((fe, fo @ WindowEstimateOutcome::RunsOutIn { .. })), Some((we, wo))) => {
+            let line_fh = format_single_window_conclusion(fe, fo, "5 小时", multi_pool);
+            if single_sentence {
+                vec![line_fh]
+            } else {
+                vec![
+                    line_fh,
+                    format_single_window_conclusion(we, wo, "本周", multi_pool),
+                ]
+            }
+        }
+        (Some((fe, fo)), Some((we, wo @ WindowEstimateOutcome::RunsOutIn { .. }))) => {
+            let line_wk = format_single_window_conclusion(we, wo, "本周", multi_pool);
+            if single_sentence {
+                vec![line_wk]
+            } else {
+                vec![
+                    format_single_window_conclusion(fe, fo, "5 小时", multi_pool),
+                    line_wk,
+                ]
+            }
+        }
+        (Some((fe, fo)), Some((we, wo))) => {
+            let line_fh = format_single_window_conclusion(fe, fo, "5 小时", multi_pool);
+            if single_sentence {
+                vec![line_fh]
+            } else {
+                vec![
+                    line_fh,
+                    format_single_window_conclusion(we, wo, "本周", multi_pool),
+                ]
+            }
+        }
+        (Some((fe, fo)), None) => {
+            vec![format_single_window_conclusion(fe, fo, "5 小时", multi_pool)]
+        }
+        (None, Some((we, wo))) => {
+            vec![format_single_window_conclusion(we, wo, "本周", multi_pool)]
+        }
+        (None, None) => Vec::new(),
+    }
+}
+
+pub(crate) fn format_sparkline_axis(axis_w: usize) -> String {
+    let left = "24 小时前";
+    let mid = "12 小时前";
+    let right = "现在";
+    let lw = display_width(left);
+    let mw = display_width(mid);
+    let rw = display_width(right);
+    if axis_w >= lw + mw + rw + 6 {
+        let gap1 = (axis_w / 2).saturating_sub(lw + mw / 2);
+        let gap2 = axis_w.saturating_sub(lw + gap1 + mw + rw);
+        format!("{left}{}{mid}{}{right}", " ".repeat(gap1), " ".repeat(gap2))
+    } else {
+        "24 小时前 .. 现在".to_string()
+    }
+}
+
+pub(crate) fn inline_spark_text(values: &[u64], buckets: usize) -> String {
+    if values.is_empty() || buckets == 0 {
+        return "-".to_string();
+    }
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let step = (values.len() / buckets).max(1);
+    let mut sampled = Vec::with_capacity(buckets);
+    for chunk in values.chunks(step) {
+        sampled.push(chunk.iter().copied().sum::<u64>());
+    }
+    let max_v = sampled.iter().copied().max().unwrap_or(0);
+    if max_v == 0 {
+        return "▁".repeat(sampled.len());
+    }
+    sampled
+        .into_iter()
+        .map(|v| {
+            let idx = ((v as f64 / max_v as f64) * 7.0).round() as usize;
+            BLOCKS[idx.min(7)]
+        })
+        .collect()
+}
+
+pub(crate) fn render_quota_bar_spans(ratio: f64, bar_w: usize, color: Color) -> Vec<Span<'static>> {
+    if bar_w == 0 {
+        return Vec::new();
+    }
+    const PARTIALS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let eighths = (ratio.clamp(0.0, 1.0) * (bar_w as f64 * 8.0)).round() as usize;
+    let full = (eighths / 8).min(bar_w);
+    let rem = if full < bar_w { eighths % 8 } else { 0 };
+    let empty = bar_w.saturating_sub(full + usize::from(rem > 0));
+
+    let fill_style = Style::default().fg(color);
+    let mut filled = "█".repeat(full);
+    if rem > 0 {
+        filled.push(PARTIALS[rem]);
+    }
+    let mut spans = Vec::with_capacity(2);
+    if !filled.is_empty() {
+        spans.push(Span::styled(filled, fill_style));
+    }
+    if empty > 0 {
+        spans.push(Span::styled("░".repeat(empty), muted()));
+    }
+    spans
+}
+
+pub(crate) fn render_quota_gauge_row(frame: &mut Frame, area: Rect, label: &str, entry: &QuotaPoolEntry) {
+    if area.width < 16 || area.height == 0 {
+        return;
+    }
+    let total_w = area.width as usize;
+    let label_w: usize = if total_w >= 56 {
+        22
+    } else if total_w >= 48 {
+        21
+    } else {
+        16
+    };
+    let avail = total_w.saturating_sub(label_w);
+    let ratio = (entry.remaining_pct_x100 as f64 / 10_000.0).clamp(0.0, 1.0);
+    let pct_txt = format!("剩余 {}", format_pct_clean(entry.remaining_pct_x100));
+    let reset_txt = format_reset_countdown_zh(entry.reset_in_seconds);
+    let gauge_lbl = if reset_txt.is_empty() {
+        pct_txt
+    } else {
+        format!("{pct_txt} · {reset_txt}")
+    };
+
+    let text_w = display_width(&gauge_lbl);
+    let max_bar_w = avail.saturating_sub(text_w + 1);
+    // Keep bars aligned across rows in the same panel when there is room for typical text (~32 cols).
+    let preferred_bar_w = if avail >= 37 {
+        avail.saturating_sub(33).clamp(4, 16)
+    } else {
+        max_bar_w.min(12)
+    };
+    let bar_w = preferred_bar_w.min(max_bar_w);
+
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(5);
+    let label_str = pad_right(label, label_w);
+    let needs_sep = !label_str.ends_with(' ');
+    spans.push(Span::styled(label_str, primary()));
+    if bar_w > 0 {
+        if needs_sep {
+            spans.push(Span::raw(" "));
+        }
+        spans.extend(render_quota_bar_spans(
+            ratio,
+            bar_w,
+            quota_bar_color(entry.remaining_pct_x100),
+        ));
+        spans.push(Span::raw(" "));
+        let sep_w = usize::from(needs_sep);
+        let text_budget = avail.saturating_sub(bar_w + 1 + sep_w);
+        spans.push(Span::styled(truncate(&gauge_lbl, text_budget), bold_primary()));
+    } else {
+        if needs_sep {
+            spans.push(Span::raw(" "));
+        }
+        let text_budget = avail.saturating_sub(usize::from(needs_sep));
+        spans.push(Span::styled(
+            truncate(&gauge_lbl, text_budget),
+            Style::default().fg(quota_bar_color(entry.remaining_pct_x100)),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+pub(crate) fn build_horiz_bar(ratio: f64, width: usize) -> (String, String) {
+    if width == 0 {
+        return (String::new(), String::new());
+    }
+    let clamped = ratio.clamp(0.0, 1.0);
+    let eighths = (clamped * (width as f64) * 8.0).round() as usize;
+    let full = (eighths / 8).min(width);
+    let rem = if full < width { eighths % 8 } else { 0 };
+    let partial = match rem {
+        1 => "▏",
+        2 => "▎",
+        3 => "▍",
+        4 => "▌",
+        5 => "▋",
+        6 => "▊",
+        7 => "▉",
+        _ => "",
+    };
+    let mut filled = "█".repeat(full);
+    if !partial.is_empty() {
+        filled.push_str(partial);
+    }
+    let empty_n = width.saturating_sub(full + usize::from(!partial.is_empty()));
+    let empty = "░".repeat(empty_n);
+    (filled, empty)
+}
+
+
+
+#[allow(dead_code)]
+pub(crate) fn format_usage_window_line(label: &str, w: &AccountUsageWindow, include_total: bool) -> String {
+    let mut text = if w.total == 0 {
+        format!("{label}: 0")
+    } else if include_total {
+        format!(
+            "{label}: {}（输入 {} / 输出 {} / 缓存 {} · 作者 {} / 审查 {}）",
+            format_tokens_short(w.total),
+            format_tokens_short(w.input),
+            format_tokens_short(w.output),
+            format_tokens_short(w.cache_read),
+            format_tokens_short(w.author_total),
+            format_tokens_short(w.reviewer_total),
+        )
+    } else {
+        // Totals for 5h/7d are already displayed in the Accounts list columns; show breakdown only.
+        format!(
+            "{label}: 输入 {} / 输出 {} / 缓存 {} · 作者 {} / 审查 {}",
+            format_tokens_short(w.input),
+            format_tokens_short(w.output),
+            format_tokens_short(w.cache_read),
+            format_tokens_short(w.author_total),
+            format_tokens_short(w.reviewer_total),
+        )
+    };
+    if w.uncounted_running > 0 {
+        text.push_str(&format!(" · 运行中未计 {}", w.uncounted_running));
+    }
+    text
+}
+
+pub(crate) fn format_iso_compact(iso: &str, today_ymd: &str) -> String {
+    let t = iso.trim();
+    if t.is_empty() {
+        return "-".to_string();
+    }
+    if let Some(loc) = format_iso_local_short(t, today_ymd) {
+        return loc;
+    }
+    if t.len() >= 16 && t.as_bytes()[10] == b'T' {
+        return format!("{} {}", &t[5..10], &t[11..16]);
+    }
+    truncate(t, 16)
+}
+
+pub(crate) fn format_running_agy_proc(p: &RunningAgyProc) -> String {
+    let name = p
+        .run_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| p.run.as_deref().filter(|s| !s.is_empty()).map(strip_run_id_timestamp));
+    let repo_prefix = p
+        .repo
+        .as_deref()
+        .map(App::repo_lane_key)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!("[{r}] "))
+        .unwrap_or_default();
+    if let Some(n) = name {
+        let role_tag = match (p.role.as_deref(), p.round.as_deref()) {
+            (Some("reviewer"), Some(rd)) if !rd.is_empty() => format!("（审稿 {rd}）"),
+            (Some("reviewer") | Some("review"), _) => "（审稿）".to_string(),
+            (Some("scout"), _) => "（侦察）".to_string(),
+            (Some("author"), _) => {
+                if p.tier.as_deref() == Some("review") {
+                    "（审稿）".to_string()
+                } else if p.tier.as_deref() == Some("scout")
+                    || p.mode.as_deref() == Some("read-only")
+                {
+                    "（侦察）".to_string()
+                } else {
+                    "（作者）".to_string()
+                }
+            }
+            _ => String::new(),
+        };
+        return format!("{} · {repo_prefix}{n}{role_tag}", p.pid);
+    }
+    // Non-delegate agy process: extract agent name (e.g. `--agent aia-lead`) or short tag, never dump cmdline.
+    let tokens: Vec<&str> = p.cmdline.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        if *tok == "--agent" {
+            if let Some(name) = tokens.get(i + 1).filter(|s| !s.is_empty()) {
+                return format!("{} · {name}", p.pid);
+            }
+        } else if let Some(name) = tok.strip_prefix("--agent=") {
+            if !name.is_empty() {
+                return format!("{} · {name}", p.pid);
+            }
+        }
+    }
+    if tokens.windows(2).any(|w| w[0] == "-p" && w[1] == "/usage") {
+        return format!("{} · agy /usage", p.pid);
+    }
+    format!("{} · agy", p.pid)
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::{format_eta_compact, format_eta_zh_phrase, pace_prefix};
+    use crate::model::QuotaWindowEstimate;
+
+    #[test]
+    fn pace_prefix_and_eta_interval_formatting() {
+        let mk = |basis: &str, running: usize| QuotaWindowEstimate {
+            basis: basis.to_string(),
+            running_count: running,
+            ..QuotaWindowEstimate::default()
+        };
+        assert_eq!(pace_prefix(&mk("30m", 2)), "按近 30 分钟额度变化（在跑 2）");
+        assert_eq!(pace_prefix(&mk("1h", 0)), "按近 1 小时额度变化");
+        assert_eq!(pace_prefix(&mk("24h", 1)), "按近 24 小时额度变化（在跑 1）");
+        assert_eq!(pace_prefix(&mk("window", 0)), "按本周期额度变化");
+        assert_eq!(pace_prefix(&mk("passive", 1)), "已触发额度耗尽");
+        assert_eq!(pace_prefix(&mk("", 0)), "按当前额度变化");
+
+        assert_eq!(
+            format_eta_zh_phrase(60, 75, Some(90), Some(14_400)),
+            "约 1–1.5 小时后用完"
+        );
+        assert_eq!(
+            format_eta_zh_phrase(90, 120, None, Some(14_400)),
+            "约 1.5 小时后到重置前之间用完"
+        );
+        assert_eq!(
+            format_eta_compact(60, 75, Some(90), Some(14_400)),
+            "~1-1.5h"
+        );
+        // Tiny reset window (< 5m) must never round above resetAt.
+        assert_eq!(format_eta_zh_phrase(2, 2, Some(2), Some(240)), "约 3 分钟后用完");
+        assert_eq!(format_eta_zh_phrase(2, 2, Some(3), Some(240)), "约 3 分钟后到重置前之间用完");
+        assert_eq!(format_eta_compact(2, 2, Some(3), Some(240)), "~3m");
+        assert_eq!(format_eta_zh_phrase(1, 1, None, Some(90)), "即将用完");
+    }
 }

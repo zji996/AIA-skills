@@ -1,0 +1,12 @@
+{
+  "gates": {},
+  "size": {
+    "prodAllowance": 18726,
+    "prodBaseline": 187259,
+    "prodExclude": [
+      "tests/**",
+      "scripts/**",
+      "evals/**"
+    ]
+  }
+}
