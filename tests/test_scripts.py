@@ -830,6 +830,242 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual((home_ex / ".claude/skills/no-agy").resolve(), mini_repo / "skills/no-agy")
         self.assertFalse((home_ex / ".gemini/config/skills/no-agy").exists())
 
+    @staticmethod
+    def _path_without_rway() -> str:
+        dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+                if d and not (Path(d) / "rway").exists()]
+        return os.pathsep.join(dirs)
+
+    def test_install_w520_upgrade_cleans_dead_delegate_hooks_and_preserves_custom_and_rway_link(self):
+        home = self.work / "home-w520-no-rway"
+        for parent in (".gemini/config/skills", ".claude/skills", ".agents/skills"):
+            (home / parent).mkdir(parents=True, exist_ok=True)
+            (home / parent / "delegate").symlink_to(ROOT / "skills/delegate")
+
+        agy_hooks = home / ".gemini/config/hooks.json"
+        agy_original = json.dumps({
+            "delegate": {
+                "Stop": [{"type": "command", "command": '"$HOME/.gemini/config/skills/delegate/bin/delegate" hook check --format agy'}],
+                "PreToolUse": [{"matcher": "run_command", "hooks": [
+                    {"type": "command", "command": 'python3 "$HOME/.gemini/config/skills/delegate/hooks/claude-code-background.py" --format agy'},
+                ]}],
+            },
+            "custom": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "echo keep-agy-custom"}]}]},
+        }, indent=2) + "\n"
+        agy_hooks.write_text(agy_original, encoding="utf-8")
+
+        claude_settings = home / ".claude/settings.json"
+        claude_original = json.dumps({
+            "permissions": {"allow": ["Bash(git status)"]},
+            "hooks": {
+                "Stop": [
+                    {"hooks": [
+                        {"type": "command", "command": 'python3 "$HOME/.claude/skills/delegate/hooks/claude-code-stop.py"'},
+                        {"type": "command", "command": "echo keep-claude-stop-sibling"},
+                    ]},
+                    {"hooks": [{"type": "command", "command": '"$HOME/.claude/skills/delegate/hooks/delegate-unmerged.sh"'}]},
+                ],
+                "PreToolUse": [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": 'python3 "$HOME/.claude/skills/delegate/hooks/claude-code-background.py"'}]},
+                    {"matcher": "Edit", "hooks": [{"type": "command", "command": "echo keep-claude-edit"}]},
+                ],
+                "Notification": [{"hooks": [{"type": "command", "command": "echo keep-claude-notify"}]}],
+            },
+        }, indent=2) + "\n"
+        claude_settings.write_text(claude_original, encoding="utf-8")
+
+        codex_hooks = home / ".codex/hooks.json"
+        codex_hooks.parent.mkdir(parents=True, exist_ok=True)
+        codex_original = json.dumps({
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": '"$HOME/.agents/skills/delegate/bin/delegate" hook check --format codex'}]}],
+                "PreToolUse": [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": 'python3 "$HOME/.agents/skills/delegate/hooks/claude-code-background.py" --format codex'}]},
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep-codex-custom"}]},
+                ],
+            },
+        }, indent=2) + "\n"
+        codex_hooks.write_text(codex_original, encoding="utf-8")
+        codex_existing_bak = home / ".codex/hooks.json.bak"
+        codex_existing_bak.write_text("existing-important-backup\n", encoding="utf-8")
+
+        real_rway_target = self.work / "opt/rway"
+        real_rway_target.parent.mkdir(parents=True, exist_ok=True)
+        real_rway_target.write_text("#!/bin/sh\necho valid-rway\n", encoding="utf-8")
+        real_rway_target.chmod(0o755)
+        local_bin = home / ".local/bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        (local_bin / "delegate").symlink_to(real_rway_target)
+        (local_bin / "delegate-tui").symlink_to(ROOT / "skills/delegate/bin/delegate-tui")
+
+        env = {**os.environ, "HOME": str(home), "PATH": self._path_without_rway()}
+        res = self.run_script(INSTALL, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        for parent in (".gemini/config/skills", ".claude/skills", ".agents/skills"):
+            self.assertFalse((home / parent / "delegate").is_symlink())
+            self.assertFalse((home / parent / "delegate").exists())
+
+        agy_after = json.loads(agy_hooks.read_text(encoding="utf-8"))
+        self.assertNotIn("delegate", agy_after)
+        self.assertEqual(agy_after["custom"]["PreToolUse"][0]["hooks"][0]["command"], "echo keep-agy-custom")
+        self.assertEqual((home / ".gemini/config/hooks.json.bak").read_text(encoding="utf-8"), agy_original)
+
+        claude_after = json.loads(claude_settings.read_text(encoding="utf-8"))
+        self.assertEqual(claude_after["permissions"], {"allow": ["Bash(git status)"]})
+        self.assertEqual(claude_after["hooks"]["Stop"], [{"hooks": [{"type": "command", "command": "echo keep-claude-stop-sibling"}]}])
+        self.assertEqual(claude_after["hooks"]["PreToolUse"], [{"matcher": "Edit", "hooks": [{"type": "command", "command": "echo keep-claude-edit"}]}])
+        self.assertEqual(claude_after["hooks"]["Notification"], [{"hooks": [{"type": "command", "command": "echo keep-claude-notify"}]}])
+        self.assertEqual((home / ".claude/settings.json.bak").read_text(encoding="utf-8"), claude_original)
+
+        codex_after = json.loads(codex_hooks.read_text(encoding="utf-8"))
+        self.assertNotIn("Stop", codex_after["hooks"])
+        self.assertEqual(codex_after["hooks"]["PreToolUse"], [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep-codex-custom"}]}])
+        self.assertEqual(codex_existing_bak.read_text(encoding="utf-8"), "existing-important-backup\n")
+        ts_baks = list((home / ".codex").glob("hooks.json.bak.*"))
+        self.assertEqual(len(ts_baks), 1)
+        self.assertEqual(ts_baks[0].read_text(encoding="utf-8"), codex_original)
+
+        self.assertTrue((local_bin / "delegate").is_symlink())
+        self.assertEqual((local_bin / "delegate").resolve(), real_rway_target)
+        self.assertFalse((local_bin / "delegate-tui").is_symlink())
+        self.assertFalse((local_bin / "delegate-tui").exists())
+
+        # Re-running install.sh is a no-op on already-cleaned hook configs (no extra backups).
+        res2 = self.run_script(INSTALL, env=env)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual(len(list((home / ".codex").glob("hooks.json.bak.*"))), 1)
+
+    def test_install_w520_upgrade_migrates_via_rway(self):
+        home_rway = self.work / "home-w520-with-rway"
+        rway_skill = self.work / "rway-skill"
+        (rway_skill / "hooks").mkdir(parents=True)
+        (rway_skill / "bin").mkdir(parents=True)
+        (rway_skill / "hooks/claude-code-background.py").write_text("# rway bg hook\n", encoding="utf-8")
+        (rway_skill / "hooks/claude-code-stop.py").write_text("# rway stop hook\n", encoding="utf-8")
+        rway_skill_bin = rway_skill / "bin/rway"
+        rway_skill_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        rway_skill_bin.chmod(0o755)
+        for parent in (".gemini/config/skills", ".claude/skills", ".agents/skills"):
+            (home_rway / parent).mkdir(parents=True, exist_ok=True)
+            (home_rway / parent / "rway").symlink_to(rway_skill)
+            (home_rway / parent / "delegate").symlink_to(ROOT / "skills/delegate")
+
+        calls_log = self.work / "rway-calls.log"
+        local_bin = home_rway / ".local/bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        stub_rway = local_bin / "rway"
+        stub_rway.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(calls_log)!r}).open('a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "host = sys.argv[sys.argv.index('--host') + 1]\n"
+            "home = Path(os.environ['HOME'])\n"
+            "if host == 'agy':\n"
+            "    p = home / '.gemini/config/hooks.json'\n"
+            "    data = json.loads(p.read_text(encoding='utf-8'))\n"
+            "    data.pop('delegate', None)\n"
+            "    data['rway'] = {'Stop': [{'type': 'command', 'command': '\"$HOME/.gemini/config/skills/rway/bin/rway\" hook check --format agy'}]}\n"
+            "    p.write_text(json.dumps(data, indent=2) + '\\n', encoding='utf-8')\n"
+            "# For codex, deliberately leave the stale delegate hook untouched to verify fallback cleanup.\n",
+            encoding="utf-8",
+        )
+        stub_rway.chmod(0o755)
+        (local_bin / "delegate").symlink_to("rway")
+
+        agy_hooks = home_rway / ".gemini/config/hooks.json"
+        agy_hooks.write_text(json.dumps({
+            "delegate": {"PreToolUse": [{"matcher": "run_command", "hooks": [
+                {"type": "command", "command": 'python3 "$HOME/.gemini/config/skills/delegate/hooks/claude-code-background.py" --format agy'},
+            ]}]},
+            "custom": {"Stop": [{"type": "command", "command": "echo keep"}]},
+        }) + "\n", encoding="utf-8")
+        codex_hooks = home_rway / ".codex/hooks.json"
+        codex_hooks.parent.mkdir(parents=True, exist_ok=True)
+        codex_hooks.write_text(json.dumps({
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": 'python3 "$HOME/.agents/skills/delegate/hooks/claude-code-background.py" --format codex'},
+            ]}]},
+        }) + "\n", encoding="utf-8")
+
+        env_rway = {**os.environ, "HOME": str(home_rway), "PATH": self._path_without_rway()}
+        res = self.run_script(INSTALL, env=env_rway)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        logged = calls_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("install-hooks --host agy", logged)
+        self.assertIn("install-hooks --host codex", logged)
+        agy_after = json.loads(agy_hooks.read_text(encoding="utf-8"))
+        self.assertNotIn("delegate", agy_after)
+        self.assertIn("rway", agy_after)
+        self.assertIn("custom", agy_after)
+        self.assertEqual(json.loads(codex_hooks.read_text(encoding="utf-8")), {})
+        self.assertTrue((local_bin / "delegate").is_symlink())
+        self.assertEqual(os.readlink(local_bin / "delegate"), "rway")
+
+    def test_install_w520_upgrade_partial_rway_uninstall_and_invalid_json(self):
+        # rway binary present WITHOUT host skills/rway -> must NOT call `rway install-hooks`;
+        # instead cleans dead delegate hooks & prints migration hint.
+        home_partial = self.work / "home-w520-partial-rway"
+        (home_partial / ".local/bin").mkdir(parents=True)
+        forbid_rway = home_partial / ".local/bin/rway"
+        forbid_rway.write_text("#!/bin/sh\necho SHOULD_NOT_RUN >&2\nexit 99\n", encoding="utf-8")
+        forbid_rway.chmod(0o755)
+        (home_partial / ".gemini/config").mkdir(parents=True)
+        partial_hooks = home_partial / ".gemini/config/hooks.json"
+        partial_hooks.write_text(json.dumps({
+            "delegate": {"PreToolUse": [{"matcher": "run_command", "hooks": [
+                {"type": "command", "command": 'python3 "$HOME/.gemini/config/skills/delegate/hooks/claude-code-background.py" --format agy'},
+            ]}]},
+            "custom": {"Stop": [{"type": "command", "command": "echo keep-partial"}]},
+        }) + "\n", encoding="utf-8")
+        env_partial = {**os.environ, "HOME": str(home_partial), "PATH": self._path_without_rway()}
+        res_partial = self.run_script(INSTALL, env=env_partial)
+        self.assertEqual(res_partial.returncode, 0, res_partial.stdout + res_partial.stderr)
+        self.assertNotIn("SHOULD_NOT_RUN", res_partial.stderr)
+        self.assertIn("rway install-hooks --host agy", res_partial.stdout)
+        partial_after = json.loads(partial_hooks.read_text(encoding="utf-8"))
+        self.assertNotIn("delegate", partial_after)
+        self.assertEqual(partial_after["custom"]["Stop"][0]["command"], "echo keep-partial")
+
+        # --uninstall cleans dead delegate hooks & dangling delegate bin, skips invalid JSON safely,
+        # and leaves live external skills/delegate hooks untouched.
+        home_un = self.work / "home-w520-uninstall"
+        (home_un / ".gemini/config/skills").mkdir(parents=True)
+        (home_un / ".gemini/config/skills/delegate").symlink_to(ROOT / "skills/delegate")
+        un_agy = home_un / ".gemini/config/hooks.json"
+        un_agy.write_text(json.dumps({
+            "delegate": {"Stop": [{"type": "command", "command": '"$HOME/.gemini/config/skills/delegate/bin/delegate" hook check --format agy'}]},
+        }) + "\n", encoding="utf-8")
+        (home_un / ".claude").mkdir(parents=True)
+        bad_json = home_un / ".claude/settings.json"
+        bad_raw = '{ "hooks": "skills/delegate/hooks/claude-code-background.py" \n'
+        bad_json.write_text(bad_raw, encoding="utf-8")
+        live_ext = self.work / "ext-delegate/hooks"
+        live_ext.mkdir(parents=True)
+        (live_ext / "claude-code-background.py").write_text("# live\n", encoding="utf-8")
+        (home_un / ".agents/skills").mkdir(parents=True)
+        (home_un / ".agents/skills/delegate").symlink_to(self.work / "ext-delegate")
+        (home_un / ".codex").mkdir(parents=True)
+        live_codex = home_un / ".codex/hooks.json"
+        live_codex_raw = json.dumps({
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": 'python3 "$HOME/.agents/skills/delegate/hooks/claude-code-background.py" --format codex'},
+            ]}]},
+        }) + "\n"
+        live_codex.write_text(live_codex_raw, encoding="utf-8")
+        (home_un / ".local/bin").mkdir(parents=True)
+        (home_un / ".local/bin/delegate").symlink_to(ROOT / "skills/delegate/bin/delegate")
+
+        env_un = {**os.environ, "HOME": str(home_un), "PATH": self._path_without_rway()}
+        res_un = self.run_script(INSTALL, "--uninstall", env=env_un)
+        self.assertEqual(res_un.returncode, 0, res_un.stdout + res_un.stderr)
+        self.assertEqual(json.loads(un_agy.read_text(encoding="utf-8")), {})
+        self.assertEqual(bad_json.read_text(encoding="utf-8"), bad_raw)
+        self.assertIn("invalid JSON", res_un.stderr)
+        self.assertEqual(live_codex.read_text(encoding="utf-8"), live_codex_raw)
+        self.assertFalse((home_un / ".local/bin/delegate").is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()
